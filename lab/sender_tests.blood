@@ -1,0 +1,144 @@
+namespace microlytics.sender
+
+test "a repeated run may find existing rows but a retry cannot accept new rows" {
+    let fresh = "{\"sequence\":1,\"accepted\":4,\"duplicates\":0,\"received_ms\":1}"
+    let duplicate = "{\"sequence\":1,\"accepted\":0,\"duplicates\":4,\"received_ms\":2}"
+    assert check_receipt(fresh, 4, 0)? == .Some(1)
+    assert check_receipt(duplicate, 4, 0)?.is_none()
+    assert check_receipt(duplicate, 4, 1)?.is_none()
+    let rejected = try {
+        check_receipt(fresh, 4, 1)?
+        false
+    } catch { std.sys.IoError { .. } => true, _ => ? }
+    assert rejected
+}
+
+test "restarting with the same seed reproduces event properties, trace and replay bytes" {
+    let first = journey(42, 7)?
+    let again = journey(42, 7)?
+    assert first.events.events == again.events.events
+    assert first.chunks == again.chunks
+    assert first.otlp == again.otlp
+    assert native_payload(first) == native_payload(again)
+    assert first.fingerprint == again.fingerprint
+    assert first.id != journey(42, 8)?.id
+    let other = journey(43, 7)?
+    assert first.fingerprint != other.fingerprint
+    assert first.chunks != other.chunks
+    assert first.otlp != other.otlp
+    assert native_payload(first) != native_payload(other)
+    assert first.chunks.len() > 1
+    for i in 0..first.chunks.len() {
+        assert first.chunks[i].len() < 1048576
+        let chunk = std.json.decode<std.json.Value>(first.chunks[i])?
+        let kind = if i == 0 { "full_snapshot" } else { "mutation" }
+        assert chunk.get("type")? == .Str(kind)
+    }
+    again.chunks[1].push(" ")
+    assert fingerprint(again) != first.fingerprint
+}
+
+test "checkout log severity, duration and HTTP status agree with the seeded outcome" {
+    let success = false
+    let failure = false
+    for i in 0..20 {
+        let j = journey(42, i)?
+        let status = j.native.attributes.get("http.response.status_code")?.as_u64()
+        let duration = j.native.attributes.get("duration_ms")?.as_u64().unwrap_or(0)
+        if j.events.events[3].name == "order_confirmed" {
+            assert j.native.severity == 9 && status == .Some(201)
+            assert duration > 0 && duration < 2000
+            success = true
+        } else {
+            assert j.native.severity == 17 && status == .Some(504)
+            assert duration >= 2000
+            failure = true
+        }
+        if success && failure { break }
+    }
+    assert success && failure
+}
+
+test "log verification rejects a missing service, duplicate ingestion or altered trace" {
+    let j = journey(7, 0)?
+    let batch = microlytics.otlp.decode_otlp(j.otlp, 0)?
+    assert batch.logs.len() == 1
+    assert batch.logs[0].trace_id == j.native.trace_id
+    assert batch.logs[0].span_id != j.native.span_id
+    assert batch.logs[0].session == .Some(j.id)
+    assert batch.logs[0].attributes.get("duration_ms")?.as_u64().is_some()
+    let result = microlytics.core.LogResult { sequence: 2, matched: 2,
+        logs: [j.native.clone(), batch.logs[0].clone()] }
+    assert logs_match(j, result)
+    result.matched = 3
+    assert !logs_match(j, result)
+    result.matched = 2
+    result.logs[0].attributes = .Null
+    assert !logs_match(j, result)
+    result.logs[0] = j.native.clone()
+    result.logs[1].trace_id = ""
+    assert !logs_match(j, result)
+    result.logs[1] = j.native.clone()
+    assert !logs_match(j, result)
+}
+
+test "client properties survive independently of the original server receipt" {
+    let j = journey(42, 0)?
+    let event = j.events.events[0]
+    let client = event.properties.get("received_ms")?.as_u64().unwrap_or(0)
+    let server = event.occurred_ms + 200
+    assert client > 0 && client != server
+    let item = microlytics.core.Item { event: event.clone(), microlytics: microlytics.core.EventMetadata {
+        project: 1, environment: 1, received_ms: server, ingest_delay_ms: .Some(200) } }
+    assert event_matches(item, event, .Some(server))
+    assert !event_matches(item, event, .Some(server + 1))
+    item.microlytics.received_ms = client
+    item.microlytics.ingest_delay_ms = .None
+    assert !event_matches(item, event, .None)
+    item.microlytics.received_ms = 0
+    assert !event_matches(item, event, .None)
+    item.microlytics.received_ms = server
+    item.microlytics.ingest_delay_ms = .Some(200)
+    item.event.properties = .Null
+    assert !event_matches(item, event, .None)
+}
+
+priv fn recovered(j: Journey, corrupt: bool) -> bool needs { std.sys.Stdio, std.sys.Clock }
+    fails { microlytics.core.Error, std.json.Bad, std.Malformed } {
+    let id = j.id
+    let items: Vec<microlytics.core.Item> = []
+    for event in j.events.events {
+        let received_ms = j.start + 10000
+        items.push(microlytics.core.Item { event: event.clone(), microlytics: microlytics.core.EventMetadata {
+            project: 1, environment: 1, received_ms, ingest_delay_ms: .Some(received_ms - event.occurred_ms) } })
+    }
+    let bytes: u64 = 0
+    for chunk in j.chunks { bytes += chunk.len() }
+    let session = microlytics.core.Session { session: id, actor: id, first_ms: j.start, last_ms: j.start + 9000,
+        events: items.len(), chunks: j.chunks.len(), recording_bytes: bytes }
+    let timeline = microlytics.core.Timeline { session, events: move items, more: false }
+    let batch = microlytics.otlp.decode_otlp(j.otlp, 0)?
+    let result = microlytics.core.LogResult { sequence: 2, matched: 2, logs: [batch.logs[0].clone(), j.native.clone()] }
+    let env = std.sys.EnvMap.r#from([("MICROLYTICS_TOKEN", "admin")])?
+    provide { std.sys.Env.Fixed(move env), http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_json(.Post, "/v1/query", 200, microlytics.core.Counts { sequence: 1, events: session.events })
+        http.ClientStubCtrl.on_json(.Post, "/v1/timeline", 200, timeline)
+        http.ClientStubCtrl.on_json(.Post, "/v1/logs/query", 200, result)
+        for i in 0..j.chunks.len() {
+            let data = if corrupt && i + 1 == j.chunks.len() { j.chunks[i].replace(":", ";") } else { j.chunks[i].clone() }
+            http.ClientStubCtrl.on_get("/v1/recordings/$id/$i", 200, data)
+        }
+        try {
+            run(["8080", "42", "1", "verify"])?
+            true
+        } catch { std.sys.IoError { .. } => false, _ => ? }
+    }
+}
+
+test "read-only verification detects a same-size change in the last mutation" {
+    let j = journey(42, 0)?
+    provide { std.sys.Host } {
+        assert recovered(j, false)?
+        assert !recovered(j, true)?
+    }
+}

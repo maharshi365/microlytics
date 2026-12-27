@@ -51,6 +51,14 @@ services:
       AWS_ACCESS_KEY_ID: lab-local
       AWS_SECRET_ACCESS_KEY: lab-disposable-only
     entrypoint: ["/usr/local/bin/archive"]
+  mixed:
+    profiles: [mixed]
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile
+    network_mode: none
+    entrypoint: ["/bin/sh", "/usr/local/bin/mixed.sh"]
+    command: ["42", "100"]
 networks:
   default:
     internal: true
