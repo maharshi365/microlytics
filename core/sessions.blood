@@ -11,8 +11,16 @@ pub struct Page {
     pub expected_events: Option<u64> = .None
 }
 
+@derive(std.Json, Copy)
+pub struct EventMetadata {
+    pub project: u64
+    pub environment: u64
+    pub received_ms: u64
+    pub ingest_delay_ms: Option<u64> = .None
+}
+
 @derive(std.Json)
-pub struct Item { pub event: Event, pub received_ms: u64 }
+pub struct Item { pub event: Event, pub microlytics: EventMetadata }
 
 @derive(std.Json)
 pub struct Timeline { pub session: Session, pub events: Vec<Item>, pub more: bool }
@@ -51,7 +59,12 @@ pub fn timeline(mut db: kv.KvDb, s: Scope, page: Page) -> Timeline
         let .Ok(text) = try std.text.from_utf8_slice(data) else { fail Error.Corrupt }
         let .Ok(event) = try std.json.decode<Event>(text) else { fail Error.Corrupt }
         if event.session != page.session || event.id != ids[i] { fail Error.Corrupt }
-        events.push(Item { event: move event, received_ms: times[i] })
+        let received_ms = times[i]
+        let microlytics = EventMetadata { project: s.project, environment: s.environment, received_ms }
+        if received_ms >= event.occurred_ms {
+            microlytics.ingest_delay_ms = .Some(received_ms - event.occurred_ms)
+        }
+        events.push(Item { event: move event, microlytics })
     }
     Timeline { session: state, events: move events, more: ids.len() > page.limit }
 }

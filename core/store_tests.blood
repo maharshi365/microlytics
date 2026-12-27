@@ -19,7 +19,7 @@ priv fn recovery(path: str) needs { std.sys.Fs, std.r#test.Asserts } fails { kv.
     let reopened = kv.KvDb.open(path)?
     defer kv.KvDb.close(move reopened)?
     let retry = ingest(mut reopened, s, batch, 60)?
-    assert retry.accepted == 0 && retry.sequence == 1
+    assert retry.accepted == 0 && retry.sequence == 1 && retry.received_ms == 60
     let conflict = Batch { events: [event(4, 15), event(3, 99)] }
     assert try { ingest(mut reopened, s, conflict, 100)?; false } catch { Error.Conflict => true, _ => ? }
     let q = Query { start_ms: 10, end_ms: 30, bucket_ms: 10, distinct: true, name: .Some("click") }
@@ -33,7 +33,10 @@ priv fn recovery(path: str) needs { std.sys.Fs, std.r#test.Asserts } fails { kv.
     assert try { query(mut reopened, s, q)?; false } catch { Error.Behind => true, _ => ? }
     let first = timeline(mut reopened, s, Page { session: 9, limit: 2 })?
     assert first.more && first.events[0].event.id == 1 && first.events[1].event.id == 2
-    assert first.session.first_ms == 10 && first.session.last_ms == 20 && first.events[0].received_ms == 50
+    assert first.session.first_ms == 10 && first.session.last_ms == 20
+    let metadata = first.events[0].microlytics
+    assert metadata.project == s.project && metadata.environment == s.environment
+    assert metadata.received_ms == 50 && metadata.ingest_delay_ms == .Some(40)
     let next = Page { session: 9, after: .Some(Cursor { occurred_ms: 20, id: 2 }), expected_events: .Some(3) }
     let last = timeline(mut reopened, s, next)?
     assert last.events.len() == 1 && last.events[0].event.id == 3 && !last.more
@@ -65,6 +68,30 @@ test "durable retry conflicts session order and recording erasure" {
         let dir = std.r#test.TempDir.with_prefix("events")?
         defer std.r#test.TempDir.close(move dir)?
         recovery(dir.path())?
+    }
+}
+
+test "timeline keeps nested client properties separate from scope and receipt time" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("metadata")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 42, environment: 7 }
+        let client = event(1, 0)
+        client.properties = std.json.decode<std.json.Value>("""
+            {"project":99,"received_ms":123,"microlytics":{"project":98,"environment":97,
+             "received_ms":456,"ingest_delay_ms":88},"nested":{"microlytics":{"project":96}}}
+            """)?
+        let batch = Batch { events: [move client, event(2, 1)] }
+        assert ingest(mut db, s, batch, 0)?.accepted == 2
+        let page = timeline(mut db, s, Page { session: 9 })?
+        assert page.events[0].event == batch.events[0]
+        let metadata = page.events[0].microlytics
+        assert metadata.project == 42 && metadata.environment == 7
+        assert metadata.received_ms == 0 && metadata.ingest_delay_ms == .Some(0)
+        assert page.events[1].microlytics.ingest_delay_ms.is_none()
+        assert std.json.encode(page.events[1]).contains("\"ingest_delay_ms\":null")
     }
 }
 
