@@ -1,0 +1,61 @@
+namespace microlytics.remote
+
+priv fn s3_env() -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.r#from([("MICROLYTICS_BUCKET", "tests"), ("AWS_REGION", "auto"),
+        ("AWS_ACCESS_KEY_ID", "test"), ("AWS_SECRET_ACCESS_KEY", "test-only")])?
+}
+
+priv fn rejected_config(move env: std.sys.EnvMap) needs { std.r#test.Asserts } fails { Remote } {
+    provide { std.sys.Env.Fixed(move env) } {
+        assert try { bucket_config()?; false } catch { Remote.Config => true, _ => ? }
+    }
+}
+
+test "S3 signs the requested host and path and keeps the base catalog host" {
+    for style in ["virtual", "path", "default"] {
+        let env = s3_env()?
+        if style != "default" { env = env.set("MICROLYTICS_S3_STYLE", style)? }
+        let endpoint = if style == "virtual" { "https://s3.example.invalid/" } else { "https://s3.example.invalid" }
+        env = env.set("MICROLYTICS_S3_ENDPOINT", endpoint)?
+        provide { std.sys.Env.Fixed(move env), std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+            let b = bucket_config()?
+            assert b.host == "s3.example.invalid"
+            let host = if style == "virtual" { "tests.s3.example.invalid" } else { "s3.example.invalid" }
+            let path = if style == "virtual" { "/scope/latest" } else { "/tests/scope/latest" }
+            http.ClientStubCtrl.on_get(path, 200, "")
+            request(b, "scope/latest", .None, .None)?
+            let sent = http.ClientStubCtrl.requests()
+            assert sent[0].url == "https://$host$path"
+            let signature = if style == "virtual" {
+                "712194e967321e02a24bdc3d397931f6968f6edf366ca6f50b1c82c8e0c2eefe"
+            } else { "e10d77b30ba31199fd978e4ef95b487cbc125be0bafedeaaed7757ead5e6b35d" }
+            assert sent[0].headers.get("authorization") == .Some("AWS4-HMAC-SHA256 Credential=test/19700101/auto/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=$signature")
+        }
+    }
+}
+
+test "S3 rejects malformed or conflicting endpoint settings" {
+    for value in ["", "host", "http://host", "ftp://host", "https://", "https:///", "https://host//",
+        "https://host/path", "https://host:443", "https://user@host", "https://host?q", "https://host#x",
+        "https://a..b", "https://.host", "https://host.", "https://-host", "https://host-", "https://a b"] {
+        rejected_config(s3_env()?.set("MICROLYTICS_S3_ENDPOINT", value)?)?
+    }
+    for style in ["", "auto", "Virtual"] {
+        rejected_config(s3_env()?.set("MICROLYTICS_S3_STYLE", style)?)?
+    }
+    let env = s3_env()?.set("MICROLYTICS_S3_HOST", "host")?
+    rejected_config(env.set("MICROLYTICS_S3_ENDPOINT", "https://host")?)?
+    rejected_config(s3_env()?.set("MICROLYTICS_S3_HOST", "host:9000")?)?
+}
+
+test "RustFS lab only uses its fixed path style target" {
+    let env = std.sys.EnvMap.r#from([("MICROLYTICS_RUSTFS_LAB", "1"), ("MICROLYTICS_BUCKET", "microlytics-lab"),
+        ("AWS_ACCESS_KEY_ID", "lab-local"), ("AWS_SECRET_ACCESS_KEY", "lab-disposable-only")])?
+    rejected_config(env.clone().set("MICROLYTICS_S3_STYLE", "virtual")?)?
+    rejected_config(env.clone().set("MICROLYTICS_S3_ENDPOINT", "https://host")?)?
+    provide { std.sys.Env.Fixed(move env), std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/microlytics-lab/latest", 200, "")
+        request(bucket_config()?, "latest", .None, .None)?
+        assert http.ClientStubCtrl.requests()[0].url == "http://store:9000/microlytics-lab/latest"
+    }
+}

@@ -1,6 +1,6 @@
 namespace microlytics.remote
 
-// Path-style S3 requests. Object keys consist only of fixed path segments,
+// Object keys consist only of fixed path segments,
 // decimal scope IDs and lowercase digests; no caller-supplied query strings.
 pub struct Bucket {
     pub host: str
@@ -9,6 +9,7 @@ pub struct Bucket {
     pub access: str
     pub secret: str
     pub lab: bool
+    pub virtual_hosted: bool = false
 }
 
 @derive(Copy, Show)
@@ -17,7 +18,10 @@ pub enum Remote { Config, Transport, Denied, Stale, Damaged, Occupied, TooLarge,
 priv fn digest(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }
 
 priv fn safe_label(text: str) -> bool {
-    if text.is_empty() || text == "." || text == ".." { return false }
+    if text.is_empty() || text.len() > 253 { return false }
+    for label in text.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+    }
     for c in text.chars() {
         if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' && c != '.' { return false }
     }
@@ -30,17 +34,32 @@ pub fn bucket_config() -> Bucket needs { std.sys.Env } fails { Remote } {
     let .Some(secret) = std.sys.Env.var("AWS_SECRET_ACCESS_KEY") else { fail .Config }
     let aws_region = std.sys.Env.var("AWS_REGION").unwrap_or("us-east-1")
     let lab = std.sys.Env.var("MICROLYTICS_RUSTFS_LAB") == .Some("1")
-    let host = if lab { "store:9000" } else {
-        std.sys.Env.var("MICROLYTICS_S3_HOST").unwrap_or("s3.$aws_region.amazonaws.com")
+    let virtual_hosted = match std.sys.Env.var("MICROLYTICS_S3_STYLE").unwrap_or("path") {
+        "path" => false,
+        "virtual" => true,
+        _ => fail Remote.Config,
+    }
+    let configured_host = std.sys.Env.var("MICROLYTICS_S3_HOST")
+    let endpoint = std.sys.Env.var("MICROLYTICS_S3_ENDPOINT")
+    let host = if lab {
+        if virtual_hosted || endpoint.is_some() || configured_host.is_some() { fail .Config }
+        "store:9000"
+    } else if endpoint is .Some(url) {
+        if configured_host.is_some() || !url.starts_with("https://") || url.len() <= 8 { fail .Config }
+        let end = if url.ends_with("/") { url.len() - 1 } else { url.len() }
+        url[8..end].clone()
+    } else {
+        configured_host.unwrap_or("s3.$aws_region.amazonaws.com")
     }
     if !safe_label(bucket) || !safe_label(aws_region) || (!lab && !safe_label(host)) ||
+        (virtual_hosted && bucket.len() + 1 + host.len() > 253) ||
         access.is_empty() || secret.is_empty() || std.sys.Env.var("AWS_SESSION_TOKEN").is_some() {
         fail .Config
     }
     if lab && (bucket != "microlytics-lab" || access != "lab-local" || secret != "lab-disposable-only") {
         fail .Config
     }
-    Bucket { host, bucket, aws_region, access, secret, lab }
+    Bucket { host, bucket, aws_region, access, secret, lab, virtual_hosted }
 }
 
 priv fn request(b: Bucket, key: str, move body: Option<Vec<u8>>, condition: Option<str>)
@@ -49,10 +68,11 @@ priv fn request(b: Bucket, key: str, move body: Option<Vec<u8>>, condition: Opti
     let day = date[0..10].clone().replace("-", "")
     let time = date[11..19].clone().replace(":", "")
     let stamp = "${day}T${time}Z"
-    let path = "/${b.bucket}/$key"
+    let host = if b.virtual_hosted { "${b.bucket}.${b.host}" } else { b.host.clone() }
+    let path = if b.virtual_hosted { "/$key" } else { "/${b.bucket}/$key" }
     let method = if body.is_some() { "PUT" } else { "GET" }
     let payload = if body is .Some(data) { digest(data) } else { digest("") }
-    let headers = "host:${b.host}\nx-amz-content-sha256:$payload\nx-amz-date:$stamp\n"
+    let headers = "host:$host\nx-amz-content-sha256:$payload\nx-amz-date:$stamp\n"
     let signed = "host;x-amz-content-sha256;x-amz-date"
     let canonical = "$method\n$path\n\n$headers\n$signed\n$payload"
     let scope = "$day/${b.aws_region}/s3/aws4_request"
@@ -64,7 +84,7 @@ priv fn request(b: Bucket, key: str, move body: Option<Vec<u8>>, condition: Opti
     let signature = std.enc.hex_str(std.crypto.hmac_sha256(key_bytes, message))
     let authorization = "AWS4-HMAC-SHA256 Credential=${b.access}/$scope, SignedHeaders=$signed, Signature=$signature"
     let scheme = if b.lab { "http" } else { "https" }
-    let url = "$scheme://${b.host}$path"
+    let url = "$scheme://$host$path"
     let req = match move body {
         .Some(bytes) => http.ClientRequest.put(url).with_bytes_body(move bytes),
         .None => http.ClientRequest.get(url),
