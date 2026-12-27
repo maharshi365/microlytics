@@ -1,0 +1,112 @@
+namespace microlytics.lab
+
+test "project environment and half open interval isolate repeated actor IDs" {
+    let scope = Scope { project: 1, environment: 2 }
+    let rows: Vec<Event> = []
+    for i in 0..5 {
+        let s = if i == 0 { Scope { project: 2, environment: 2 } }
+            else if i == 1 { Scope { project: 1, environment: 1 } } else { scope }
+        rows.push(Event { scope: s, actor: 7, id: i, occurred_ms: 10 + i, received_ms: 21, kind: 3 })
+    }
+    let part = seal(move rows)
+    let q = Query { scope, start_ms: 10, end_ms: 14, actor: .Some(7) }
+    let got = scan(part, q)
+    assert got.answer == Answer { count: 2, id_sum: 5 }
+    assert got.examined == 3
+}
+
+test "compaction matches a full rebuild including late events" (seed: u64) {
+    let rows = generate(251, seed)
+    let a = seal(rows.slice(0, 113))
+    let b = seal(rows.slice(113, rows.len()))
+    let compacted = merge(a, b)
+    let q = Query { scope: Scope { project: 1, environment: 0 }, start_ms: 0,
+        end_ms: 1700000001000, kind: .Some(seed % 16) }
+    assert scan(compacted, q).answer == reference(rows, q)
+    assert encode(compacted).view_of() == encode(seal(move rows)).view_of()
+}
+
+test "odd compaction carries the unpaired part without rewriting it" (seed: u64) {
+    let rows = generate(101, seed)
+    let result = compact([seal(rows.slice(0, 1)), seal(rows.slice(1, 51)), seal(rows.slice(51, 101))])
+    assert result.rewritten == 201
+    assert encode(result.part).view_of() == encode(seal(move rows)).view_of()
+}
+
+// A durable journal survives a simulated process crash. The pending merge
+// is volatile. Publication advances the cut and replaces the base together.
+// This exercises the real seal/merge/scan under a model of storage faults.
+priv fn schedule(mut tape: std.Tape) -> verify.Check {
+    let source = generate(32, tape.pick(100000))
+    let accepted: Vec<Event> = []
+    let journal: Vec<Event> = []
+    let base = seal([])
+    let cut: u64 = 0
+    let pending: Option<Part> = .None
+    let next_cut: u64 = 0
+    for step in 0..64 {
+        let action = tape.pick(8)
+        if action < 4 {
+            let e = source[tape.pick(source.len())]
+            // Lost response: a retry can arrive after any publication.
+            if !accepted.contains(e) { accepted.push(e) }
+            let seen = false
+            for prior in journal {
+                if prior.scope == e.scope && prior.id == e.id { seen = true }
+            }
+            if !seen { journal.push(e) }
+        } else if action == 4 {
+            next_cut = journal.len()
+            pending = .Some(merge(base, seal(journal.slice(cut, next_cut))))
+        } else if action == 5 {
+            if pending.is_some() {
+                let staged = std.mem.replace(mut pending, .None)
+                if staged is .Some(p) {
+                    base = move p
+                    cut = next_cut
+                }
+            }
+        } else if action == 6 {
+            pending = .None
+        }
+        let target = source[tape.pick(source.len())]
+        let q = Query { scope: target.scope, start_ms: 0, end_ms: std.u64.MAX,
+            actor: if tape.pick(2) == 0 { .None } else { .Some(target.actor) } }
+        let got = scan(base, q).answer
+        let tail = scan(seal(journal.slice(cut, journal.len())), q).answer
+        got.count += tail.count
+        got.id_sum += tail.id_sum
+        if got != reference(accepted, q) {
+            return .Fail { op: "snapshot", kind: .Custom("coverage"), detail: "wrong result at step $step" }
+        }
+    }
+    .Pass
+}
+
+test "DST retries crashes and writes during compaction" (seed: u64) {
+    let proof = verify.simulate("parts", verify.CampaignOptions { seed, trials: 8 }) { mut tape, mut _reach =>
+        schedule(mut tape)
+    }
+    proof.assert_ok()
+}
+
+test "group counts use scope and type and count each matching user once" {
+    let scope = Scope { project: 2, environment: 1 }
+    let other = Scope { project: 2, environment: 2 }
+    let links = [
+        Membership { scope, actor: 8, group_type: 1, group_id: 3 },
+        Membership { scope, actor: 8, group_type: 1, group_id: 4 },
+        Membership { scope, actor: 9, group_type: 2, group_id: 3 },
+        Membership { scope: other, actor: 10, group_type: 1, group_id: 3 },
+    ]
+    let part = seal([
+        Event { scope, actor: 8, id: 1, occurred_ms: 1, received_ms: 2, kind: 1 },
+        Event { scope, actor: 8, id: 2, occurred_ms: 2, received_ms: 3, kind: 2 },
+        Event { scope, actor: 8, id: 3, occurred_ms: 3, received_ms: 4, kind: 2 },
+        Event { scope, actor: 9, id: 4, occurred_ms: 3, received_ms: 4, kind: 2 },
+        Event { scope, actor: 10, id: 5, occurred_ms: 3, received_ms: 4, kind: 2 },
+    ])
+    let q = Query { scope, start_ms: 2, end_ms: 4, kind: .Some(2) }
+    assert unique_actors(part, q, .None).answer.count == 3
+    assert unique_actors(part, q, .Some(members(links, scope, 1, 3))).answer == Answer { count: 1, id_sum: 8 }
+}

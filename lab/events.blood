@@ -1,0 +1,203 @@
+namespace microlytics.lab
+
+// Interned IDs in this fixture are local to a project and environment.
+@derive(Copy, Eq)
+pub struct Scope { pub project: u64, pub environment: u64 }
+
+@derive(Copy, Eq)
+pub struct Event {
+    pub scope: Scope
+    pub id: u64
+    pub actor: u64
+    pub occurred_ms: u64
+    pub received_ms: u64
+    pub kind: u64
+}
+
+// A group can contain many actors; an actor can have several group types.
+@derive(Copy, Eq)
+pub struct Membership {
+    pub scope: Scope
+    pub actor: u64
+    pub group_type: u64
+    pub group_id: u64
+}
+
+pub struct Group { priv scope: Scope, priv actors: Set<u64> }
+
+pub fn members(links: [Membership], scope: Scope, group_type: u64, group_id: u64) -> Group {
+    let actors = Set.new<u64>()
+    for link in links {
+        if link.scope == scope && link.group_type == group_type && link.group_id == group_id {
+            actors.insert(link.actor)
+        }
+    }
+    Group { scope, actors: move actors }
+}
+
+@derive(Copy)
+pub struct Query {
+    pub scope: Scope
+    pub start_ms: u64
+    pub end_ms: u64
+    pub actor: Option<u64> = .None
+    pub kind: Option<u64> = .None
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Answer {
+    pub count: u64 = 0
+    pub id_sum: u64 = 0
+}
+
+@derive(Copy)
+pub struct Scan {
+    pub answer: Answer
+    pub examined: u64
+}
+
+// The oracle deliberately does not share filters or ordering with the index.
+pub fn reference(rows: [Event], q: Query) -> Answer {
+    let result = Answer {}
+    for e in rows {
+        if e.scope != q.scope || e.occurred_ms < q.start_ms || e.occurred_ms >= q.end_ms { continue }
+        if q.actor is .Some(a) { if a != e.actor { continue } }
+        if q.kind is .Some(k) { if k != e.kind { continue } }
+        result.count += 1
+        result.id_sum = result.id_sum.wrapping_add(e.id)
+    }
+    result
+}
+
+priv fn order(a: Event, b: Event) -> Ordering {
+    if a.scope.project != b.scope.project { return a.scope.project.cmp(b.scope.project) }
+    if a.scope.environment != b.scope.environment { return a.scope.environment.cmp(b.scope.environment) }
+    if a.actor != b.actor { return a.actor.cmp(b.actor) }
+    if a.occurred_ms != b.occurred_ms { return a.occurred_ms.cmp(b.occurred_ms) }
+    a.id.cmp(b.id)
+}
+
+// First candidate layout. Only the lab depends on its physical representation.
+pub struct Part { priv rows: Vec<Event> }
+
+pub fn seal(move rows: Vec<Event>) -> Part {
+    rows.sort_by { a, b => order(a, b) }
+    Part { rows: move rows }
+}
+
+pub fn merge(left: Part, right: Part) -> Part {
+    let out = Vec.with_capacity<Event>(left.rows.len() + right.rows.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.rows.len() || j < right.rows.len() {
+        if j == right.rows.len() || (i < left.rows.len() && order(left.rows[i], right.rows[j]) is .Less) {
+            out.push(left.rows[i])
+            i += 1
+        } else {
+            out.push(right.rows[j])
+            j += 1
+        }
+    }
+    Part { rows: move out }
+}
+
+pub struct Compacted { pub part: Part, pub rewritten: u64 }
+
+// Pair adjacent parts in rounds. Carry an odd part without rewriting it.
+pub fn compact(move parts: Vec<Part>) -> Compacted {
+    let rewritten: u64 = 0
+    while parts.len() > 1 {
+        let next = Vec.with_capacity<Part>((parts.len() + 1) / 2)
+        while parts.len() >= 2 {
+            let a = parts.pop() ?? seal([])
+            let b = parts.pop() ?? seal([])
+            rewritten += a.rows.len() + b.rows.len()
+            next.push(merge(a, b))
+        }
+        if !parts.is_empty() { next.push(parts.pop() ?? seal([])) }
+        parts = move next
+    }
+    Compacted { part: parts.pop() ?? seal([]), rewritten }
+}
+
+priv fn prefix(e: Event, q: Query) -> Ordering {
+    if e.scope.project != q.scope.project { return e.scope.project.cmp(q.scope.project) }
+    if e.scope.environment != q.scope.environment { return e.scope.environment.cmp(q.scope.environment) }
+    if q.actor is .Some(a) { return e.actor.cmp(a) }
+    .Equal
+}
+
+priv fn lower_bound(part: Part, q: Query) -> u64 {
+    let lo: u64 = 0
+    let hi = part.rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if prefix(part.rows[mid], q) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn scan(part: Part, q: Query) -> Scan {
+    let lo = lower_bound(part, q)
+    let result = Scan { answer: Answer {}, examined: 0 }
+    for i in lo..part.rows.len() {
+        let e = part.rows[i]
+        if !(prefix(e, q) is .Equal) { break }
+        result.examined += 1
+        if e.occurred_ms >= q.start_ms && e.occurred_ms < q.end_ms &&
+            (q.kind.is_none() || q.kind == .Some(e.kind)) {
+            result.answer.count += 1
+            result.answer.id_sum = result.answer.id_sum.wrapping_add(e.id)
+        }
+    }
+    result
+}
+
+// Consecutive rows for one actor need only one distinct-count update.
+pub fn unique_actors(part: Part, q: Query, group: Option<Group>) -> Scan {
+    let result = Scan { answer: Answer {}, examined: 0 }
+    let last: Option<u64> = .None
+    for i in lower_bound(part, q)..part.rows.len() {
+        let e = part.rows[i]
+        if !(prefix(e, q) is .Equal) { break }
+        result.examined += 1
+        if last == .Some(e.actor) || e.occurred_ms < q.start_ms || e.occurred_ms >= q.end_ms { continue }
+        if q.kind is .Some(k) { if k != e.kind { continue } }
+        if group is .Some(g) { if g.scope != q.scope || !g.actors.contains(e.actor) { continue } }
+        last = .Some(e.actor)
+        result.answer.count += 1
+        result.answer.id_sum = result.answer.id_sum.wrapping_add(e.actor)
+    }
+    result
+}
+
+// Uncompressed fixed-width transport for I/O comparisons, not a persistent format.
+pub fn encode(part: Part) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(part.rows.len() * 56)
+    for e in part.rows {
+        out.push_u64_le(e.scope.project)
+        out.push_u64_le(e.scope.environment)
+        out.push_u64_le(e.actor)
+        out.push_u64_le(e.occurred_ms)
+        out.push_u64_le(e.id)
+        out.push_u64_le(e.received_ms)
+        out.push_u64_le(e.kind)
+    }
+    out
+}
+
+pub fn generate(n: u64, seed: u64) -> Vec<Event> {
+    let rows = Vec.with_capacity<Event>(n)
+    let x = seed
+    for i in 0..n {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let t = 1700000000000 + i * 10
+        let project = if x % 10 < 7 { 1 } else { 2 + (x >> 16) % 100 }
+        let scope = Scope { project, environment: (x >> 12) % 3 }
+        let actor = if (x >> 20) % 5 == 0 { 1 } else { 2 + (x >> 24) % 100000 }
+        let lag = if (x >> 36) % 20 == 0 { 86400000 } else { (x >> 32) % 1000 }
+        rows.push(Event { scope, id: i + 1, actor, occurred_ms: t - lag,
+            received_ms: t, kind: (x >> 48) % 16 })
+    }
+    rows
+}

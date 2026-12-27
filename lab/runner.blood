@@ -1,0 +1,243 @@
+namespace microlytics.lab
+
+@derive(std.Json)
+pub struct Sample {
+    pub schema: u64 = 1
+    pub workload: str = "skewed_events_v1"
+    pub layout: str = "scope_actor_time_v1"
+    pub operation: str
+    pub backend: str
+    pub seed: u64
+    pub iteration: u64
+    pub rows: u64
+    pub part_rows: u64
+    pub elapsed_ns: u64
+    pub allocations: u64
+    pub allocated_bytes: u64
+    pub buffer_copies: u64
+    pub examined: Option<u64> = .None
+    pub matched: Option<u64> = .None
+    pub io_bytes: Option<u64> = .None
+    pub rows_rewritten: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct Run { rows: u64, seed: u64, iteration: u64, part_rows: u64 = 1 }
+@derive(Copy)
+priv struct Start { ns: u64, allocs: u64, bytes: u64, copies: u64 }
+
+priv fn begin() -> Start {
+    let allocs = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    let copies = std.perf.buffer_copies()
+    Start { ns: std.perf.now_ns(), allocs, bytes, copies }
+}
+
+priv fn finish(start: Start, run: Run, operation: str, backend: str) -> Sample {
+    let elapsed_ns = std.perf.now_ns() - start.ns
+    let allocations = std.perf.heap_allocs() - start.allocs
+    let allocated_bytes = std.perf.heap_bytes() - start.bytes
+    let buffer_copies = std.perf.buffer_copies() - start.copies
+    Sample { operation: operation.clone(), backend: backend.clone(), rows: run.rows, part_rows: run.part_rows,
+        seed: run.seed, iteration: run.iteration,
+        elapsed_ns, allocations, allocated_bytes, buffer_copies }
+}
+
+priv fn emit(sample: Sample) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${std.json.encode(sample)}\n")?
+}
+
+priv fn compare(run: Run, rows: [Event], part: Part, query: Query, label: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let a = begin()
+    let want = reference(rows, query)
+    let baseline = finish(a, run, label, "memory")
+    baseline.layout = "unsorted_reference_v1"
+    baseline.examined = .Some(rows.len())
+    baseline.matched = .Some(want.count)
+    let b = begin()
+    let got = scan(part, query)
+    let candidate = finish(b, run, label, "memory")
+    if got.answer != want { fail std.sys.io(.Invalid, "query mismatch: $label") }
+    candidate.examined = .Some(got.examined)
+    candidate.matched = .Some(got.answer.count)
+    emit(baseline)?
+    emit(candidate)?
+}
+
+priv fn distinct(run: Run, rows: [Event], part: Part, scope: Scope, grouped: bool)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let q = Query { scope, start_ms: 0, end_ms: std.u64.MAX }
+    let operation = if grouped { "group_unique_actors" } else { "unique_actors" }
+    let filter: Option<Group> = .None
+    if grouped {
+        let links: Vec<Membership> = []
+        for actor in 1..100002 {
+            if actor % 10 == 1 { links.push(Membership { scope, actor, group_type: 1, group_id: 1 }) }
+        }
+        filter = .Some(members(links, scope, 1, 1))
+    }
+    let a = begin()
+    let actors = Set.new<u64>()
+    for e in rows { if e.scope == scope && (!grouped || e.actor % 10 == 1) { actors.insert(e.actor) } }
+    let baseline = finish(a, run, operation, "memory")
+    baseline.layout = "unsorted_reference_v1"
+    baseline.examined = .Some(rows.len())
+    baseline.matched = .Some(actors.len())
+    let b = begin()
+    let got = unique_actors(part, q, filter)
+    let candidate = finish(b, run, operation, "memory")
+    let sum: u64 = 0
+    for actor in actors.items_view() { sum += actor }
+    if got.answer.count != actors.len() || got.answer.id_sum != sum {
+        fail std.sys.io(.Invalid, "distinct mismatch")
+    }
+    candidate.examined = .Some(got.examined)
+    candidate.matched = .Some(got.answer.count)
+    emit(baseline)?
+    emit(candidate)?
+}
+
+priv fn disk(run: Run, dir: std.r#test.TempDir, root: str, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = dir.join("part")?
+    let a = begin()
+    std.sys.Fs.write_durable(path, data, .Stable)?
+    let write = finish(a, run, "stable_replace", root)
+    write.io_bytes = .Some(data.len())
+    let b = begin()
+    let loaded = std.sys.Fs.read(path)?
+    let read = finish(b, run, "read_after_write", root)
+    read.io_bytes = .Some(loaded.len())
+    if loaded.view_of() != data { fail std.sys.io(.Invalid, "disk round trip mismatch") }
+    emit(write)?
+    emit(read)?
+}
+
+// Explicit opt-in only. URLs are short-lived capabilities for one disposable
+// object. Never include them in samples or propagate transport diagnostics.
+priv fn object_io(run: Run, move data: std.bytes.Bytes, put_url: str, get_url: str)
+    needs { http.Client, std.sys.Stdio } fails { std.sys.IoError } {
+    let original = std.bytes.Bytes.into_vec(move data)
+    let put = http.ClientRequest.put(put_url).with_bytes_body(original.clone())
+    let get = http.ClientRequest.get(get_url).with_max_response_bytes(original.len())
+    let a = begin()
+    let sent = try http.Client.execute(put)
+    let write = finish(a, run, "object_put", "s3")
+    let .Ok(response) = sent else { fail std.sys.io(.Invalid, "object PUT failed") }
+    if response.status != 200 { fail std.sys.io(.Invalid, "object PUT status ${response.status}") }
+    write.io_bytes = .Some(original.len())
+    let b = begin()
+    let loaded = try http.Client.execute(get)
+    let read = finish(b, run, "object_get", "s3")
+    let .Ok(reply) = loaded else { fail std.sys.io(.Invalid, "object GET failed") }
+    if reply.status != 200 || reply.body != original { fail std.sys.io(.Invalid, "object read mismatch") }
+    read.io_bytes = .Some(reply.body.len())
+    emit(write)?
+    emit(read)?
+}
+
+priv fn iteration(run: Run, root: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, http.Client } fails { std.sys.IoError } {
+    let rows = generate(run.rows, run.seed)
+    let batches: Vec<Vec<Event>> = []
+    let offset: u64 = 0
+    while offset < run.rows {
+        let end = std.num.min(run.rows, offset + run.part_rows)
+        batches.push(rows.slice(offset, end))
+        offset = end
+    }
+    let parts = Vec.with_capacity<Part>(batches.len())
+    let a = begin()
+    while !batches.is_empty() { parts.push(seal(batches.pop() ?? [])) }
+    let creation = finish(a, run, "seal_parts", "memory")
+    let b = begin()
+    let compacted = compact(move parts)
+    let compaction = finish(b, run, "merge_parts", "memory")
+    compaction.rows_rewritten = .Some(compacted.rewritten)
+    let part = move compacted.part
+    let c = begin()
+    let data = encode(part)
+    let encoding = finish(c, run, "encode_fixed_width", "memory")
+    encoding.io_bytes = .Some(data.len())
+    if data.len() != run.rows * 56 { fail std.sys.io(.Invalid, "part size mismatch") }
+    emit(creation)?
+    emit(compaction)?
+    emit(encoding)?
+    let q = Query { scope: Scope { project: 1, environment: 0 }, start_ms: 0, end_ms: std.u64.MAX }
+    compare(run, rows, part, q, "scope_count")?
+    distinct(run, rows, part, q.scope, false)?
+    distinct(run, rows, part, q.scope, true)?
+    q.actor = .Some(1)
+    compare(run, rows, part, q, "hot_actor")?
+    let target = rows[run.rows / 2]
+    q.actor = .Some(target.actor)
+    q.scope = target.scope
+    compare(run, rows, part, q, "actor_lookup")?
+    q.actor = .None
+    q.kind = .Some(target.kind)
+    q.start_ms = 1700000000000
+    q.end_ms = q.start_ms + run.rows * 5
+    compare(run, rows, part, q, "kind_time_window")?
+    if root == "s3" {
+        let .Some(put) = std.sys.Env.var("MICROLYTICS_BENCH_PUT_URL") else { fail std.sys.io(.Invalid, "missing benchmark PUT URL") }
+        let .Some(get) = std.sys.Env.var("MICROLYTICS_BENCH_GET_URL") else { fail std.sys.io(.Invalid, "missing benchmark GET URL") }
+        if !put.starts_with("https://") || !get.starts_with("https://") {
+            fail std.sys.io(.Invalid, "benchmark URLs must use HTTPS")
+        }
+        object_io(run, move data, put, get)?
+    } else if !root.is_empty() && root != "memory" {
+        let dir = std.r#test.TempDir.new_in(root, "microlytics")?
+        let result = try disk(run, dir, root, data.view_of())
+        std.r#test.TempDir.close(move dir)?
+        if result is .Err(e) { fail e }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "summary" {
+        summarize()?
+        return 0
+    }
+    if args.len() < 3 || args.len() > 5 {
+        std.sys.Stdio.eprintln("usage: lab ROWS SEED ITERATIONS [memory|ABSOLUTE_SCRATCH_DIRECTORY|s3] [PART_ROWS]")
+        std.sys.Stdio.eprintln("       lab summary < samples.jsonl")
+        return 2
+    }
+    let rows = std.num.parse_u64(args[0])?
+    let seed = std.num.parse_u64(args[1])?
+    let repeats = std.num.parse_u64(args[2])?
+    if rows < 2 || rows > 10000000 || repeats == 0 || repeats > 10000 {
+        std.sys.Stdio.eprintln("rows: 2..10000000; iterations: 1..10000")
+        return 2
+    }
+    let root = if args.len() >= 4 { args[3] } else { "memory" }
+    let part_rows = if args.len() == 5 { std.num.parse_u64(args[4])? } else { (rows + 1) / 2 }
+    if part_rows == 0 || part_rows > rows || (rows - 1) / part_rows >= 65536 {
+        std.sys.Stdio.eprintln("part rows must be 1..ROWS and produce at most 65536 parts")
+        return 2
+    }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        for i in 0..repeats { iteration(Run { rows, seed, iteration: i, part_rows }, root)? }
+    }
+    0
+}
+
+pub fn bench_merge_parts(mut b: std.perf.Bencher) -> u64 {
+    let left = seal(generate(5000, 42))
+    let right = seal(generate(5000, 43))
+    let total: u64 = 0
+    while b.step() {
+        let combined = merge(left, right)
+        total = total.wrapping_add(combined.rows.len().black_box())
+    }
+    total
+}
+
+pub fn bench_actor_lookup(mut b: std.perf.Bencher) -> u64 {
+    let part = seal(generate(10000, 42))
+    let q = Query { scope: Scope { project: 1, environment: 0 }, start_ms: 0,
+        end_ms: std.u64.MAX, actor: .Some(1) }
+    let total: u64 = 0
+    while b.step() { total = total.wrapping_add(scan(part, q).answer.count.black_box()) }
+    total
+}

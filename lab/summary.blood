@@ -1,0 +1,76 @@
+namespace microlytics.lab
+
+priv struct Series { first: Sample, timings: Vec<u64> }
+
+@derive(std.Json)
+priv struct Summary {
+    schema: u64
+    workload: str
+    seed: u64
+    rows: u64
+    part_rows: u64
+    rows_rewritten: Option<u64>
+    operation: str
+    layout: str
+    backend: str
+    samples: u64
+    first_ns: u64
+    p50_ns: u64
+    p95_ns: Option<u64>
+    p99_ns: Option<u64>
+    max_ns: u64
+}
+
+priv fn percentile(sorted: [u64], pct: u64) -> u64 {
+    sorted[(sorted.len() * pct - 1) / 100]
+}
+
+// One input stream per invocation. Keep the initial sample separate from
+// subsequent runs; a process's first read does not imply a cold disk cache.
+priv fn summarize() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let input = std.sys.Stdio.read_all_bytes(67108864)?.to_str()?
+    let series: Vec<Series> = []
+    for line in input.lines() {
+        if line.is_empty() { continue }
+        let s = std.json.decode<Sample>(line)?
+        if s.schema != 1 { fail std.sys.io(.Invalid, "unknown sample schema") }
+        let found = for item in mut series {
+            if item.first.rows != s.rows || item.first.part_rows != s.part_rows ||
+                item.first.seed != s.seed || item.first.workload != s.workload {
+                fail std.sys.io(.Invalid, "mixed workloads")
+            }
+            if item.first.operation == s.operation && item.first.backend == s.backend && item.first.layout == s.layout {
+                if s.iteration != item.timings.len() + 1 || s.matched != item.first.matched ||
+                    s.examined != item.first.examined || s.io_bytes != item.first.io_bytes ||
+                    s.rows_rewritten != item.first.rows_rewritten {
+                    fail std.sys.io(.Invalid, "inconsistent sample series")
+                }
+                item.timings.push(s.elapsed_ns)
+                break true
+            }
+        } else { false }
+        if !found {
+            if s.iteration != 0 { fail std.sys.io(.Invalid, "missing first sample") }
+            series.push(Series { first: move s, timings: [] })
+        }
+    }
+    if series.is_empty() { fail std.sys.io(.Invalid, "empty sample stream") }
+    let n = series[0].timings.len()
+    if n == 0 { fail std.sys.io(.Invalid, "summary requires at least two iterations") }
+    for item in series {
+        if item.timings.len() != n { fail std.sys.io(.Invalid, "incomplete series") }
+    }
+    for item in mut series {
+        item.timings.sort()
+        let summary = Summary {
+            schema: 1, workload: item.first.workload.clone(), seed: item.first.seed, rows: item.first.rows,
+            part_rows: item.first.part_rows, rows_rewritten: item.first.rows_rewritten,
+            operation: item.first.operation.clone(), layout: item.first.layout.clone(), backend: item.first.backend.clone(),
+            samples: n, first_ns: item.first.elapsed_ns, p50_ns: percentile(item.timings, 50),
+            p95_ns: if n >= 20 { .Some(percentile(item.timings, 95)) } else { .None },
+            p99_ns: if n >= 100 { .Some(percentile(item.timings, 99)) } else { .None },
+            max_ns: item.timings[n - 1],
+        }
+        std.sys.Stdio.write_out("${std.json.encode(summary)}\n")?
+    }
+}

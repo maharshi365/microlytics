@@ -1,0 +1,43 @@
+namespace microlytics.lab
+
+test "object mismatch cannot produce a successful benchmark" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        http.ClientStubCtrl.on_put("/part", 200, "")
+        http.ClientStubCtrl.on_get("/part", 200, "bad")
+        let data = std.bytes.Bytes.new()
+        data.push_str("abc")
+        let url = "https://example.org/part"
+        let result = try object_io(Run { rows: 1, seed: 0, iteration: 0 }, move data, url, url)
+        assert result.is_err()
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+test "object timings require a verified round trip without leaking URLs" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        http.ClientStubCtrl.on_put("/part", 200, "")
+        http.ClientStubCtrl.on_get("/part", 200, "abc")
+        let data = std.bytes.Bytes.new()
+        data.push_str("abc")
+        let url = "https://example.org/part"
+        object_io(Run { rows: 1, seed: 0, iteration: 0 }, move data, url, url)?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("object_put") && output.contains("object_get")
+        assert !output.contains("example.org")
+    }
+}
+
+test "summary excludes first sample and suppresses undersampled tails" {
+    provide { std.sys.Stdio.Capture } {
+        for i in 0..21 {
+            let s = Sample { seed: 42, rows: 10, part_rows: 5, iteration: i, operation: "merge", backend: "memory",
+                elapsed_ns: if i == 0 { 900 } else { 21 - i }, allocations: 0, allocated_bytes: 0, buffer_copies: 0 }
+            std.sys.Stdio.Capture.feed_text("${std.json.encode(s)}\n")
+        }
+        summarize()?
+        let result = std.json.decode<Summary>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert result.first_ns == 900 && result.max_ns == 20
+        assert result.samples == 20 && result.p50_ns == 10
+        assert result.p95_ns == .Some(19) && result.p99_ns.is_none()
+    }
+}
