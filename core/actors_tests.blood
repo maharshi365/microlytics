@@ -1,0 +1,111 @@
+namespace microlytics.core
+
+test "actor filters deduplicate users and preserve skew, time bounds and self joins" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actor-filter")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 71, environment: 0 }
+        let events: Vec<Event> = []
+        for i in 0..400 {
+            events.push(Event { id: i + 1, actor: 9, session: 9, occurred_ms: 10, name: "view" })
+        }
+        events.push(Event { id: 401, actor: 9, session: 9, occurred_ms: 9, name: "view" })
+        events.push(Event { id: 402, actor: 9, session: 9, occurred_ms: 20, name: "buy" })
+        events.push(Event { id: 403, actor: 3, session: 3, occurred_ms: 11, name: "view" })
+        events.push(Event { id: 404, actor: 4, session: 4, occurred_ms: 11, name: "buy" })
+        events.push(Event { id: 405, actor: 5, session: 5, occurred_ms: 11, name: "view" })
+        events.push(Event { id: 406, actor: 9, session: 9, occurred_ms: 19, name: "buy" })
+        events.push(Event { id: 407, actor: 9, session: 9, occurred_ms: 18, name: "buy" })
+        ingest(mut db, s, Batch { events: move events }, 21)?
+        let q = ActorQuery { start_ms: 10, end_ms: 20, name: .Some("view"),
+            actors: .Some([9, 3, 4, 9, 99]) }
+        let grouped = actor_counts(mut db, s, q)?
+        assert grouped.groups == [ActorGroup { actor: 3, count: 1 }, ActorGroup { actor: 9, count: 400 }]
+        q.join_name = .Some("buy")
+        let joined = actor_counts(mut db, s, q)?
+        assert joined.groups == [ActorGroup { actor: 9, count: 800 }]
+        assert joined.scanned == 407
+        q.join_name = .Some("view")
+        assert actor_counts(mut db, s, q)?.groups == [
+            ActorGroup { actor: 3, count: 1 }, ActorGroup { actor: 9, count: 160000 }]
+        q.name = .None
+        q.actors = .None
+        assert actor_counts(mut db, s, q)?.groups == [
+            ActorGroup { actor: 3, count: 1 }, ActorGroup { actor: 5, count: 1 },
+            ActorGroup { actor: 9, count: 160800 }]
+        q.actors = .Some([9])
+        assert actor_counts(mut db, s, q)?.groups == [ActorGroup { actor: 9, count: 160800 }]
+        q.actors = .Some([99, 99])
+        assert actor_counts(mut db, s, q)?.groups.is_empty()
+        q.actors = .Some([])
+        let empty = actor_counts(mut db, s, q)?
+        assert empty.groups.is_empty() && empty.scanned == 0 && empty.bytes_supplied == 0
+        q.at_sequence = .Some(2)
+        assert try { actor_counts(mut db, s, q)?; false } catch { Error.Behind => true, _ => ? }
+        q.start_ms = 20
+        assert try { actor_counts(mut db, s, q)?; false } catch { Error.Invalid => true, _ => ? }
+    }
+}
+
+test "broad actor scan returns all 100000 groups in ascending order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actor-wide")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 73, environment: 0 }
+        let parts: Vec<Vec<u8>> = []
+        for i in 0..200 {
+            let events: Vec<Event> = []
+            let indexes: Vec<u64> = []
+            for j in 0..500 {
+                let id = 100000 - (i * 500 + j)
+                events.push(Event { id, actor: id, session: id, occurred_ms: 1, name: "a" })
+                indexes.push(j)
+            }
+            parts.push(std.bytes.Bytes.into_vec(pack(events, indexes)))
+        }
+        compaction_inputs(mut db, s, parts)?
+        let r = actor_counts(mut db, s, ActorQuery { start_ms: 0, end_ms: 2 })?
+        assert r.groups.len() == 100000 && r.scanned == 100000
+        for i in 0..r.groups.len() {
+            assert r.groups[i].actor == i + 1 && r.groups[i].count == 1
+        }
+    }
+}
+
+test "actor join spans parts and respects historical cuts before and after compaction" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actor-block")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 72, environment: 0 }
+        let parts: Vec<Vec<u8>> = []
+        for i in 0..65 {
+            parts.push(compaction_part(1, if i % 2 == 0 { "buy" } else { "view" }))
+        }
+        compaction_inputs(mut db, s, parts)?
+        let q = ActorQuery { start_ms: 1, end_ms: 2, name: .Some("view"), join_name: .Some("buy") }
+        let before = actor_counts(mut db, s, q)?
+        assert before.sequence == 65 && before.groups.len() == 1 && before.groups[0].count == 1056
+        q.at_sequence = .Some(5)
+        let pinned = actor_counts(mut db, s, q)?
+        assert pinned.sequence == 5 && pinned.groups[0].count == 6
+        compact(mut db, s, 1)?
+        let after = actor_counts(mut db, s, q)?
+        assert after.groups == pinned.groups && after.bytes_supplied == pinned.bytes_supplied && after.scanned == 5
+        q.at_sequence = .None
+        assert actor_counts(mut db, s, q)?.groups == before.groups
+        q.start_ms = 2
+        q.end_ms = 3
+        q.at_sequence = .Some(5)
+        let skipped = actor_counts(mut db, s, q)?
+        assert skipped.blocks_skipped == 1 && skipped.bytes_supplied == 0 && skipped.groups.is_empty()
+        q.full_scan = true
+        let full = actor_counts(mut db, s, q)?
+        assert full.groups == skipped.groups && full.scanned == 5 && full.bytes_supplied == pinned.bytes_supplied
+    }
+}

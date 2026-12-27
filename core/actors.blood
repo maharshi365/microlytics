@@ -1,0 +1,186 @@
+namespace microlytics.core
+
+pub struct ActorQuery {
+    pub start_ms: u64
+    pub end_ms: u64
+    pub name: Option<str> = .None
+    pub actors: Option<Vec<u64>> = .None
+    pub join_name: Option<str> = .None
+    pub at_sequence: Option<u64> = .None
+    pub full_scan: bool = false
+}
+
+@derive(std.Json, Eq, Copy)
+pub struct ActorGroup { pub actor: u64, pub count: u64 }
+
+@derive(std.Json)
+pub struct ActorResult {
+    pub sequence: u64
+    pub groups: Vec<ActorGroup> = []
+    pub scanned: u64 = 0
+    pub blocks_skipped: u64 = 0
+    pub bytes_supplied: u64 = 0
+}
+
+priv const MAX_ACTORS: u64 = 1000000
+
+@derive(Copy)
+priv struct Multiplicity { left: u64 = 0, right: u64 = 0 }
+
+priv struct ActorScan {
+    result: ActorResult
+    single: Option<u64> = .None
+    hits: Multiplicity = Multiplicity {}
+    counts: Map<u64, Multiplicity> = Map.new<u64, Multiplicity>()
+    parts: u64 = 0
+}
+
+priv fn actor_part(mut state: ActorScan, q: ActorQuery, data: [u8]) fails { Error } {
+    if data.len() < 24 || data.len() > MAX_BATCH_BYTES { fail .Corrupt }
+    state.parts += 1
+    if state.parts > state.result.sequence { fail .Corrupt }
+    state.result.bytes_supplied += data.len()
+    let lo = std.bytes.load_u64_le(data, 0)
+    let hi = std.bytes.load_u64_le(data, 8)
+    let n = std.bytes.load_u32_le(data, 16).to_u64()
+    let names = std.bytes.load_u32_le(data, 20).to_u64()
+    if n == 0 || n > 500 || names == 0 || names > n || lo > hi { fail .Corrupt }
+    if !q.full_scan && (lo >= q.end_ms || hi < q.start_ms) { return }
+    let pos: u64 = 24
+    let left = names
+    let right = names
+    for j in 0..names {
+        if pos >= data.len() { fail .Corrupt }
+        let len = data[pos].to_u64()
+        pos += 1
+        if len == 0 || len > 128 || pos + len > data.len() { fail .Corrupt }
+        if q.name is .Some(name) {
+            if same(data[pos..pos + len], name) { left = j }
+        }
+        if q.join_name is .Some(name) {
+            if same(data[pos..pos + len], name) { right = j }
+        }
+        pos += len
+    }
+    if data.len() != pos + n * 26 { fail .Corrupt }
+    let any_name = q.name.is_none()
+    if !q.full_scan && !any_name && left == names && right == names { return }
+    // Each side is bounded by the scan cap, so even a self join fits in u64.
+    if state.result.scanned + n > 10000000 { fail .Limit }
+    state.result.scanned += n
+    let times = pos + n * 2
+    let actors = times + n * 8
+    let read_time = q.full_scan || lo < q.start_ms || hi >= q.end_ms
+    let read_code = names > 1 && (!any_name || q.join_name.is_some())
+    let filtered = q.actors.is_some()
+    for i in 0..n {
+        let code = if read_code { std.bytes.load_u16_le(data, pos + i * 2).to_u64() } else { 0 }
+        if code >= names { fail .Corrupt }
+        let a = any_name || code == left
+        let b = code == right
+        if !a && !b { continue }
+        if read_time {
+            let t = std.bytes.load_u64_le(data, times + i * 8)
+            if t < q.start_ms || t >= q.end_ms { continue }
+        }
+        let actor = std.bytes.load_u64_le(data, actors + i * 8)
+        if state.single is .Some(id) {
+            if actor != id { continue }
+            if a { state.hits.left += 1 }
+            if b { state.hits.right += 1 }
+            continue
+        }
+        let slot = if filtered {
+            let .Some(index) = state.counts.index_of_opt(actor) else { continue }
+            index
+        } else {
+            let index = state.counts.ensure(actor, Multiplicity {})
+            if index >= MAX_ACTORS { fail .Limit }
+            index
+        }
+        state.counts.with_value_mut(slot) { mut hits =>
+            if a { hits.left += 1 }
+            if b { hits.right += 1 }
+        }
+    }
+}
+
+priv fn finish_actors(move state: ActorScan, join: bool) -> ActorResult fails { Error } {
+    if state.parts != state.result.sequence { fail .Corrupt }
+    if state.single is .Some(actor) {
+        let count = if join { state.hits.left * state.hits.right } else { state.hits.left }
+        if count > 0 { state.result.groups.push(ActorGroup { actor, count }) }
+        return move state.result
+    }
+    let ordered = true
+    let previous: u64 = 0
+    state.counts.for_each { actor, hits =>
+        let count = if join { hits.left * hits.right } else { hits.left }
+        if count > 0 {
+            if actor < previous { ordered = false }
+            previous = actor
+            state.result.groups.push(ActorGroup { actor, count })
+        }
+    }
+    if !ordered { state.result.groups.sort_by { a, b => a.actor.cmp(b.actor) } }
+    move state.result
+}
+
+pub fn actor_counts(mut db: kv.KvDb, s: Scope, q: ActorQuery) -> ActorResult
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    if q.start_ms >= q.end_ms { fail .Invalid }
+    let root = prefix(s)
+    let current = counter(mut db, "${root}sequence")?
+    let cut = q.at_sequence ?? current
+    if cut > current { fail .Behind }
+    let state = ActorScan { result: ActorResult { sequence: cut } }
+    if q.actors is .Some(ids) {
+        if ids.is_empty() { return move state.result }
+        if ids.len() > MAX_ACTORS { fail .Limit }
+        if ids.len() == 1 { state.single = .Some(ids[0]) }
+        else {
+            for id in ids { state.counts.ensure(id, Multiplicity {}) }
+            if state.counts.len() == 1 { state.single = .Some(ids[0]) }
+        }
+    }
+    let sealed = counter(mut db, "${root}sealed")?
+    if sealed > current || sealed % WIDTH != 0 { fail Error.Corrupt }
+    let packed = std.num.min(cut, sealed)
+    if packed / WIDTH + (cut - packed) > 100000 { fail .Limit }
+    let index: u64 = 0
+    while index < packed {
+        let take = std.num.min(WIDTH, packed - index)
+        if !q.full_scan {
+            if db.get("${root}z/${index + WIDTH}")? is .Some(bounds) {
+                if bounds.len() != 16 { fail Error.Corrupt }
+                let lo = std.bytes.load_u64_le(bounds, 0)
+                let hi = std.bytes.load_u64_le(bounds, 8)
+                if lo > hi { fail Error.Corrupt }
+                if lo >= q.end_ms || hi < q.start_ms {
+                    state.result.blocks_skipped += 1
+                    state.parts += take
+                    index += WIDTH
+                    continue
+                }
+            }
+        }
+        let block = load_block(mut db, root, index, sealed)?
+        for i in 0..take { actor_part(mut state, q, part_at(block, i)?)? }
+        index += WIDTH
+    }
+    if cut == current {
+        let fault: Option<Error> = .None
+        db.scan_prefix_each_while("${root}p/") { _key, data =>
+            if (try actor_part(mut state, q, data)) is .Err(err) {
+                fault = .Some(err)
+                false
+            } else { true }
+        }?
+        if fault is .Some(err) { fail err }
+    } else {
+        for i in packed..cut {
+            actor_part(mut state, q, load_block(mut db, root, i, sealed)?)?
+        }
+    }
+    finish_actors(move state, q.join_name.is_some())?
+}
