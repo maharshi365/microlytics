@@ -245,6 +245,88 @@ test "missing partial and stale log ranges preserve matches and fall back to bat
     }
 }
 
+test "log pages count skipped batches and retry against a pinned snapshot" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-pages")?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 0 }
+        let batch = LogBatch { logs: [log_row(18), log_row(19)] }
+        ingest_logs(mut db, s, batch, .Some("first"), 30)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(20)] }, .None, 31)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(10)] }, .None, 32)?
+        let q = LogQuery { start_ms: 10, end_ms: 20, limit: 1, max_batches: .Some(1) }
+        let first = query_logs(mut db, s, q)?
+        assert first.sequence == 3 && first.through_sequence == 1 && first.next_after_sequence == .Some(1)
+        assert first.matched == 2 && first.logs.len() == 1 && first.logs[0].occurred_ms == 18
+        q.at_sequence = .Some(first.sequence)
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(11)] }, .None, 33)?
+        assert ingest_logs(mut db, s, batch, .Some("first"), 34)?.duplicates == 2
+        assert std.json.encode(query_logs(mut db, s, q)?) == std.json.encode(first)
+        q.after_sequence = first.through_sequence
+        let skipped = query_logs(mut db, s, q)?
+        assert skipped.matched == 0 && skipped.rows_scanned == 0 && skipped.batches_skipped == 1
+        assert skipped.through_sequence == 2 && skipped.next_after_sequence == .Some(2)
+        q.after_sequence = skipped.through_sequence
+        let last = query_logs(mut db, s, q)?
+        assert last.sequence == 3 && last.through_sequence == 3 && last.next_after_sequence.is_none()
+        assert last.matched == 1 && last.logs[0].occurred_ms == 10
+        q.after_sequence = last.through_sequence
+        let empty = query_logs(mut db, s, q)?
+        assert empty.through_sequence == 3 && empty.matched == 0 && empty.next_after_sequence.is_none()
+        q.at_sequence = .None
+        q.max_batches = .None
+        let late = query_logs(mut db, s, q)?
+        assert late.sequence == 4 && late.matched == 1 && late.logs[0].occurred_ms == 11
+    }
+}
+
+test "log pages reject future cuts reversed ranges and invalid batch limits" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-page-errors")?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 0 }
+        let q = LogQuery { start_ms: 0, end_ms: 20, at_sequence: .Some(1) }
+        assert try { query_logs(mut db, s, q)?; false } catch { Error.Behind => true, _ => ? }
+        q.at_sequence = .Some(0)
+        q.after_sequence = 1
+        assert try { query_logs(mut db, s, q)?; false } catch { Error.Invalid => true, _ => ? }
+        q.after_sequence = 0
+        q.max_batches = .Some(0)
+        assert try { query_logs(mut db, s, q)?; false } catch { Error.Invalid => true, _ => ? }
+        q.max_batches = .Some(100001)
+        assert try { query_logs(mut db, s, q)?; false } catch { Error.Limit => true, _ => ? }
+    }
+}
+
+test "log queries bound work by requested batches even at the maximum sequence" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-page-high")?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 0 }
+        let value = std.bytes.Bytes.new()
+        value.push_u64_le(std.u64.MAX - 2)
+        let write = kv.WriteBatch.new()
+        write.put("${prefix(s)}l/sequence", value.view_of())
+        db.write_batch(write)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(12)] }, .None, 30)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(10)] }, .None, 31)?
+        let q = LogQuery { start_ms: 0, end_ms: 20 }
+        assert try { query_logs(mut db, s, q)?; false } catch { Error.Limit => true, _ => ? }
+        q.after_sequence = std.u64.MAX - 2
+        q.max_batches = .Some(1)
+        let first = query_logs(mut db, s, q)?
+        assert first.sequence == std.u64.MAX && first.next_after_sequence == .Some(std.u64.MAX - 1)
+        assert first.matched == 1 && first.logs[0].occurred_ms == 12
+        q.after_sequence = first.through_sequence
+        q.max_batches = .Some(100000)
+        let last = query_logs(mut db, s, q)?
+        assert last.through_sequence == std.u64.MAX && last.next_after_sequence.is_none()
+        assert last.matched == 1 && last.logs[0].occurred_ms == 10
+        q.max_batches = .None
+        assert query_logs(mut db, s, q)?.matched == 1
+    }
+}
+
 test "log sample byte limit preserves exact counts across batches" {
     provide { std.sys.MemFs } {
         let db = kv.KvDb.open("log-sample-limit")?

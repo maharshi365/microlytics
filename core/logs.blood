@@ -29,11 +29,16 @@ pub struct LogQuery {
     pub trace_id: Option<str> = .None
     pub limit: u64 = 20
     pub full_scan: bool = false
+    pub after_sequence: u64 = 0
+    pub at_sequence: Option<u64> = .None
+    pub max_batches: Option<u64> = .None
 }
 
 @derive(std.Json)
 pub struct LogResult {
     pub sequence: u64
+    pub through_sequence: u64 = 0
+    pub next_after_sequence: Option<u64> = .None
     pub matched: u64 = 0
     pub logs: Vec<LogRecord>
     pub batches_skipped: u64 = 0
@@ -212,12 +217,23 @@ pub fn query_logs(mut db: kv.KvDb, s: Scope, q: LogQuery) -> LogResult
     if q.limit > 500 { fail .Limit }
     let trace: Vec<u8> = if q.trace_id is .Some(id) { log_id(id, 32)? } else { [] }
     let root = "${prefix(s)}l/"
-    let sequence = counter(mut db, "${root}sequence")?
-    if sequence > 100000 { fail .Limit }
+    let available = counter(mut db, "${root}sequence")?
+    let sequence = q.at_sequence ?? available
+    if sequence > available { fail .Behind }
+    if q.after_sequence > sequence { fail .Invalid }
+    let remaining = sequence - q.after_sequence
+    let batches = remaining
+    if q.max_batches is .Some(maximum) {
+        if maximum == 0 { fail .Invalid }
+        if maximum > 100000 { fail .Limit }
+        batches = std.num.min(remaining, maximum)
+    } else if remaining > 100000 { fail .Limit }
+    let through_sequence = q.after_sequence + batches
     let use_bounds = !q.full_scan && (q.start_ms != 0 || q.end_ms != std.u64.MAX)
-    let result = LogResult { sequence, logs: [] }
+    let result = LogResult { sequence, through_sequence, logs: [] }
+    if through_sequence < sequence { result.next_after_sequence = .Some(through_sequence) }
     // Amortize the hint lookup over several batches. It can only disable pruning.
-    if use_bounds && sequence >= 8 {
+    if use_bounds && batches >= 8 {
         if db.get("${root}range")? is .Some(data) {
             result.index_bytes += data.len()
             if log_range(data, sequence) is .Some(observed) {
@@ -225,8 +241,8 @@ pub fn query_logs(mut db: kv.KvDb, s: Scope, q: LogQuery) -> LogResult
             }
         }
     }
-    for i in 0..sequence {
-        let seq = i + 1
+    for i in 0..batches {
+        let seq = q.after_sequence + i + 1
         if use_bounds {
             if db.get("${root}z/$seq")? is .Some(bounds) {
                 if bounds.len() != 16 { fail Error.Corrupt }
