@@ -69,6 +69,22 @@ pub fn timeline(mut db: kv.KvDb, s: Scope, page: Page) -> Timeline
     Timeline { session: state, events: move events, more: ids.len() > page.limit }
 }
 
+pub fn recording_revision(mut db: kv.KvDb, s: Scope) -> u64
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    counter(mut db, "${prefix(s)}recording_revision")?
+}
+
+priv fn commit_recording(mut db: kv.KvDb, s: Scope, id: u64, state: Session, mut writes: kv.WriteBatch)
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let revision = recording_revision(mut db, s)?
+    if revision == std.u64.MAX { fail .Limit }
+    let next = std.bytes.Bytes.new()
+    next.push_u64_le(revision + 1)
+    writes.put("${prefix(s)}recording_revision", next.view_of())
+    writes.put("${prefix(s)}s/$id", std.json.encode(state))
+    db.write_batch(writes)?
+}
+
 // Recordings are opaque, pre-redacted client chunks. Ordered append makes
 // a missing upload visible to the sender and bounds the deletion work.
 pub fn append_chunk(mut db: kv.KvDb, s: Scope, id: u64, index: u64, bytes: [u8]) -> Session
@@ -88,8 +104,7 @@ pub fn append_chunk(mut db: kv.KvDb, s: Scope, id: u64, index: u64, bytes: [u8])
     state.recording_bytes += bytes.len()
     let writes = kv.WriteBatch.new()
     writes.put(key, bytes)
-    writes.put("${prefix(s)}s/$id", std.json.encode(state))
-    db.write_batch(writes)?
+    commit_recording(mut db, s, id, state, mut writes)?
     state
 }
 
@@ -110,7 +125,6 @@ pub fn erase_recording(mut db: kv.KvDb, s: Scope, id: u64) -> Session
     state.erased = true
     state.chunks = 0
     state.recording_bytes = 0
-    writes.put("${prefix(s)}s/$id", std.json.encode(state))
-    db.write_batch(writes)?
+    commit_recording(mut db, s, id, state, mut writes)?
     state
 }
