@@ -1,0 +1,316 @@
+namespace microlytics.core
+
+priv fn test_bucket() -> Bucket {
+    Bucket { host: "checkpoint.invalid", bucket: "tests", aws_region: "us-east-1",
+        access: "test", secret: "test-only", lab: false }
+}
+
+priv fn checkpoint_row(mut page: std.bytes.Bytes, key: str, value: [u8]) {
+    page.push_u32_le(key.len().to_u32())
+    page.push_u32_le(value.len().to_u32())
+    page.push_str(key)
+    page.push_bytes(value)
+}
+
+priv fn checkpoint_sequence(s: Scope) -> Vec<u8> {
+    let value = std.bytes.Bytes.new()
+    value.push_u64_le(1)
+    let page = std.bytes.Bytes.new()
+    checkpoint_row(mut page, "${prefix(s)}sequence", value.view_of())
+    std.bytes.Bytes.into_vec(move page)
+}
+
+priv fn checkpoint_head(s: Scope, pages: [Vec<u8>]) -> str {
+    let manifest = Manifest { scope: s, sequence: 1 }
+    for page in pages {
+        manifest.blocks.push(digest(page))
+        manifest.bytes += page.len()
+    }
+    std.json.encode(manifest)
+}
+
+priv fn checkpoint_head_route(s: Scope, body: str)
+    needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("etag", "\"generation\"")?
+    http.ClientStubCtrl.add_route(http.StubRoute {
+        method: .Some(.Get), matcher: .Exact { path: "/tests/${prefix(s)}latest" },
+        reply: .Ok { status: 200, headers, body: std.bytes.of_str(body) },
+    })
+}
+
+priv fn checkpoint_empty(db: kv.KvDb)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { kv.Error } {
+    assert db.scan_prefix_each_while("") { _k, _v => true }?.rows == 0
+}
+
+test "checkpoint restore missing or damaged later page leaves no data or marker" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint-damage")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 41, environment: 2 }
+        let first = checkpoint_sequence(s)
+        let page = std.bytes.Bytes.new()
+        checkpoint_row(mut page, "${prefix(s)}e/1", "payload")
+        let second = std.bytes.Bytes.into_vec(move page)
+        let head = checkpoint_head(s, [first.clone(), second.clone()])
+        for mode in 0..3 {
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                checkpoint_head_route(s, head)?
+                http.ClientStubCtrl.on_bytes(.Get,
+                    .Exact { path: "/tests/${prefix(s)}blocks/${digest(first)}" }, 200, first.clone())
+                let path = "/tests/${prefix(s)}blocks/${digest(second)}"
+                if mode == 0 { http.ClientStubCtrl.on_get(path, 404, "") }
+                if mode == 1 { http.ClientStubCtrl.on_get(path, 200, "damaged") }
+                if mode == 2 { http.ClientStubCtrl.on_get(path, 200, "") }
+                assert try { restore(mut db, s, test_bucket())?; false }
+                    catch { Remote.Damaged => true, _ => ? }
+                checkpoint_empty(db)?
+            }
+        }
+    }
+}
+
+test "checkpoint restore rejects cross scope manifest and binary row atomically" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint-scope")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 42, environment: 2 }
+        let other = Scope { project: 42, environment: 3 }
+        let first = checkpoint_sequence(s)
+        let page = std.bytes.Bytes.new()
+        checkpoint_row(mut page, "${prefix(other)}e/1", "injected")
+        let second = std.bytes.Bytes.into_vec(move page)
+        for mode in 0..2 {
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                let manifest_scope = if mode == 0 { other } else { s }
+                checkpoint_head_route(s, checkpoint_head(manifest_scope, [first.clone(), second.clone()]))?
+                http.ClientStubCtrl.on_bytes(.Get,
+                    .Exact { path: "/tests/${prefix(s)}blocks/${digest(first)}" }, 200, first.clone())
+                http.ClientStubCtrl.on_bytes(.Get,
+                    .Exact { path: "/tests/${prefix(s)}blocks/${digest(second)}" }, 200, second.clone())
+                assert try { restore(mut db, s, test_bucket())?; false }
+                    catch { Remote.Damaged => true, _ => ? }
+                checkpoint_empty(db)?
+            }
+        }
+    }
+}
+
+test "checkpoint failed upload or conditional publication never records success and can retry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint-publish")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 43, environment: 2 }
+        let value = std.bytes.Bytes.new()
+        value.push_u64_le(1)
+        let writes = kv.WriteBatch.new()
+        writes.put("${prefix(s)}sequence", value.view_of())
+        db.write_batch(writes)?
+        for mode in 0..3 {
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                http.ClientStubCtrl.on_get("/tests/${prefix(s)}latest", 404, "")
+                http.ClientStubCtrl.on_put("/tests/${prefix(s)}latest", 412, "")
+                http.ClientStubCtrl.add_route(http.StubRoute {
+                    method: .Some(.Put), matcher: .Prefix { prefix: "/tests/${prefix(s)}blocks/" },
+                    reply: if mode == 2 { .Err { kind: .Transport { detail: "test upload failure" } } }
+                        else { .Ok { status: if mode == 0 { 503 } else { 200 } } },
+                })
+                if mode == 0 {
+                    assert try { checkpoint(mut db, s, test_bucket())?; false }
+                        catch { Remote.Rejected => true, _ => ? }
+                } else if mode == 1 {
+                    assert try { checkpoint(mut db, s, test_bucket())?; false }
+                        catch { Remote.Stale => true, _ => ? }
+                } else {
+                    assert try { checkpoint(mut db, s, test_bucket())?; false }
+                        catch { Remote.Transport => true, _ => ? }
+                }
+                assert db.get(catalog(test_bucket(), s))?.is_none()
+                assert counter(mut db, "${prefix(s)}sequence")? == 1
+                let requests = http.ClientStubCtrl.requests()
+                let published = false
+                for req in requests {
+                    if req.method == .Put {
+                        assert req.headers.get("if-none-match") == .Some("*")
+                        if req.url.ends_with("/latest") { published = true }
+                    }
+                }
+                assert published == (mode == 1)
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.on_get("/tests/${prefix(s)}latest", 404, "")
+                http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
+                let retried = checkpoint(mut db, s, test_bucket())?
+                assert retried.sequence == 1 && retried.blocks == 1 && retried.uploaded == 1
+                assert db.get(catalog(test_bucket(), s))? == .Some(std.bytes.of_str(retried.generation))
+                let remove = kv.WriteBatch.new()
+                remove.delete(catalog(test_bucket(), s))
+                db.write_batch(remove)?
+            }
+        }
+    }
+}
+
+test "checkpoint identical remote manifest repairs lost local marker without uploading" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint-retry")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 44, environment: 2 }
+        let value = std.bytes.Bytes.new()
+        value.push_u64_le(1)
+        let writes = kv.WriteBatch.new()
+        writes.put("${prefix(s)}sequence", value.view_of())
+        db.write_batch(writes)?
+        let page = checkpoint_sequence(s)
+        let head = checkpoint_head(s, [page.clone()])
+        checkpoint_head_route(s, head)?
+        http.ClientStubCtrl.on_bytes(.Get,
+            .Exact { path: "/tests/${prefix(s)}blocks/${digest(page)}" }, 200, page.clone())
+        for _retry in 0..2 {
+            let result = checkpoint(mut db, s, test_bucket())?
+            assert result.sequence == 1 && result.uploaded == 0 && result.generation == digest(head)
+            assert db.get(catalog(test_bucket(), s))? == .Some(std.bytes.of_str(result.generation))
+        }
+        for req in http.ClientStubCtrl.requests() { assert req.method == .Get }
+    }
+}
+
+test "checkpoint binary decoder rejects truncated lengths wrong sequence and duplicate sequence" {
+    let s = Scope { project: 45, environment: 2 }
+    let page = checkpoint_sequence(s)
+    for length in 1..page.len() {
+        let writes = kv.WriteBatch.new()
+        assert try { unpack(mut writes, page[0..length], prefix(s), 1)?; false }
+            catch { Remote.Damaged => true, _ => ? }
+    }
+    let writes = kv.WriteBatch.new()
+    assert try { unpack(mut writes, page, prefix(s), 2)?; false }
+        catch { Remote.Damaged => true, _ => ? }
+    let duplicate = std.bytes.Bytes.new()
+    duplicate.push_bytes(page)
+    duplicate.push_bytes(page)
+    assert try { unpack(mut writes, duplicate.view_of(), prefix(s), 1)?; false }
+        catch { Remote.Damaged => true, _ => ? }
+}
+
+test "checkpoint restore rejects missing duplicate or mismatched sequence and byte totals" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint-accounting")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 46, environment: 2 }
+        for mode in 0..5 {
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                let page = std.bytes.Bytes.new()
+                checkpoint_row(mut page, "${prefix(s)}e/1", "payload")
+                if mode != 0 { page.push_bytes(checkpoint_sequence(s)) }
+                let manifest = Manifest { scope: s, sequence: if mode == 2 { 2 } else { 1 },
+                    bytes: page.len(), blocks: [digest(page.view_of())] }
+                if mode == 1 {
+                    manifest.blocks.push(digest(page.view_of()))
+                    manifest.bytes *= 2
+                }
+                if mode == 3 { manifest.bytes -= 1 }
+                if mode == 4 { manifest.bytes += 1 }
+                checkpoint_head_route(s, std.json.encode(manifest))?
+                http.ClientStubCtrl.on_bytes(.Get,
+                    .Exact { path: "/tests/${prefix(s)}blocks/${digest(page.view_of())}" },
+                    200, std.bytes.Bytes.into_vec(move page))
+                assert try { restore(mut db, s, test_bucket())?; false }
+                    catch { Remote.Damaged => true, _ => ? }
+                checkpoint_empty(db)?
+            }
+        }
+    }
+}
+
+test "checkpoint existing generation conditional conflict preserves prior marker" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint-cas")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 47, environment: 2 }
+        let page = checkpoint_sequence(s)
+        let head = checkpoint_head(s, [page.clone()])
+        let value = std.bytes.Bytes.new()
+        value.push_u64_le(1)
+        let writes = kv.WriteBatch.new()
+        writes.put("${prefix(s)}sequence", value.view_of())
+        writes.put("${prefix(s)}e/1", "new data")
+        writes.put(catalog(test_bucket(), s), digest(head))
+        db.write_batch(writes)?
+        checkpoint_head_route(s, head)?
+        http.ClientStubCtrl.on_bytes(.Get,
+            .Exact { path: "/tests/${prefix(s)}blocks/${digest(page)}" }, 200, page.clone())
+        http.ClientStubCtrl.on_put("/tests/${prefix(s)}latest", 412, "")
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
+        assert try { checkpoint(mut db, s, test_bucket())?; false }
+            catch { Remote.Stale => true, _ => ? }
+        assert db.get(catalog(test_bucket(), s))? == .Some(std.bytes.of_str(digest(head)))
+        assert db.get("${prefix(s)}e/1")? == .Some(std.bytes.of_str("new data"))
+        let conditional = false
+        for req in http.ClientStubCtrl.requests() {
+            if req.method == .Put && req.url.ends_with("/latest") {
+                conditional = true
+                assert req.headers.get("if-match") == .Some("\"generation\"")
+                assert req.headers.get("if-none-match").is_none()
+            }
+        }
+        assert conditional
+    }
+}
+
+test "checkpoint S3 status failures never become successful responses" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let statuses: Vec<u16> = [401, 403, 409, 412, 500, 204]
+        for status in statuses {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/tests/object", status, "")
+            let failure = try { request(test_bucket(), "object", .None, .None)?; false } catch {
+                Remote.Denied => status == 401 || status == 403,
+                Remote.Stale => status == 409 || status == 412,
+                Remote.Rejected => status == 500 || status == 204,
+                _ => ?,
+            }
+            assert failure
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_put("/tests/object", 404, "")
+        assert try { request(test_bucket(), "object", .Some([]), .Some("*"))?; false }
+            catch { Remote.Rejected => true, _ => ? }
+    }
+}
+
+test "checkpoint already uploaded block is accepted only when remote bytes match" {
+    provide { std.sys.Clock.Fixed } {
+        let bytes = std.bytes.of_str("immutable page")
+        let key = digest(bytes)
+        let path = "v1/48/2/blocks/$key"
+        for mode in 0..3 {
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                http.ClientStubCtrl.on_put("/tests/$path", 412, "")
+                if mode == 0 { http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/tests/$path" }, 200, bytes.clone()) }
+                if mode == 1 { http.ClientStubCtrl.on_get("/tests/$path", 200, "different page") }
+                if mode == 2 { http.ClientStubCtrl.on_get("/tests/$path", 404, "") }
+                if mode == 0 {
+                    publish_block(test_bucket(), path, bytes.clone(), key)?
+                } else {
+                    assert try { publish_block(test_bucket(), path, bytes.clone(), key)?; false }
+                        catch { Remote.Damaged => true, _ => ? }
+                }
+                let requests = http.ClientStubCtrl.requests()
+                assert requests[0].headers.get("if-none-match") == .Some("*")
+            }
+        }
+    }
+}
