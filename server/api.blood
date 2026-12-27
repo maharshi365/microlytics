@@ -7,6 +7,25 @@ priv const LOG_BATCH: u32 = 11
 priv const LOG_QUERY: u32 = 12
 priv const STATUS: u32 = 13
 priv const SQL: u32 = 14
+priv const HEALTH: u32 = 15
+
+@derive(Copy, std.Json)
+priv struct Health { pub ok: bool }
+
+priv fn health(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope) -> http.Response
+    needs { std.sys.Fs } {
+    let ok = store.with { mut db =>
+        if db.is_poisoned() { return false }
+        let local: Option<microlytics.core.LocalStatus> = try microlytics.core.status(mut db, scope)
+        local.is_some()
+    }
+    http.Response.json(if ok { 200 } else { 503 }, Health { ok })
+}
+
+priv fn check_store(store: std.sync.Mutex<kv.KvDb>) fails { kv.Error } {
+    let poisoned = store.with { mut db => db.is_poisoned() }
+    if poisoned { fail .Poisoned }
+}
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -28,12 +47,13 @@ priv struct RemoteStatus {
 
 @derive(std.Json)
 priv struct ServiceStatus {
+    pub deployment_id: str
     pub local: microlytics.core.LocalStatus
     pub remote: RemoteStatus
 }
 
 priv fn service_status(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope,
-    backup: std.sync.Mutex<microlytics.maintenance.BackupStatus>) -> ServiceStatus
+    backup: std.sync.Mutex<microlytics.maintenance.BackupStatus>, deployment_id: str) -> ServiceStatus
     needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
     let remote = backup.with { mut state =>
         RemoteStatus {
@@ -48,7 +68,7 @@ priv fn service_status(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.S
         !remote.generation.is_empty() && remote.last_success_ms > 0 &&
         remote.sequence == local.sequence && remote.log_sequence == local.log_sequence &&
         remote.recording_revision == local.recording_revision
-    ServiceStatus { local, remote }
+    ServiceStatus { deployment_id: deployment_id.clone(), local, remote }
 }
 
 @derive(std.Json)
@@ -221,9 +241,10 @@ priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<micro
 
 pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mutex<microlytics.core.ReadView>,
     scope: microlytics.core.Scope, move token: str, move write_token: Option<str>, recordings: bool,
-    backup: view std.sync.Mutex<microlytics.maintenance.BackupStatus>):
+    backup: view std.sync.Mutex<microlytics.maintenance.BackupStatus>, move deployment_id: str):
     http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", HEALTH)?
         b.add(.Get, "/v1/scope", 0)?
         b.add(.Get, "/v1/status", STATUS)?
         b.add(.Post, "/v1/events", EVENTS)?
@@ -243,6 +264,7 @@ pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mut
 
     fn handle(mut req: http.Request) -> http.Response {
         let route = req.route_id
+        if route == HEALTH && req.head.method is .Get { return health(store, scope) }
         let header = req.header("authorization")
         let admin = matches(header, token)
         if !admin {
@@ -251,9 +273,17 @@ pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mut
             if !can_write(route) { return problem(route, 403, "forbidden", "Admin token required") }
         }
         if http.unmatched_response(req) is .Some(answer) { return answer }
+        if route == HEALTH { return health(store, scope) }
         try {
-            if route == STATUS { return http.Response.json(200, service_status(store, scope, backup)?) }
-            respond(store, view_cache, scope, req, recordings, admin)?
+            check_store(store)?
+            let response = if route == STATUS {
+                http.Response.json(200, service_status(store, scope, backup, deployment_id)?)
+            } else {
+                respond(store, view_cache, scope, req, recordings, admin)?
+            }
+            // A concurrent write can poison the WAL while a read is in progress.
+            check_store(store)?
+            move response
         } catch {
             microlytics.core.Error.Invalid => problem(route, 400, "invalid", "Invalid request")
             microlytics.core.Error.Conflict => problem(route, 409, "conflict", "Conflicting ID, key, cursor or chunk")
@@ -263,6 +293,7 @@ pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mut
             microlytics.core.Error.Behind => problem(route, 503, "behind", "Requested sequence is unavailable")
             microlytics.core.Error.Corrupt => problem(route, 500, "corrupt", "Inconsistent stored data")
             kv.Error.CommitUnknown => problem(route, 503, "unknown", "Retry with unchanged IDs after recovery")
+            kv.Error.Poisoned => problem(route, 503, "poisoned", "Storage requires recovery")
             kv.Error.Corrupt => problem(route, 500, "corrupt", "Storage integrity check failed")
             _ => {
                 std.sys.Stdio.eprintln("microlytics: storage unavailable")

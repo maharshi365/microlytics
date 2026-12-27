@@ -44,9 +44,11 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
         return 0
     }
     let is_gateway = args.len() == 4 && args[0] == "gateway"
-    if !is_gateway && (args.len() != 5 || args[0] != "serve") {
+    let is_edge = args.len() == 4 && args[0] == "edge"
+    if !is_gateway && !is_edge && (args.len() != 5 || args[0] != "serve") {
         std.sys.Stdio.eprintln("usage: microlytics serve DATA_DIR PROJECT ENVIRONMENT PORT (set MICROLYTICS_TOKEN)")
         std.sys.Stdio.eprintln("       microlytics gateway PORT INITIAL_PORT ALTERNATE_PORT (set MICROLYTICS_TOKEN and MICROLYTICS_UPDATE_TOKEN)")
+        std.sys.Stdio.eprintln("       microlytics edge PORT HOST BACKEND_PORT (set MICROLYTICS_TOKEN and MICROLYTICS_UPDATE_TOKEN)")
         std.sys.Stdio.eprintln("       microlytics compact|checkpoint|restore DATA_DIR PROJECT ENVIRONMENT")
         return 2
     }
@@ -62,12 +64,16 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
             return 2
         }
     }
-    if is_gateway {
+    if is_gateway || is_edge {
         let port = std.num.parse_u64(args[1]) ?? 0
-        let initial = std.num.parse_u64(args[2]) ?? 0
-        let alternate = std.num.parse_u64(args[3]) ?? 0
-        if !gateway_ports(port, initial, alternate) {
+        let initial = if is_gateway { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
+        let backend = std.num.parse_u64(args[3]) ?? 0
+        if is_gateway && !gateway_ports(port, initial, backend) {
             std.sys.Stdio.eprintln("gateway requires three distinct ports from 1 to 65535")
+            return 2
+        }
+        if is_edge && !edge_ports(port, backend) {
+            std.sys.Stdio.eprintln("edge requires ports from 1 to 65535")
             return 2
         }
         let control = std.sys.Env.var("MICROLYTICS_UPDATE_TOKEN").unwrap_or("")
@@ -76,7 +82,8 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
             return 2
         }
         provide { std.tasks.PoolTasks } {
-            return gateway(port.to_u16(), initial.to_u16(), alternate.to_u16(), control)?
+            if is_edge { return edge(port.to_u16(), args[2], backend.to_u16(), control, token)? }
+            return gateway(port.to_u16(), initial.to_u16(), backend.to_u16(), control)?
         }
     }
     let project = std.num.parse_u64(args[2]) ?? 0
@@ -84,6 +91,10 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
     let port = std.num.parse_u64(args[4]) ?? 0
     if project == 0 || environment == std.u64.MAX || port == 0 || port > 65535 {
         std.sys.Stdio.eprintln("invalid scope or port")
+        return 2
+    }
+    let .Some(addr) = serve_bind(std.sys.Env.var("MICROLYTICS_BIND")) else {
+        std.sys.Stdio.eprintln("invalid MICROLYTICS_BIND (expected 127.0.0.1 or 0.0.0.0)")
         return 2
     }
     let recordings = std.sys.Env.var("MICROLYTICS_RECORDINGS") == .Some("1")
@@ -97,29 +108,52 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
         std.sys.Stdio.eprintln("invalid MICROLYTICS_CHECKPOINT_MS (expected milliseconds; 0 disables)")
         return 2
     }
+    let configured_bucket: Option<microlytics.remote.Bucket> = if checkpoint_ms == 0 { .None } else {
+        let .Ok(bucket) = try microlytics.remote.bucket_config() else {
+            std.sys.Stdio.eprintln("MICROLYTICS_CHECKPOINT_MS requires valid S3 bucket configuration")
+            return 2
+        }
+        .Some(move bucket)
+    }
+    // Linux worker threads must inherit the blocked signal mask.
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer std.sys.Signals.close(move signals)?
     let scope = microlytics.core.Scope { project, environment }
     let store = std.sync.Mutex.new(kv.KvDb.open(args[1])?)
     defer close(move store)?
+    let _ = store.with { mut db => microlytics.core.status(mut db, scope)? }
     let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
     defer drop_cache(move cache)
     let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus { enabled: checkpoint_ms != 0 })
     defer microlytics.maintenance.drop_backup(move backup)
-    let listener = listen_with_retry(port.to_u16())?
+    let listener = listen_with_retry(port.to_u16(), addr)?
     defer std.sys.Net.close(move listener)?
-    provide { microlytics.api.Api(store, cache, scope, move token, move write_token, recordings, backup) } {
-        if checkpoint_ms == 0 { return serve(store, scope, listener, compact_ms)? }
-        let .Ok(bucket) = try microlytics.remote.bucket_config() else {
-            backup.with { mut state => state.last_error = "Config" }
-            return serve(store, scope, listener, compact_ms)?
+    provide { microlytics.api.Api(store, cache, scope, move token, move write_token, recordings, backup, std.sys.Env.var("RAILWAY_DEPLOYMENT_ID") ?? "") } {
+        let .Some(bucket) = configured_bucket else {
+            return serve(store, scope, listener, signals, compact_ms)?
         }
         provide { std.tasks.PoolTasks } {
             scope {
                 let worker = fork { microlytics.maintenance.run_backup(store, scope, bucket, backup, checkpoint_ms) }
                 defer std.tasks.Task.cancel(move worker)
-                serve(store, scope, listener, compact_ms)?
+                serve(store, scope, listener, signals, compact_ms)?
             }
         }
     }
+}
+
+priv fn edge_ports(port: u64, backend: u64) -> bool {
+    port > 0 && port <= 65535 && backend > 0 && backend <= 65535
+}
+
+test "edge accepts equal ports on separate hosts and rejects invalid ports" {
+    assert edge_ports(8080, 8080)
+    assert edge_ports(1, 65535)
+    assert edge_ports(65535, 1)
+    assert !edge_ports(0, 8080)
+    assert !edge_ports(65536, 8080)
+    assert !edge_ports(8080, 0)
+    assert !edge_ports(8080, 65536)
 }
 
 priv fn gateway_ports(port: u64, initial: u64, alternate: u64) -> bool {
@@ -159,12 +193,12 @@ test "gateway control token is independent of admin and optional writer" {
 }
 
 priv fn serve(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, listener: std.os.Fd,
-    compact_ms: u64) -> u8
+    signals: std.sys.SignalWatcher, compact_ms: u64) -> u8
     needs { http.App, std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
     let tick_ms: Option<u64> = if compact_ms == 0 { .None } else { .Some(compact_ms) }
     let schedule = microlytics.maintenance.Schedule.new(compact_ms, std.sys.Clock.now() / 1000000)
     let maintenance_failed = false
-    http.serve_on(listener, http.ServeOptions { tick_ms }) { now_ms =>
+    http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms }) { now_ms =>
         if !schedule.due(now_ms) { return .Continue }
         let _ = try {
             store.try_with { mut db => microlytics.core.compact(mut db, scope, 1)? }

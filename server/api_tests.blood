@@ -19,6 +19,68 @@ priv fn close_cache(move cache: std.sync.Mutex<microlytics.core.ReadView>) {
     let _ = std.sync.Mutex.into_inner(move cache)
 }
 
+test "only GET healthz is anonymous and exposes only local health" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-health")?
+        defer std.r#test.TempDir.close(move dir)?
+        let scope = microlytics.core.Scope { project: 1, environment: 1 }
+        let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
+        defer close_store(move store)?
+        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        defer close_cache(move cache)
+        let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus { enabled: true, last_error: "Transport" })
+        defer microlytics.maintenance.drop_backup(move backup)
+        provide { Api(store, cache, scope, "admin-01234567890123456789", .None, false, backup, "deploy-private") } {
+            let router = http.compile_app()?
+            let healthy = send(router, "GET /healthz", "", "")?
+            assert healthy.status == 200
+            assert healthy.body is .Text(ok) && ok == "{\"ok\":true}"
+            for target in ["HEAD /healthz", "POST /healthz", "GET /healthz/extra", "GET /v1/status",
+                "GET /v1/scope", "POST /v1/events", "POST /v1/query", "POST /v1/sql", "POST /v1/timeline",
+                "GET /v1/sessions/1", "PUT /v1/recordings/1/0", "GET /v1/recordings/1/0",
+                "DELETE /v1/recordings/1", "POST /v1/compact", "GET /v1/compaction",
+                "POST /v1/logs", "POST /v1/logs/batch", "POST /v1/logs/query"] {
+                assert send(router, target, "", "")?.status == 401
+            }
+            let writes = kv.WriteBatch.new()
+            writes.put("${microlytics.core.prefix(scope)}sequence", "bad")
+            store.with { mut db => db.write_batch(writes)? }
+            let unhealthy = send(router, "GET /healthz", "", "")?
+            assert unhealthy.status == 503
+            assert unhealthy.body is .Text(error) && error == "{\"ok\":false}"
+        }
+    }
+}
+
+test "poisoned WAL makes health and authenticated data unavailable even with readable counters" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-poison")?
+        defer std.r#test.TempDir.close(move dir)?
+        let scope = microlytics.core.Scope { project: 1, environment: 1 }
+        let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
+        defer close_store(move store)?
+        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        defer close_cache(move cache)
+        let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus {})
+        defer microlytics.maintenance.drop_backup(move backup)
+        let token = "admin-01234567890123456789"
+        let auth = "Authorization: Bearer $token\r\n"
+        provide { Api(store, cache, scope, move token, .None, false, backup, "") } {
+            let router = http.compile_app()?
+            store.with { mut db => kv.internal.poison(mut db) }
+            let health = send(router, "GET /healthz", "", "")?
+            assert health.status == 503
+            assert health.body is .Text(body) && body == "{\"ok\":false}"
+            assert send(router, "GET /v1/status", "", "")?.status == 401
+            for target in ["GET /v1/status", "GET /v1/scope", "GET /v1/sessions/1", "POST /v1/events"] {
+                let response = send(router, target, auth, "")?
+                assert response.status == 503
+                assert response.body is .Text(text) && text.contains("\"poisoned\"")
+            }
+        }
+    }
+}
+
 test "status requires a verified generation matching events logs and recordings" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("api-status")?
@@ -28,23 +90,23 @@ test "status requires a verified generation matching events logs and recordings"
         defer close_store(move store)?
         let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus { enabled: true })
         defer microlytics.maintenance.drop_backup(move backup)
-        assert !service_status(store, scope, backup)?.remote.backed_up
+        assert !service_status(store, scope, backup, "")?.remote.backed_up
         backup.with { mut state => state.generation = "g1" }
-        assert !service_status(store, scope, backup)?.remote.backed_up
+        assert !service_status(store, scope, backup, "")?.remote.backed_up
         backup.with { mut state => state.last_success_ms = 123 }
-        assert service_status(store, scope, backup)?.remote.backed_up
+        assert service_status(store, scope, backup, "")?.remote.backed_up
         backup.with { mut state => state.last_error = "Transport" }
-        assert !service_status(store, scope, backup)?.remote.backed_up
+        assert !service_status(store, scope, backup, "")?.remote.backed_up
         backup.with { mut state => state.last_error = "" }
         backup.with { mut state => state.generation = "" }
-        assert !service_status(store, scope, backup)?.remote.backed_up
+        assert !service_status(store, scope, backup, "")?.remote.backed_up
         backup.with { mut state => state.generation = "g1" }
         backup.with { mut state => state.sequence = 1 }
-        assert !service_status(store, scope, backup)?.remote.backed_up
+        assert !service_status(store, scope, backup, "")?.remote.backed_up
         backup.with { mut state => state.sequence = 0; state.log_sequence = 1 }
-        assert !service_status(store, scope, backup)?.remote.backed_up
+        assert !service_status(store, scope, backup, "")?.remote.backed_up
         backup.with { mut state => state.log_sequence = 0; state.recording_revision = 1 }
-        assert !service_status(store, scope, backup)?.remote.backed_up
+        assert !service_status(store, scope, backup, "")?.remote.backed_up
     }
 }
 
@@ -61,7 +123,7 @@ test "event ingestion rejects spoofed metadata and duplicate fields before stori
         let auth = "Authorization: Bearer $token\r\n"
         let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus {})
         defer microlytics.maintenance.drop_backup(move backup)
-        provide { Api(store, cache, scope, move token, .None, false, backup) } {
+        provide { Api(store, cache, scope, move token, .None, false, backup, "") } {
             let router = http.compile_app()?
             let path = "POST /v1/events"
             let fields = "\"actor\":2,\"session\":3,\"occurred_ms\":4,\"name\":\"click\""
@@ -109,7 +171,7 @@ test "admin SQL filters and joins ingested events by actor" {
         defer microlytics.maintenance.drop_backup(move backup)
         let admin = "admin-01234567890123456789"
         let auth = "Authorization: Bearer $admin\r\nContent-Type: application/json\r\n"
-        provide { Api(store, cache, scope, move admin, .None, false, backup) } {
+        provide { Api(store, cache, scope, move admin, .None, false, backup, "") } {
             let router = http.compile_app()?
             let path = "POST /v1/sql"
             let sql = "SELECT actor, count(*) FROM events WHERE actor IN (1,2) GROUP BY actor"
@@ -166,7 +228,7 @@ test "write token can ingest and upload but cannot read, erase or compact" {
         let write = "Authorization: Bearer $writer\r\n"
         let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus {})
         defer microlytics.maintenance.drop_backup(move backup)
-        provide { Api(store, cache, scope, admin.clone(), .Some(writer.clone()), true, backup) } {
+        provide { Api(store, cache, scope, admin.clone(), .Some(writer.clone()), true, backup, "deploy-42") } {
             let router = http.compile_app()?
             assert send(router, "GET /v1/status", "", "")?.status == 401
             assert send(router, "POST /v1/events", "", "{}")?.status == 401
@@ -192,6 +254,7 @@ test "write token can ingest and upload but cannot read, erase or compact" {
             assert report.status == 200
             let .Text(payload) = report.body else { fail microlytics.core.Error.Invalid }
             let info = std.json.decode<ServiceStatus>(payload)?
+            assert info.deployment_id == "deploy-42"
             assert info.local.durability == "local_wal"
             assert info.local.sequence == 1 && info.local.log_sequence == 1 && info.local.recording_revision == 1
             assert !info.remote.enabled && !info.remote.backed_up
@@ -211,7 +274,7 @@ test "write token can ingest and upload but cannot read, erase or compact" {
             assert bad.status == 415 && bad.body is .Text(error) && error.contains("message")
             assert send(router, "POST /v1/logs", "${otlp}Content-Encoding: gzip\r\n", "{}")?.status == 415
         }
-        provide { Api(store, cache, scope, move admin, .None, true, backup) } {
+        provide { Api(store, cache, scope, move admin, .None, true, backup, "") } {
             let router = http.compile_app()?
             assert send(router, "PUT /v1/recordings/3/0", write, "chunk")?.status == 401
             assert send(router, "GET /v1/sessions/3", full, "")?.status == 200

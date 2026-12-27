@@ -1,0 +1,162 @@
+namespace microlytics
+
+priv layer EdgeDrainControls(state: view std.sync.Mutex<EdgeStatus>): http.App needs { http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/_update/pause", EDGE_PAUSE)?
+        b.add(.Post, "/_update/probe", EDGE_PROBE)?
+        b.add(.Post, "/_update/resume", EDGE_RESUME)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        edge_control(state, req, "http://storage.railway.internal:8080", "control", "admin")
+    }
+}
+
+test "edge pause reports outstanding dispatches and blocks probe and resume until drained" {
+    let state = new_edge()
+    defer drop_edge(move state)
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}), EdgeDrainControls(state) } {
+        assert edge_acquire(state, 7)
+        let auth = "Authorization: Bearer control\r\n"
+        let pause = http.call(.Post, "/_update/pause", auth)
+        assert pause.status == 200
+        let .Text(json) = pause.body else { assert false; return }
+        let snapshot = std.json.decode<EdgeStatus>(json)?
+        assert snapshot.paused && snapshot.inflight == 1
+        assert http.call(.Post, "/_update/probe", auth).status == 409
+        assert http.call(.Post, "/_update/resume", auth).status == 409
+        assert http.ClientStubCtrl.request_count() == 0
+        edge_finish(state)
+        assert http.call(.Post, "/_update/probe", auth).status == 502
+        assert http.call(.Post, "/_update/resume", auth).status == 200
+    }
+}
+
+test "edge accepts only Railway private DNS names" {
+    assert edge_host_valid("storage.railway.internal")
+    assert edge_host_valid("storage-2.eu.railway.internal")
+    for host in ["railway.internal", ".railway.internal", "a..railway.internal", "-a.railway.internal",
+        "a-.railway.internal", "a_b.railway.internal", "storage.railway.internal.example", "127.0.0.1",
+        "storage:8080.railway.internal", "host@storage.railway.internal", "host/path.railway.internal",
+        "host?x.railway.internal", "host#x.railway.internal", "http://storage.railway.internal",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.railway.internal"] {
+        assert !edge_host_valid(host)
+    }
+}
+
+test "edge authenticates controls and probes only the fixed status URL with admin credentials" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}), http.WorkerLane.None,
+        EdgeWorker("http://storage.railway.internal:8080", "control", "admin", 7), EdgeRoutes(8) } {
+        assert http.call_exchange(http.TestReq.get("/healthz")).status == 200
+        assert http.call_exchange(http.TestReq.get("/_update/status")).status == 401
+        for path in ["/_update/pause", "/_update/resume", "/_update/probe"] {
+            assert http.call_exchange(http.TestReq.post(path).bearer("admin")).status == 401
+        }
+        assert http.call_exchange(http.TestReq.post("/_update/probe").bearer("control")).status == 409
+        for _ in 0..2 {
+            let paused: EdgeStatus = http.call_exchange(http.TestReq.post("/_update/pause").bearer("control")).json()?
+            assert paused.paused && paused.inflight == 0 && paused.waiting == 0
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+        let status = "{\"deployment_id\":\"release-2\",\"local\":{\"sequence\":55}}"
+        http.ClientStubCtrl.on_get("/v1/status", 200, status)
+        let probe = http.TestReq.post("/_update/probe?path=/v1/events").host("example.com")
+            .bearer("control").header("idempotency-key", "ignore").body_text("ignore")
+        let reply = http.call_exchange(probe)
+        assert reply.status == 200 && reply.body_text()? == status
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].method == .Get && sent[0].url == "http://storage.railway.internal:8080/v1/status"
+        assert sent[0].headers.get("authorization") == .Some("Bearer admin")
+        assert !sent[0].headers.contains("idempotency-key") && sent[0].body == .Empty
+        for _ in 0..2 {
+            let resumed: EdgeStatus = http.call_exchange(http.TestReq.post("/_update/resume").bearer("control")).json()?
+            assert !resumed.paused && resumed.inflight == 0
+        }
+    }
+}
+
+test "edge forwards raw API traffic once without accepting an origin override" {
+    let headers = http.ClientHeaders.new()
+    headers.set("content-type", "application/x-protobuf")?
+    headers.set("content-encoding", "gzip")?
+    let config = http.ClientStubConfig { default_reply: .Some(.Ok { status: 409, headers, body: [255, 0, 128] }) }
+    provide { std.sys.Clock.Test, http.Client.Stub(move config), http.WorkerLane.None,
+        EdgeWorker("http://storage.railway.internal:8080", "control", "admin", 7), EdgeRoutes(8) } {
+        let bytes: Vec<u8> = [0, 255, 12]
+        let request = http.TestReq.put("/v1/recordings/2/3?q=%2F").host("untrusted.example:80")
+            .header("x-forwarded-host", "untrusted.example").bearer("writer").header("idempotency-key", "chunk")
+            .header("content-type", "application/octet-stream").header("content-encoding", "gzip").body_bytes(bytes)
+        let answer = http.call_exchange(request)
+        assert answer.status == 409 && answer.body == [255, 0, 128]
+        assert answer.content_type() == .Some("application/x-protobuf")
+        assert answer.header("content-encoding") == .Some("gzip")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].method == .Put && sent[0].url == "http://storage.railway.internal:8080/v1/recordings/2/3?q=%2F"
+        assert !sent[0].headers.contains("host") && !sent[0].headers.contains("x-forwarded-host")
+        assert sent[0].headers.get("authorization") == .Some("Bearer writer")
+        assert sent[0].headers.get("idempotency-key") == .Some("chunk")
+        assert sent[0].headers.get("content-type") == .Some("application/octet-stream")
+        assert sent[0].headers.get("content-encoding") == .Some("gzip")
+        assert sent[0].body == .Bytes { data: bytes }
+    }
+}
+
+test "edge times out waiting requests without dispatch and never retries a transport failure" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}), http.WorkerLane.None,
+        EdgeWorker("http://storage.railway.internal:8080", "control", "admin", 7), EdgeRoutes(8) } {
+        assert http.call_exchange(http.TestReq.post("/_update/pause").bearer("control")).status == 200
+        assert http.call_exchange(http.TestReq.post("/v1/sql")).status == 503
+        assert std.sys.Clock.now() == 45000000000 && http.ClientStubCtrl.request_count() == 0
+        assert http.call_exchange(http.TestReq.post("/_update/resume").bearer("control")).status == 200
+        assert http.call_exchange(http.TestReq.delete("/v1/recordings/1")).status == 502
+        assert http.ClientStubCtrl.request_count() == 1
+        let status: EdgeStatus = http.call_exchange(http.TestReq.get("/_update/status").bearer("control")).json()?
+        assert status.waiting == 0 && status.inflight == 0
+    }
+}
+
+test "edge keeps health controls and probe available with a full pause queue" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}),
+        EdgeWorker("http://storage.railway.internal:8080", "control", "admin", 1) } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close(move listener)?
+        let port = std.sys.Net.local_port(listener)?
+        http.ClientStubCtrl.on_get("/v1/status", 200, "probe")
+        http.ClientStubCtrl.on_post("/v1/events", 200, "accepted")
+        scope {
+            let server = fork { edge_on(listener, 2) ?? 1 }
+            defer std.tasks.Task.cancel(move server)
+            let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { http.LiteralLookup, http.ClientFetch(config) } {
+                assert gateway_call(.Post, port, "/_update/pause")?.status == 200
+                scope {
+                    let pending = fork { gateway_call(.Post, port, "/v1/events") ?? http.ClientResponse { status: 0 } }
+                    let waiting = false
+                    let deadline = std.sys.Clock.now() + 2000000000
+                    while std.sys.Clock.now() < deadline {
+                        let snapshot = gateway_call(.Get, port, "/_update/status") ?? http.ClientResponse { status: 0 }
+                        let status = snapshot.json<EdgeStatus>() ?? EdgeStatus {}
+                        if status.waiting == 1 && status.inflight == 0 {
+                            waiting = true
+                            break
+                        }
+                    }
+                    assert waiting
+                    let excess = gateway_call(.Get, port, "/v1/scope") ?? http.ClientResponse { status: 0 }
+                    assert excess.status == 503
+                    let health = gateway_call(.Get, port, "/healthz") ?? http.ClientResponse { status: 0 }
+                    assert health.status == 200
+                    let probe = gateway_call(.Post, port, "/_update/probe") ?? http.ClientResponse { status: 0 }
+                    assert (probe.text() ?? "") == "probe"
+                    let resumed = gateway_call(.Post, port, "/_update/resume") ?? http.ClientResponse { status: 0 }
+                    assert resumed.status == 200
+                    let reply = std.tasks.Task.join_ok(move pending)
+                    assert reply.text()? == "accepted"
+                }
+            }
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+    }
+}
