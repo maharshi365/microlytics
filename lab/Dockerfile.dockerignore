@@ -8,6 +8,7 @@ lab/*
 !lab/mixed.sh
 !lab/load.ts
 !lab/recovery.ts
+!lab/instances.ts
 !lab/update.sh
 !lab/update_test.ts
 !lab/sql_parity.ts
