@@ -1,0 +1,33 @@
+namespace microlytics.maintenance
+
+test "local compaction interval is opt in and at least 100 ms" {
+    assert interval(.None)? == 0
+    assert interval(.Some("0"))? == 0
+    assert interval(.Some("1"))? == 100
+    assert interval(.Some("100"))? == 100
+    assert interval(.Some("2500"))? == 2500
+    let invalid: Option<u64> = try interval(.Some("invalid"))
+    let overflow: Option<u64> = try interval(.Some("18446744073709551616"))
+    assert invalid.is_none()
+    assert overflow.is_none()
+}
+
+test "local compaction schedule skips missed periods instead of catching up" {
+    let schedule = Schedule.new(100, 1000)
+    assert !schedule.due(1099)
+    assert schedule.due(1100)
+    assert !schedule.due(1100)
+    assert schedule.due(10000)
+    assert !schedule.due(10001)
+    assert !schedule.due(10099)
+    assert schedule.due(10100)
+}
+
+test "local compaction schedule handles disabled and clock boundaries" {
+    let disabled = Schedule.new(0, 0)
+    assert !disabled.due(std.u64.MAX)
+    let schedule = Schedule.new(100, std.u64.MAX - 100)
+    assert !schedule.due(0)
+    assert schedule.due(std.u64.MAX)
+    assert !schedule.due(std.u64.MAX)
+}

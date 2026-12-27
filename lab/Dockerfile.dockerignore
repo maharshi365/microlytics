@@ -1,5 +1,7 @@
 *
 !main.blood
+!maintenance.blood
+!maintenance_tests.blood
 !package.blood
 !package.lock
 !lab
