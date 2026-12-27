@@ -9,9 +9,11 @@ COPY package.blood package.lock main.blood ./
 RUN blood pkg fetch
 COPY lab/*.blood ./lab/
 COPY core/*.blood ./core/
-RUN blood --frozen check && blood --frozen test && blood --frozen build microlytics.lab.main -o /usr/local/bin/lab
+RUN blood --frozen check && blood --frozen test && blood --frozen build microlytics.lab.main -o /usr/local/bin/lab \
+    && blood --frozen build microlytics.archive.main -o /usr/local/bin/archive
 
 FROM oven/bun:1.5.0-slim
 RUN apt-get update && apt-get install -y --no-install-recommends iproute2 && rm -rf /var/lib/apt/lists/*
 COPY --from=compiler /usr/local/bin/lab /usr/local/bin/lab
+COPY --from=compiler /usr/local/bin/archive /usr/local/bin/archive
 ENTRYPOINT ["/usr/local/bin/lab"]

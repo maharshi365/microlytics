@@ -1,0 +1,77 @@
+namespace microlytics.archive
+
+// Dedicated, disposable RustFS scope. No user-provided endpoint or secrets.
+priv fn exercise(root: str, scope: microlytics.core.Scope, bucket: microlytics.core.Bucket)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client }
+    fails { kv.Error, microlytics.core.Error, microlytics.core.Remote, std.sys.IoError } {
+    let primary = kv.KvDb.open("$root/primary")?
+    defer kv.KvDb.close(move primary)?
+    let stale = kv.KvDb.open("$root/stale")?
+    defer kv.KvDb.close(move stale)?
+    let recovered = kv.KvDb.open("$root/recovered")?
+    defer kv.KvDb.close(move recovered)?
+    for i in 0..67 {
+        let events: Vec<microlytics.core.Event> = []
+        for j in 0..500 {
+            let id = 500 * i + j + 1
+            events.push(microlytics.core.Event { id, session: 1, actor: 7, occurred_ms: id, name: "purchase" })
+        }
+        microlytics.core.ingest(mut primary, scope, microlytics.core.Batch { events: move events }, i)?
+    }
+    let replay = Vec.filled<u8>(262144, 7)
+    microlytics.core.append_chunk(mut primary, scope, 1, 0, replay)?
+    let start = std.perf.now_ns()
+    let sealed = microlytics.core.compact(mut primary, scope, 1)?
+    let publication = std.perf.now_ns()
+    let first = microlytics.core.checkpoint(mut primary, scope, bucket)?
+    let end = std.perf.now_ns()
+    let retry = microlytics.core.checkpoint(mut primary, scope, bucket)?
+    if sealed.through != 64 || first.uploaded == 0 || retry.uploaded != 0 || retry.generation != first.generation {
+        fail std.sys.io(.Invalid, "checkpoint retry")
+    }
+    microlytics.core.restore(mut stale, scope, bucket)?
+    if microlytics.core.chunk(mut stale, scope, 1, 0)? != replay {
+        fail std.sys.io(.Invalid, "recording did not survive restore")
+    }
+    microlytics.core.erase_recording(mut primary, scope, 1)?
+    let erased = microlytics.core.checkpoint(mut primary, scope, bucket)?
+    if erased.sequence != first.sequence || erased.generation == first.generation || erased.uploaded != 1 {
+        fail std.sys.io(.Invalid, "recording-only checkpoint")
+    }
+    let blocked = try {
+        microlytics.core.checkpoint(mut stale, scope, bucket)?
+        false
+    } catch { microlytics.core.Remote.Stale => true, _ => ? }
+    if !blocked { fail std.sys.io(.Invalid, "stale publisher resurrected a recording") }
+    let restore_start = std.perf.now_ns()
+    let restored = microlytics.core.restore(mut recovered, scope, bucket)?
+    let restore_ns = std.perf.now_ns() - restore_start
+    let state = microlytics.core.session(mut recovered, scope, 1)?
+    if !state.erased || state.chunks != 0 || state.events != 33500 || restored.generation != erased.generation {
+        fail std.sys.io(.Invalid, "session state mismatch")
+    }
+    let cuts: Vec<u64> = [0, 1, 63, 64, 65, 67]
+    for cut in cuts {
+        let q = microlytics.core.Query { start_ms: 0, end_ms: 40000, at_sequence: .Some(cut) }
+        let answer = microlytics.core.query(mut recovered, scope, q)?
+        if answer.events != 500 * cut { fail std.sys.io(.Invalid, "incorrect restored cut") }
+    }
+    let protected = try {
+        microlytics.core.restore(mut recovered, scope, bucket)?
+        false
+    } catch { microlytics.core.Remote.Occupied => true, _ => ? }
+    if !protected { fail std.sys.io(.Invalid, "restore overwrote existing data") }
+    std.sys.Stdio.write_out("{\"project\":${scope.project},\"compact_ns\":${publication - start},\"checkpoint_ns\":${end - publication},\"restore_ns\":$restore_ns,\"initial\":${std.json.encode(first)},\"after_delete\":${std.json.encode(erased)}}\n")?
+}
+
+pub fn main() needs { std.sys.Host }
+    fails { std.sys.IoError, kv.Error, microlytics.core.Error, microlytics.core.Remote } {
+    let dir = std.r#test.TempDir.with_prefix("archive")?
+    defer std.r#test.TempDir.close(move dir)?
+    let scope = microlytics.core.Scope { project: std.sys.Clock.wall().ns.to_u64(), environment: 1 }
+    let bucket = microlytics.core.bucket_config()?
+    if !bucket.lab { fail microlytics.core.Remote.Config }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        exercise(dir.path(), scope, bucket)?
+    }
+}

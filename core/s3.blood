@@ -1,0 +1,86 @@
+namespace microlytics.core
+
+// Path-style S3 requests. Object keys consist only of fixed path segments,
+// decimal scope IDs and lowercase digests; no caller-supplied query strings.
+pub struct Bucket {
+    pub host: str
+    pub bucket: str
+    pub aws_region: str
+    pub access: str
+    pub secret: str
+    pub lab: bool
+}
+
+@derive(Copy, Show)
+pub enum Remote { Config, Transport, Denied, Stale, Damaged, Occupied, TooLarge, Empty, Rejected }
+
+priv fn digest(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }
+
+priv fn safe_label(text: str) -> bool {
+    if text.is_empty() || text == "." || text == ".." { return false }
+    for c in text.chars() {
+        if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' && c != '.' { return false }
+    }
+    true
+}
+
+pub fn bucket_config() -> Bucket needs { std.sys.Env } fails { Remote } {
+    let .Some(bucket) = std.sys.Env.var("MICROLYTICS_BUCKET") else { fail .Config }
+    let .Some(access) = std.sys.Env.var("AWS_ACCESS_KEY_ID") else { fail .Config }
+    let .Some(secret) = std.sys.Env.var("AWS_SECRET_ACCESS_KEY") else { fail .Config }
+    let aws_region = std.sys.Env.var("AWS_REGION").unwrap_or("us-east-1")
+    let lab = std.sys.Env.var("MICROLYTICS_RUSTFS_LAB") == .Some("1")
+    let host = if lab { "store:9000" } else {
+        std.sys.Env.var("MICROLYTICS_S3_HOST").unwrap_or("s3.$aws_region.amazonaws.com")
+    }
+    if !safe_label(bucket) || !safe_label(aws_region) || (!lab && !safe_label(host)) ||
+        access.is_empty() || secret.is_empty() || std.sys.Env.var("AWS_SESSION_TOKEN").is_some() {
+        fail .Config
+    }
+    if lab && (bucket != "microlytics-lab" || access != "lab-local" || secret != "lab-disposable-only") {
+        fail .Config
+    }
+    Bucket { host, bucket, aws_region, access, secret, lab }
+}
+
+priv fn request(b: Bucket, key: str, move body: Option<Vec<u8>>, condition: Option<str>)
+    -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Remote } {
+    let date = std.time.format_rfc3339(std.sys.Clock.wall())
+    let day = date[0..10].clone().replace("-", "")
+    let time = date[11..19].clone().replace(":", "")
+    let stamp = "${day}T${time}Z"
+    let path = "/${b.bucket}/$key"
+    let method = if body.is_some() { "PUT" } else { "GET" }
+    let payload = if body is .Some(data) { digest(data) } else { digest("") }
+    let headers = "host:${b.host}\nx-amz-content-sha256:$payload\nx-amz-date:$stamp\n"
+    let signed = "host;x-amz-content-sha256;x-amz-date"
+    let canonical = "$method\n$path\n\n$headers\n$signed\n$payload"
+    let scope = "$day/${b.aws_region}/s3/aws4_request"
+    let message = "AWS4-HMAC-SHA256\n$stamp\n$scope\n${digest(canonical)}"
+    let day_key = std.crypto.hmac_sha256("AWS4${b.secret}", day)
+    let region_key = std.crypto.hmac_sha256(day_key, b.aws_region)
+    let service_key = std.crypto.hmac_sha256(region_key, "s3")
+    let key_bytes = std.crypto.hmac_sha256(service_key, "aws4_request")
+    let signature = std.enc.hex_str(std.crypto.hmac_sha256(key_bytes, message))
+    let authorization = "AWS4-HMAC-SHA256 Credential=${b.access}/$scope, SignedHeaders=$signed, Signature=$signature"
+    let scheme = if b.lab { "http" } else { "https" }
+    let url = "$scheme://${b.host}$path"
+    let req = match move body {
+        .Some(bytes) => http.ClientRequest.put(url).with_bytes_body(move bytes),
+        .None => http.ClientRequest.get(url),
+    }
+    req = try {
+        req.with_header("x-amz-content-sha256", payload)?
+            .with_header("x-amz-date", stamp)?
+            .with_header("Authorization", authorization)?
+    } catch { _ => fail Remote.Config }
+    if condition is .Some(value) {
+        let header = if value == "*" { "If-None-Match" } else { "If-Match" }
+        req = try { req.with_header(header, value)? } catch { _ => fail Remote.Config }
+    }
+    let .Ok(reply) = try http.Client.execute(req.with_max_response_bytes(8388608)) else { fail .Transport }
+    if reply.status == 401 || reply.status == 403 { fail .Denied }
+    if reply.status == 409 || reply.status == 412 { fail .Stale }
+    if reply.status != 200 && !(method == "GET" && reply.status == 404) { fail .Rejected }
+    move reply
+}
