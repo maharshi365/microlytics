@@ -1,0 +1,214 @@
+namespace microlytics.lab
+
+@derive(Copy)
+priv struct CommitPoint { ns: u64, rows: u64, bytes: u64 }
+
+@derive(std.Json)
+priv struct CompactionObservation {
+    schema: u64 = 1
+    operation: str = "compaction_timeseries"
+    workload: str = "variable_fixture_batches_v1"
+    backend: str = "kv"
+    phase: str
+    seed: u64
+    iteration: u64
+    target_rows: u64
+    elapsed_ns: u64
+    step_duration_ns: u64
+    compaction_duration_ns: u64
+    before_scan_elapsed_ns: u64
+    progress_scan_elapsed_ns: u64
+    committed_batches: u64
+    committed_rows: u64
+    committed_payload_bytes: u64
+    coverage: microlytics.core.Progress
+    eligible_batches: u64
+    eligible_rows: u64
+    eligible_payload_bytes: u64
+    unsealable_tail_batches: u64
+    unsealable_tail_rows: u64
+    unsealable_tail_payload_bytes: u64
+    never_sealed_tail: bool
+    oldest_pending_age_ns: Option<u64>
+    oldest_eligible_age_ns: Option<u64>
+    completed_wait_batches: u64
+    commit_to_compaction_p50_ns: Option<u64>
+    commit_to_compaction_p95_ns: Option<u64>
+    commit_to_compaction_max_ns: Option<u64>
+    wait_weighting: str = "batch_nearest_rank"
+    pending_waits: str = "right_censored_not_in_completed_distribution"
+    clock: str = "monotonic_post_commit_to_post_compact"
+    timing: str = "includes_diagnostic_and_scan_overhead"
+    before_scan_timing: str = "measure_scans_before_including_its_output_not_subtracted_from_waits"
+}
+
+// The leading zero makes each sequence number a cumulative coverage index.
+priv fn wait_percentile(sorted: [u64], percent: u64) -> Option<u64> {
+    if sorted.is_empty() || percent == 0 || percent > 100 { return .None }
+    .Some(sorted[(sorted.len() * percent + 99) / 100 - 1])
+}
+
+priv fn valid_coverage_indices(p: microlytics.core.Progress, point_count: u64) -> bool {
+    if point_count == 0 || p.sequence != point_count - 1 || p.sealed_batches > p.sequence {
+        return false
+    }
+    p.pending_batches == p.sequence - p.sealed_batches &&
+        p.eligible_blocks == p.pending_batches / 64 && p.sealed_batches % 64 == 0
+}
+
+priv fn observe_compaction(mut db: kv.KvDb, scope: microlytics.core.Scope,
+    run: Run, phase: str, started: u64, step_duration_ns: u64, compaction_duration_ns: u64,
+    before_scan_elapsed_ns: u64, points: [CommitPoint], waits: [u64]) -> microlytics.core.Progress
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, kv.Error, microlytics.core.Error } {
+    let progress_start = std.perf.now_ns()
+    let p = microlytics.core.progress(mut db, scope)?
+    let now = std.perf.now_ns()
+    let progress_scan_elapsed_ns = now - progress_start
+    if !valid_coverage_indices(p, points.len()) {
+        fail std.sys.io(.Invalid, "compaction coverage indices mismatch")
+    }
+    let total = points[points.len() - 1]
+    let sealed = points[p.sealed_batches]
+    let eligible_end = p.sealed_batches + p.eligible_blocks * 64
+    let eligible = points[eligible_end]
+    if sealed.rows > eligible.rows || eligible.rows > total.rows ||
+        sealed.bytes > eligible.bytes || eligible.bytes > total.bytes {
+        fail std.sys.io(.Invalid, "compaction cumulative coverage mismatch")
+    }
+    if p.sealed_rows != sealed.rows || p.pending_rows != total.rows - sealed.rows ||
+        p.sealed_payload_bytes != sealed.bytes || p.pending_payload_bytes != total.bytes - sealed.bytes ||
+        p.largest_block_bytes > p.max_block_bytes || waits.len() != p.sealed_batches {
+        fail std.sys.io(.Invalid, "compaction coverage mismatch")
+    }
+    let sorted = Vec.with_capacity<u64>(waits.len())
+    for wait in waits { sorted.push(wait) }
+    sorted.sort()
+    let oldest_pending_age_ns: Option<u64> = if p.pending_batches == 0 { .None } else {
+        .Some(now - points[p.sealed_batches + 1].ns)
+    }
+    let oldest_eligible_age_ns: Option<u64> = if p.eligible_blocks == 0 { .None } else { oldest_pending_age_ns }
+    let observation = CompactionObservation {
+        phase: phase.clone(), seed: run.seed, iteration: run.iteration, target_rows: run.rows,
+        elapsed_ns: now - started, step_duration_ns, compaction_duration_ns,
+        before_scan_elapsed_ns, progress_scan_elapsed_ns,
+        committed_batches: p.sequence, committed_rows: total.rows, committed_payload_bytes: total.bytes,
+        eligible_batches: eligible_end - p.sealed_batches,
+        eligible_rows: eligible.rows - sealed.rows, eligible_payload_bytes: eligible.bytes - sealed.bytes,
+        unsealable_tail_batches: p.sequence - eligible_end,
+        unsealable_tail_rows: total.rows - eligible.rows,
+        unsealable_tail_payload_bytes: total.bytes - eligible.bytes,
+        never_sealed_tail: phase == "final" && p.pending_batches > 0,
+        oldest_pending_age_ns, oldest_eligible_age_ns, completed_wait_batches: waits.len(),
+        commit_to_compaction_p50_ns: wait_percentile(sorted, 50),
+        commit_to_compaction_p95_ns: wait_percentile(sorted, 95),
+        commit_to_compaction_max_ns: wait_percentile(sorted, 100),
+        coverage: move p,
+    }
+    std.sys.Stdio.write_out("${std.json.encode(observation)}\n")?
+    move observation.coverage
+}
+
+priv fn compaction_series(run: Run, path: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, kv.Error, microlytics.core.Error } {
+    let db = kv.KvDb.open(path)?
+    defer kv.KvDb.close(move db)?
+    let scope = microlytics.core.Scope { project: 1, environment: 0 }
+    let started = std.perf.now_ns()
+    let points: Vec<CommitPoint> = [CommitPoint { ns: started, rows: 0, bytes: 0 }]
+    let waits: Vec<u64> = []
+    let rows: u64 = 0
+    let bytes: u64 = 0
+    let sequence: u64 = 0
+    let step_duration_ns: u64 = 0
+    observe_compaction(mut db, scope, run, "ingest", started, 0, 0, 0, points, waits)?
+    while rows < run.rows {
+        // At least 251 rows bounds metadata and diagnostic scans to 3985
+        // batches at the CLI's one-million-row limit. No timer or polling.
+        let size = std.num.min(run.rows - rows, 251 + (run.seed % 250 + sequence * 73) % 250)
+        let source = fixture_batch(rows, size, run.seed)
+        let events = Vec.with_capacity<microlytics.core.Event>(size)
+        // Reverse only this batch: input arrives out of order, but successive
+        // physical blocks still cover different time ranges.
+        while !source.events.is_empty() {
+            let .Ok(event) = try source.events.pop() else {
+                fail std.sys.io(.Invalid, "compaction fixture underflow")
+            }
+            events.push(move event)
+        }
+        let batch = microlytics.core.Batch { events: move events }
+        let start = std.perf.now_ns()
+        let receipt = microlytics.core.ingest(mut db, scope, batch, 1700001000000 + sequence)?
+        let committed = std.perf.now_ns()
+        step_duration_ns = committed - start
+        sequence += 1
+        if receipt.accepted != size || receipt.duplicates != 0 || receipt.sequence != sequence {
+            fail std.sys.io(.Invalid, "compaction benchmark commit mismatch")
+        }
+        let .Some(payload) = db.get("v1/1/0/p/$sequence")? else {
+            fail std.sys.io(.Invalid, "missing committed batch")
+        }
+        rows += size
+        bytes += payload.len()
+        points.push(CommitPoint { ns: committed, rows, bytes })
+        // progress() scans storage; do not put an unbounded scan on every append.
+        if sequence % 64 == 0 || rows == run.rows {
+            observe_compaction(mut db, scope, run, "ingest", started, step_duration_ns, 0, 0, points, waits)?
+        }
+    }
+    let before_scan_start = std.perf.now_ns()
+    measure_scans(mut db, scope, run.rows, run.seed, "before")?
+    let before_scan_elapsed_ns = std.perf.now_ns() - before_scan_start
+    let p = observe_compaction(mut db, scope, run, "before", started, 0, 0,
+        before_scan_elapsed_ns, points, waits)?
+    let through = p.sealed_batches
+    let compaction_duration_ns: u64 = 0
+    while sequence - through >= 64 {
+        let start = std.perf.now_ns()
+        let result = microlytics.core.compact(mut db, scope, 1)?
+        let completed = std.perf.now_ns()
+        step_duration_ns = completed - start
+        compaction_duration_ns += result.elapsed_ns
+        if result.blocks != 1 || result.through != through + 64 || result.sequence != sequence ||
+            result.through >= points.len() ||
+            result.max_block_bytes > p.max_block_bytes || result.bytes != result.max_block_bytes {
+            fail std.sys.io(.Invalid, "compaction step mismatch")
+        }
+        for i in through + 1..=result.through { waits.push(completed - points[i].ns) }
+        through = result.through
+        observe_compaction(mut db, scope, run, "catchup", started, step_duration_ns,
+            compaction_duration_ns, before_scan_elapsed_ns, points, waits)?
+    }
+    measure_scans(mut db, scope, run.rows, run.seed, "after")?
+    let final = observe_compaction(mut db, scope, run, "final", started, 0,
+        compaction_duration_ns, before_scan_elapsed_ns, points, waits)?
+    if final.eligible_blocks != 0 || final.pending_batches != sequence % 64 ||
+        final.sealed_batches != sequence / 64 * 64 || final.sealed_rows + final.pending_rows != run.rows {
+        fail std.sys.io(.Invalid, "final compaction coverage mismatch")
+    }
+}
+
+test "compaction wait percentiles use completed batch nearest ranks" {
+    assert wait_percentile([], 50) == .None
+    assert wait_percentile([7], 95) == .Some(7)
+    assert wait_percentile([10, 20, 30, 40], 50) == .Some(20)
+    assert wait_percentile([10, 20, 30, 40], 95) == .Some(40)
+    assert wait_percentile([10, 20, 30, 40], 100) == .Some(40)
+    assert wait_percentile([10], 0) == .None
+    assert wait_percentile([10], 101) == .None
+}
+
+test "compaction coverage rejects unsafe indices before indexing" {
+    let p = microlytics.core.Progress { sequence: 65, sealed_batches: 64,
+        pending_batches: 1, eligible_blocks: 0 }
+    assert valid_coverage_indices(p, 66)
+    assert !valid_coverage_indices(p, 0)
+    assert !valid_coverage_indices(p, 65)
+    p.sealed_batches = 128
+    assert !valid_coverage_indices(p, 66)
+    p.sealed_batches = 64
+    p.eligible_blocks = 1
+    assert !valid_coverage_indices(p, 66)
+    p.eligible_blocks = 0
+    p.pending_batches = 0
+    assert !valid_coverage_indices(p, 66)
+}

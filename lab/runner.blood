@@ -216,6 +216,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         std.sys.Stdio.eprintln("usage: lab ROWS SEED ITERATIONS [memory|merge|ABSOLUTE_SCRATCH_DIRECTORY|s3] [PART_ROWS]")
         std.sys.Stdio.eprintln("       lab ROWS SEED ITERATIONS rustfs ABSOLUTE_CACHE_DIRECTORY")
         std.sys.Stdio.eprintln("       lab ROWS SEED ITERATIONS durable ABSOLUTE_SCRATCH_DIRECTORY")
+        std.sys.Stdio.eprintln("       lab ROWS SEED ITERATIONS compaction ABSOLUTE_SCRATCH_DIRECTORY")
         std.sys.Stdio.eprintln("       lab summary < samples.jsonl")
         return 2
     }
@@ -227,6 +228,26 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         return 2
     }
     let root = if args.len() >= 4 { args[3] } else { "memory" }
+    if root == "compaction" {
+        if args.len() != 5 || rows > 1000000 || repeats > 100 || seed > std.u64.MAX - 1000000 {
+            std.sys.Stdio.eprintln("compaction requires an absolute scratch directory, 2..1000000 rows, 1..100 iterations and seed <= 18446744073708551615")
+            return 2
+        }
+        let path = args[4]
+        let drive = path.len() >= 3 && ((path.byte(0) >= 65 && path.byte(0) <= 90) ||
+            (path.byte(0) >= 97 && path.byte(0) <= 122)) &&
+            path.byte(1) == 58 && (path.byte(2) == 47 || path.byte(2) == 92)
+        if !path.starts_with("/") && !path.starts_with("\\\\") && !drive {
+            std.sys.Stdio.eprintln("compaction scratch directory must be absolute")
+            return 2
+        }
+        for i in 0..repeats {
+            let dir = std.r#test.TempDir.new_in(path, "compaction")?
+            defer std.r#test.TempDir.close(move dir)?
+            compaction_series(Run { rows, seed, iteration: i }, dir.path())?
+        }
+        return 0
+    }
     if root == "durable" {
         if args.len() != 5 || rows < 10 || repeats > 1024 || seed > std.u64.MAX - 1000000 {
             std.sys.Stdio.eprintln("durable requires a scratch directory, >=10 rows, <=1024 iterations and seed <= 18446744073708551615")
