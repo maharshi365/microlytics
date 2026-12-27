@@ -1,0 +1,33 @@
+namespace microlytics.core
+
+priv fn set_counter(mut db: kv.KvDb, key: str, value: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(value)
+    let writes = kv.WriteBatch.new()
+    writes.put(key, data.view_of())
+    db.write_batch(writes)?
+}
+
+test "status reads scoped counters without scanning projections" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("status")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 2 }
+        let root = prefix(s)
+        set_counter(mut db, "${root}sequence", 200000)?
+        set_counter(mut db, "${root}sealed", 64)?
+        set_counter(mut db, "${root}l/sequence", 17)?
+        set_counter(mut db, "${root}recording_revision", 3)?
+        let result = status(mut db, s)?
+        assert result.sequence == 200000 && result.sealed_batches == 64 && result.pending_batches == 199936
+        assert result.log_sequence == 17 && result.recording_revision == 3
+        let empty = status(mut db, Scope { project: 1, environment: 3 })?
+        assert empty.sequence == 0 && empty.log_sequence == 0 && empty.recording_revision == 0
+        set_counter(mut db, "${root}sealed", 63)?
+        assert try { status(mut db, s)?; false } catch { Error.Corrupt => true, _ => ? }
+        set_counter(mut db, "${root}sealed", 200064)?
+        assert try { status(mut db, s)?; false } catch { Error.Corrupt => true, _ => ? }
+    }
+}
