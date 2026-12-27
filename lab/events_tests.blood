@@ -33,6 +33,19 @@ test "odd compaction carries the unpaired part without rewriting it" (seed: u64)
     assert encode(result.part).view_of() == encode(seal(move rows)).view_of()
 }
 
+test "multiway matches a complete sort with empty and uneven inputs" (seed: u64) {
+    let rows = generate(307, seed)
+    let parts: Vec<Part> = [seal([])]
+    let start: u64 = 0
+    while start < rows.len() {
+        let end = std.num.min(rows.len(), start + 1 + seed % 71)
+        parts.push(seal(rows.slice(start, end)))
+        start = end
+    }
+    let result = multiway(parts)
+    assert result.rows == seal(move rows).rows
+}
+
 // A durable journal survives a simulated process crash. The pending merge
 // is volatile. Publication advances the cut and replaces the base together.
 // This exercises the real seal/merge/scan under a model of storage faults.

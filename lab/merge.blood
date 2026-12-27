@@ -1,0 +1,58 @@
+namespace microlytics.lab
+
+// Leaves hold part numbers. When a row is consumed only the winning
+// leaf's ancestors need another comparison. No intermediate runs are built.
+priv fn winner(parts: [Part], positions: [u64], left: u64, right: u64) -> u64 {
+    if left == parts.len() { return right }
+    if right == parts.len() { return left }
+    if order(parts[left].rows[positions[left]], parts[right].rows[positions[right]]) is .Less {
+        return left
+    }
+    right
+}
+
+priv fn multiway(parts: [Part]) -> Part {
+    let leaf: u64 = 1
+    while leaf < parts.len() { leaf *= 2 }
+    let tree = Vec.filled<u64>(leaf * 2, parts.len())
+    let positions = Vec.filled<u64>(parts.len(), 0)
+    let rows: u64 = 0
+    for i in 0..parts.len() {
+        if !parts[i].rows.is_empty() { tree[leaf + i] = i }
+        rows += parts[i].rows.len()
+    }
+    let node = leaf
+    while node > 1 {
+        node -= 1
+        tree[node] = winner(parts, positions, tree[node * 2], tree[node * 2 + 1])
+    }
+    let out = Vec.with_capacity<Event>(rows)
+    while tree[1] != parts.len() {
+        let i = tree[1]
+        out.push(parts[i].rows[positions[i]])
+        positions[i] += 1
+        node = leaf + i
+        if positions[i] == parts[i].rows.len() { tree[node] = parts.len() }
+        while node > 1 {
+            node = node / 2
+            tree[node] = winner(parts, positions, tree[node * 2], tree[node * 2 + 1])
+        }
+    }
+    Part { rows: move out }
+}
+
+priv fn measure_merge(run: Run, move parts: Vec<Part>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let a = begin()
+    let direct = multiway(parts)
+    let first = finish(a, run, "multiway", "memory")
+    first.rows_rewritten = .Some(direct.rows.len())
+    let b = begin()
+    let pairwise = compact(move parts)
+    let second = finish(b, run, "merge_parts", "memory")
+    second.rows_rewritten = .Some(pairwise.rewritten)
+    if direct.rows.len() != run.rows || direct.rows != pairwise.part.rows {
+        fail std.sys.io(.Invalid, "merge output mismatch")
+    }
+    emit(first)?
+    emit(second)?
+}

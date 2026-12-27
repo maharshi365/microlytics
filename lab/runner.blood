@@ -153,6 +153,11 @@ priv fn iteration(run: Run, root: str) needs { std.sys.Fs, std.sys.Stdio, std.sy
     let a = begin()
     while !batches.is_empty() { parts.push(seal(batches.pop() ?? [])) }
     let creation = finish(a, run, "seal_parts", "memory")
+    if root == "merge" {
+        emit(creation)?
+        measure_merge(run, move parts)?
+        return
+    }
     let b = begin()
     let compacted = compact(move parts)
     let compaction = finish(b, run, "merge_parts", "memory")
@@ -208,7 +213,8 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         return 0
     }
     if args.len() < 3 || args.len() > 5 {
-        std.sys.Stdio.eprintln("usage: lab ROWS SEED ITERATIONS [memory|ABSOLUTE_SCRATCH_DIRECTORY|s3] [PART_ROWS]")
+        std.sys.Stdio.eprintln("usage: lab ROWS SEED ITERATIONS [memory|merge|ABSOLUTE_SCRATCH_DIRECTORY|s3] [PART_ROWS]")
+        std.sys.Stdio.eprintln("       lab ROWS SEED ITERATIONS rustfs ABSOLUTE_CACHE_DIRECTORY")
         std.sys.Stdio.eprintln("       lab summary < samples.jsonl")
         return 2
     }
