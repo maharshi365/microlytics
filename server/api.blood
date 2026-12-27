@@ -98,6 +98,19 @@ priv fn run_query(store: std.sync.Mutex<kv.KvDb>, mut reader: microlytics.core.R
     }
 }
 
+priv fn run_actor_query(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<microlytics.core.ReadView>,
+    scope: microlytics.core.Scope, q: microlytics.core.ActorQuery) -> microlytics.core.ActorResult
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    if microlytics.core.can_lookup_actors(q) {
+        let cached: Option<microlytics.core.ActorResult> = view_cache.with { mut reader =>
+            let ready = store.with { mut db => microlytics.core.refresh(mut db, mut reader)? }
+            if ready { microlytics.core.lookup_actors(mut reader, q)? } else { .None }
+        }
+        if cached is .Some(result) { return move result }
+    }
+    store.with { mut db => microlytics.core.actor_counts(mut db, scope, q)? }
+}
+
 priv fn json_export(req: http.Request) -> bool {
     let .Some(media) = req.header("content-type") else { return false }
     if !media.split(";")[0].trim().eq_ignore_ascii_case("application/json") { return false }
@@ -174,7 +187,7 @@ priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<micro
     if route == SQL {
         let .Ok(input) = try req.json<SqlInput>() else { fail .Invalid }
         let q = microlytics.core.plan_actor_sql(input.sql)?
-        let result = store.with { mut db => microlytics.core.actor_counts(mut db, scope, q)? }
+        let result = run_actor_query(store, view_cache, scope, q)?
         // Each group uses at most 60 JSON bytes including its comma. Stay below the gateway's 32 MiB limit.
         if result.groups.len() > 500000 { fail .Limit }
         return http.Response.json(200, result)

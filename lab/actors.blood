@@ -30,9 +30,9 @@ priv fn cases(rows: u64) -> Vec<Case> {
         Case { scenario: "group_by_actor", query: microlytics.core.ActorQuery {
             start_ms: 0, end_ms: rows } },
         Case { scenario: "one_actor", query: microlytics.core.ActorQuery {
-            start_ms: 0, end_ms: rows, actors: .Some([1]) } },
+            start_ms: 0, end_ms: std.u64.MAX, actors: .Some([1]) } },
         Case { scenario: "in_list", query: microlytics.core.ActorQuery {
-            start_ms: 0, end_ms: rows, actors: .Some([2, 5, 11, 17, 43, 89, 233, 997]) } },
+            start_ms: 0, end_ms: std.u64.MAX, actors: .Some([2, 5, 11, 17, 43, 89, 233, 997]) } },
         Case { scenario: "event_join", query: microlytics.core.ActorQuery {
             start_ms: 0, end_ms: rows, name: .Some("view"), join_name: .Some("add_to_cart") } },
         Case { scenario: "narrow_time", query: microlytics.core.ActorQuery {
@@ -130,6 +130,45 @@ priv fn validate(c: Case, result: microlytics.core.ActorResult, sequence: u64) -
     matched
 }
 
+priv fn indexed(mut db: kv.KvDb, scope: microlytics.core.Scope, checks: [Case],
+    rows: u64, seed: u64, iterations: u64, sequence: u64) needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, kv.Error, microlytics.core.Error } {
+    if rows > 500000 { return }
+    for c in checks {
+        if c.scenario == "group_by_actor" && c.expected.len() > 200000 { return }
+    }
+    let reader = microlytics.core.reader_for(scope)
+    for pass in 0..=iterations {
+        let cold = pass == 0
+        for c in checks {
+            if c.scenario != "one_actor" && (cold || c.scenario != "in_list") { continue }
+            let query = c.query.clone()
+            query.full_scan = false
+            let allocs = std.perf.heap_allocs()
+            let bytes = std.perf.heap_bytes()
+            let start = std.perf.now_ns()
+            if !microlytics.core.refresh(mut db, mut reader)? { return }
+            let answer = microlytics.core.lookup_actors(mut reader, query)?
+            let elapsed_ns = std.perf.now_ns() - start
+            let allocations = std.perf.heap_allocs() - allocs
+            let allocated_bytes = std.perf.heap_bytes() - bytes
+            let .Some(result) = answer else { return }
+            let matched = validate(c, result, sequence)?
+            if !cold && (result.scanned != 0 || result.bytes_supplied != 0) {
+                fail std.sys.io(.Invalid, "${c.scenario}: warm lookup scanned rows or supplied bytes")
+            }
+            let metric = Measurement {
+                scenario: if cold { "one_actor_cold" } else { "${c.scenario}_warm" },
+                phase: if cold { "cold" } else { "indexed" },
+                full_scan: false, seed, iteration: if cold { 0 } else { pass - 1 },
+                elapsed_ns, allocations, allocated_bytes, rows, groups: result.groups.len(),
+                matched, scanned: result.scanned, bytes_supplied: result.bytes_supplied,
+                blocks_skipped: result.blocks_skipped }
+            std.sys.Stdio.write_out("${std.json.encode(metric)}\n")?
+        }
+    }
+}
+
 pub fn main() fails { std.sys.IoError, kv.Error, microlytics.core.Error, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -177,5 +216,6 @@ pub fn main() fails { std.sys.IoError, kv.Error, microlytics.core.Error, std.Mal
                 }
             }
         }
+        indexed(mut db, scope, checks, rows, seed, iterations, sequence)?
     }
 }

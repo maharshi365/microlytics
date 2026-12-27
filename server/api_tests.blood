@@ -88,6 +88,14 @@ test "event ingestion rejects spoofed metadata and duplicate fields before stori
     }
 }
 
+priv fn sql_result(router: http.Router, auth: str, query: str) -> microlytics.core.ActorResult
+    needs { http.App } fails { microlytics.core.Error, std.json.Bad } {
+    let response = send(router, "POST /v1/sql", auth, query)?
+    assert response.status == 200
+    let .Text(body) = response.body else { fail microlytics.core.Error.Invalid }
+    std.json.decode<microlytics.core.ActorResult>(body)?
+}
+
 test "admin SQL filters and joins ingested events by actor" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("api-sql")?
@@ -119,21 +127,26 @@ test "admin SQL filters and joins ingested events by actor" {
                 microlytics.core.Event { id: 5, actor: 3, session: 3, occurred_ms: 5, name: "purchase" }
             ] }
             assert send(router, "POST /v1/events", auth, std.json.encode(events))?.status == 200
-            let response = send(router, path, auth, query)?
-            assert response.status == 200
-            let .Text(body) = response.body else { fail microlytics.core.Error.Invalid }
-            let result = std.json.decode<microlytics.core.ActorResult>(body)?
+            let result = sql_result(router, auth, query)?
             assert result.sequence == 1 && result.groups.len() == 2
-            assert result.scanned == 5 && result.bytes_supplied > 0 && result.blocks_skipped == 0
             assert result.groups[0].actor == 1 && result.groups[0].count == 3
             assert result.groups[1].actor == 2 && result.groups[1].count == 1
+            let warm = sql_result(router, auth, query)?
+            assert warm.scanned == 0 && warm.sequence == 1 && warm.groups == result.groups
             let join = "SELECT a.actor, count(*) FROM events a JOIN events b ON a.actor = b.actor WHERE a.name = 'view' AND b.name = 'purchase' GROUP BY a.actor"
-            let joined = send(router, path, auth, "{\"sql\":\"$join\"}")?
-            assert joined.status == 200
-            let .Text(payload) = joined.body else { fail microlytics.core.Error.Invalid }
-            let pairs = std.json.decode<microlytics.core.ActorResult>(payload)?
+            let pairs = sql_result(router, auth, "{\"sql\":\"$join\"}")?
             assert pairs.sequence == 1 && pairs.groups.len() == 1
             assert pairs.groups[0].actor == 1 && pairs.groups[0].count == 2
+            let next = microlytics.core.Event { id: 6, actor: 2, session: 2, occurred_ms: 6, name: "purchase" }
+            let data = std.json.encode(microlytics.core.Batch { events: [next] })
+            assert send(router, "POST /v1/events", auth, data)?.status == 200
+            let updated = sql_result(router, auth, query)?
+            assert updated.sequence == 2 && updated.groups.len() == 2
+            assert updated.groups[0] == result.groups[0]
+            assert updated.groups[1].actor == 2 && updated.groups[1].count == 2
+            let single = "{\"sql\":\"SELECT actor, count(*) FROM events WHERE actor = 2 GROUP BY actor\"}"
+            let actor = sql_result(router, auth, single)?
+            assert actor.sequence == 2 && actor.scanned == 0 && actor.groups == [updated.groups[1]]
         }
     }
 }

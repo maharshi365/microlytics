@@ -1,5 +1,119 @@
 namespace microlytics.core
 
+test "actor lookup builds lazily then serves exact single and list hits and misses" {
+    let reader = query_fixture()
+    let q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX, actors: .Some([]) }
+    assert can_lookup_actors(q)
+    let .Some(empty) = lookup_actors(mut reader, q)? else { assert false; return }
+    assert empty.groups.is_empty() && empty.bytes_supplied == 0 && empty.scanned == 0
+    q.actors = .Some([1])
+    let .Some(cold) = lookup_actors(mut reader, q)? else { assert false; return }
+    assert cold.sequence == 1 && cold.scanned == 4 && cold.bytes_supplied == reader.parts[0].len()
+    assert cold.groups == [ActorGroup { actor: 1, count: 2 }]
+    let .Some(warm) = lookup_actors(mut reader, q)? else { assert false; return }
+    assert warm.groups == cold.groups && warm.scanned == 0 && warm.bytes_supplied == 0
+    q.actors = .Some([99])
+    let .Some(miss) = lookup_actors(mut reader, q)? else { assert false; return }
+    assert miss.groups.is_empty() && miss.scanned == 0 && miss.bytes_supplied == 0
+    q.actors = .Some([3, 99, 1, 3, 1])
+    q.at_sequence = .Some(1)
+    let .Some(list) = lookup_actors(mut reader, q)? else { assert false; return }
+    assert list.groups == [ActorGroup { actor: 1, count: 2 }, ActorGroup { actor: 3, count: 1 }]
+    assert list.scanned == 0 && list.bytes_supplied == 0
+}
+
+test "actor lookup follows new writes across compaction without rescanning indexed parts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actor-lookup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 74, environment: 0 }
+        let reader = reader_for(s)
+        let q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX, actors: .Some([7]) }
+        assert refresh(mut db, mut reader)?
+        let .Some(empty) = lookup_actors(mut reader, q)? else { assert false; return }
+        assert empty.sequence == 0 && empty.groups.is_empty()
+        let parts: Vec<Vec<u8>> = []
+        for i in 0..63 { parts.push(compaction_part(2, "buy")) }
+        compaction_inputs(mut db, s, parts)?
+        assert refresh(mut db, mut reader)?
+        let .Some(first) = lookup_actors(mut reader, q)? else { assert false; return }
+        assert first.scanned == 126 && first.groups[0].count == 126
+        ingest(mut db, s, Batch { events: [event(100, 0)] }, 1)?
+        compact(mut db, s, 1)?
+        ingest(mut db, s, Batch { events: [event(101, 2), event(102, 3)] }, 4)?
+        assert refresh(mut db, mut reader)?
+        let .Some(next) = lookup_actors(mut reader, q)? else { assert false; return }
+        assert next.sequence == 65 && next.scanned == 3 && next.groups[0].count == 129
+        assert next.bytes_supplied == reader.parts[63].len() + reader.parts[64].len()
+        assert next.groups == actor_counts(mut db, s, q)?.groups
+        assert refresh(mut db, mut reader)?
+        let .Some(warm) = lookup_actors(mut reader, q)? else { assert false; return }
+        assert warm.groups == next.groups && warm.scanned == 0 && warm.bytes_supplied == 0
+        let invalid = kv.WriteBatch.new()
+        invalid.put("${prefix(s)}z/64", "bad")
+        db.write_batch(invalid)?
+        assert actor_counts(mut db, s, q)?.groups == next.groups
+        q.start_ms = 1
+        assert try { actor_counts(mut db, s, q)?; false } catch { Error.Corrupt => true, _ => ? }
+    }
+}
+
+test "actor lookup declines unsupported shapes and mismatched snapshots before indexing" {
+    let reader = query_fixture()
+    let q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX }
+    assert !can_lookup_actors(q)
+    q.actors = .Some([1])
+    q.name = .Some("view")
+    assert !can_lookup_actors(q)
+    q.name = .None
+    q.join_name = .Some("buy")
+    assert !can_lookup_actors(q)
+    q.join_name = .None
+    q.start_ms = 1
+    assert !can_lookup_actors(q)
+    q.start_ms = 0
+    q.end_ms = 50
+    assert !can_lookup_actors(q)
+    q.end_ms = std.u64.MAX
+    q.full_scan = true
+    assert lookup_actors(mut reader, q)?.is_none()
+    q.full_scan = false
+    q.at_sequence = .Some(0)
+    assert lookup_actors(mut reader, q)?.is_none()
+    q.at_sequence = .Some(2)
+    assert lookup_actors(mut reader, q)?.is_none()
+    reader.bypass = true
+    q.at_sequence = .None
+    assert lookup_actors(mut reader, q)?.is_none()
+    assert reader.actor_index.through == 0
+}
+
+test "actor lookup accepts 200000 distinct actors then releases and bypasses only the index" {
+    let reader = reader_for(Scope { project: 75, environment: 0 })
+    let q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX, actors: .Some([200000]) }
+    for i in 0..400 {
+        let events: Vec<Event> = []
+        let indexes: Vec<u64> = []
+        for j in 0..500 {
+            let id = i * 500 + j + 1
+            events.push(Event { id, actor: id, session: id, occurred_ms: 1, name: "a" })
+            indexes.push(j)
+        }
+        reader.parts.push(std.bytes.Bytes.into_vec(pack(events, indexes)))
+    }
+    let .Some(limit) = lookup_actors(mut reader, q)? else { assert false; return }
+    assert limit.scanned == 200000 && limit.groups == [ActorGroup { actor: 200000, count: 1 }]
+    let e = event(200001, 1)
+    e.actor = 200001
+    reader.parts.push(std.bytes.Bytes.into_vec(pack([e], [0])))
+    assert lookup_actors(mut reader, q)?.is_none()
+    assert reader.actor_index.bypass && reader.actor_index.counts.capacity() == 0
+    assert lookup_actors(mut reader, q)?.is_none()
+    assert read(reader, Query { start_ms: 0, end_ms: 2 })?.events == 200001
+}
+
 test "actor filters deduplicate users and preserve skew, time bounds and self joins" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("actor-filter")?

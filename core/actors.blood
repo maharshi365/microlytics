@@ -23,6 +23,70 @@ pub struct ActorResult {
 }
 
 priv const MAX_ACTORS: u64 = 1000000
+priv const MAX_INDEX_ACTORS: u64 = 200000
+
+priv struct ActorIndex {
+    counts: Map<u64, u64> = Map.new<u64, u64>()
+    through: u64 = 0
+    bypass: bool = false
+}
+
+pub fn can_lookup_actors(q: ActorQuery) -> bool {
+    if q.full_scan || q.name.is_some() || q.join_name.is_some() ||
+        q.start_ms != 0 || q.end_ms != std.u64.MAX { return false }
+    let .Some(ids) = q.actors else { return false }
+    ids.len() <= MAX_ACTORS
+}
+
+priv fn index_actor_part(mut index: ActorIndex, data: [u8], mut result: ActorResult)
+    fails { Error } {
+    let n = projection_rows(data)?
+    // The final two columns are fixed-width actor and session IDs.
+    let actors = data.len() - n * 16
+    for i in 0..n {
+        let actor = std.bytes.load_u64_le(data, actors + i * 8)
+        let slot = index.counts.ensure(actor, 0)
+        if slot >= MAX_INDEX_ACTORS {
+            index = ActorIndex { bypass: true }
+            return
+        }
+        index.counts.with_value_mut(slot) { mut count => count += 1 }
+    }
+    index.through += 1
+    result.scanned += n
+    result.bytes_supplied += data.len()
+}
+
+pub fn lookup_actors(mut reader: ReadView, q: ActorQuery) -> Option<ActorResult> fails { Error } {
+    if reader.bypass || reader.actor_index.bypass || !can_lookup_actors(q) { return .None }
+    let sequence = reader.parts.len()
+    if (q.at_sequence ?? sequence) != sequence { return .None }
+    let .Some(ids) = q.actors else { return .None }
+    let result = ActorResult { sequence }
+    if ids.is_empty() { return .Some(move result) }
+    for i in reader.actor_index.through..sequence {
+        index_actor_part(mut reader.actor_index, reader.parts[i], mut result)?
+        if reader.actor_index.bypass { return .None }
+    }
+    if ids.len() == 1 {
+        if reader.actor_index.counts.lookup(ids[0]) is .Some(count) {
+            result.groups.push(ActorGroup { actor: ids[0], count })
+        }
+    } else {
+        let seen = Set.new<u64>()
+        let ordered = true
+        let previous: u64 = 0
+        for actor in ids {
+            let .Some(count) = reader.actor_index.counts.lookup(actor) else { continue }
+            if !seen.insert(actor) { continue }
+            if actor < previous { ordered = false }
+            previous = actor
+            result.groups.push(ActorGroup { actor, count })
+        }
+        if !ordered { result.groups.sort_by { a, b => a.actor.cmp(b.actor) } }
+    }
+    .Some(move result)
+}
 
 @derive(Copy)
 priv struct Multiplicity { left: u64 = 0, right: u64 = 0 }
@@ -150,7 +214,7 @@ pub fn actor_counts(mut db: kv.KvDb, s: Scope, q: ActorQuery) -> ActorResult
     let index: u64 = 0
     while index < packed {
         let take = std.num.min(WIDTH, packed - index)
-        if !q.full_scan {
+        if !q.full_scan && (q.start_ms != 0 || q.end_ms != std.u64.MAX) {
             if db.get("${root}z/${index + WIDTH}")? is .Some(bounds) {
                 if bounds.len() != 16 { fail Error.Corrupt }
                 let lo = std.bytes.load_u64_le(bounds, 0)

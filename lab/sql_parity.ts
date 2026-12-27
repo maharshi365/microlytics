@@ -135,27 +135,74 @@ const queries = [
 type Group = { actor: number; count: number };
 const byActor = (a: Group, b: Group) => a.actor - b.actor;
 
-async function verify(db: Database, phase: string) {
-    for (const sql of queries) {
-        const begin = performance.now();
-        const result = await request("sql", { sql });
-        const http_ms = performance.now() - begin;
-        const reference = performance.now();
-        const rows = db.prepare(sql).values() as [number, number][];
-        const sqlite_ms = performance.now() - reference;
-        const expected = rows.map(([actor, count]) => ({ actor, count })).sort(byActor);
-        const { groups, scanned, bytes_supplied, blocks_skipped, sequence } = result;
-        assert.equal(sequence, batches, `${phase}: ${sql}`);
-        for (const value of [scanned, bytes_supplied, blocks_skipped]) {
-            assert(Number.isSafeInteger(value) && value >= 0, `${phase}: invalid counters for ${sql}`);
+async function compare(db: Database, phase: string, sql: string, expectedSequence: number) {
+    const begin = performance.now();
+    const result = await request("sql", { sql });
+    const http_ms = performance.now() - begin;
+    const reference = performance.now();
+    const rows = db.prepare(sql).values() as [number, number][];
+    const sqlite_ms = performance.now() - reference;
+    const expected = rows.map(([actor, count]) => ({ actor, count })).sort(byActor);
+    const { groups, scanned, bytes_supplied, blocks_skipped, sequence } = result;
+    assert.equal(sequence, expectedSequence, `${phase}: ${sql}`);
+    for (const value of [scanned, bytes_supplied, blocks_skipped]) {
+        assert(Number.isSafeInteger(value) && value >= 0, `${phase}: invalid counters for ${sql}`);
+    }
+    assert.deepEqual(groups.sort(byActor), expected, `${phase}: ${sql}`);
+    return {
+        seed, phase, sql, http_ms, sqlite_ms, groups: groups.length,
+        matches: expected.reduce((total, row) => total + row.count, 0),
+        scanned, bytes_supplied, blocks_skipped, sequence,
+    };
+}
+
+function percentiles(samples: number[]) {
+    samples.sort((a, b) => a - b);
+    const at = (p: number) => samples[Math.ceil(samples.length * p) - 1];
+    return { p50: at(0.5), p95: at(0.95) };
+}
+
+async function verifyIndex(db: Database, phase: string, sequence: number) {
+    const lookups = [group("actor = 1"), group("actor = 99999"), group("actor IN (1,2,123,99999)")];
+    for (const sql of lookups) {
+        const warmup = await compare(db, phase, sql, sequence);
+        const http: number[] = [];
+        const sqlite: number[] = [];
+        for (let i = 0; i < 21; i++) {
+            const sample = await compare(db, phase, sql, sequence);
+            assert.equal(sample.scanned, 0, `${phase}: warm scan ${i + 1}: ${sql}`);
+            assert.equal(sample.bytes_supplied, 0, `${phase}: warm read ${i + 1}: ${sql}`);
+            http.push(sample.http_ms);
+            sqlite.push(sample.sqlite_ms);
         }
-        assert.deepEqual(groups.sort(byActor), expected, `${phase}: ${sql}`);
         console.log(JSON.stringify({
-            seed, phase, sql, http_ms, sqlite_ms, groups: groups.length,
-            matches: expected.reduce((total, row) => total + row.count, 0),
-            scanned, bytes_supplied, blocks_skipped, sequence,
+            seed, phase, sql, sequence, warm_lookups: http.length,
+            groups: warmup.groups, matches: warmup.matches,
+            http_ms: percentiles(http), sqlite_ms: percentiles(sqlite),
+            scanned: 0, bytes_supplied: 0,
         }));
     }
+}
+
+async function verify(db: Database, phase: string) {
+    for (const sql of queries) {
+        console.log(JSON.stringify(await compare(db, phase, sql, batches)));
+    }
+    await verifyIndex(db, phase, batches);
+}
+
+async function verifyRefresh(db: Database) {
+    const events = [1, 1, 99999].map((actor, i) => ({
+        id: batches * batchSize + i + 1, actor, session: 100000 + actor,
+        occurred_ms: epoch + batches * minute + i, name: "view",
+    }));
+    const receipt = await request("events", { events });
+    assert.equal(receipt.accepted, events.length);
+    assert.equal(receipt.sequence, batches + 1);
+    for (const e of events) {
+        db.run("INSERT INTO events VALUES (?, ?, ?, ?, ?)", [e.id, e.actor, e.session, e.occurred_ms, e.name]);
+    }
+    await verifyIndex(db, "refreshed", receipt.sequence);
 }
 
 const db = new Database(":memory:");
@@ -173,6 +220,7 @@ try {
     await start(dir);
     assert.equal((await request("compaction")).sealed_batches, 64);
     await verify(db, "restarted");
+    await verifyRefresh(db);
 } finally {
     try {
         await stop();

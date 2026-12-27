@@ -226,6 +226,7 @@ pub struct ReadView {
     priv parts: Vec<Vec<u8>> = []
     priv bytes: u64 = 0
     priv bypass: bool = false
+    priv actor_index: ActorIndex = ActorIndex {}
 }
 
 pub fn reader_for(scope: Scope) -> ReadView { ReadView { scope } }
@@ -245,6 +246,7 @@ pub fn refresh(mut db: kv.KvDb, mut reader: ReadView) -> bool
         if reader.bytes + data.len() > 33554432 {
             reader.parts = []
             reader.bytes = 0
+            reader.actor_index = ActorIndex {}
             reader.bypass = true
             return false
         }
