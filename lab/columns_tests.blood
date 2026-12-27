@@ -1,0 +1,27 @@
+namespace microlytics.lab
+
+test "columns preserve scoped counts and unique actors with late events" (seed: u64) {
+    let rows = generate(597, seed)
+    let part = seal(rows.clone())
+    let encoded = columns(part)?
+    for span in encoded.index {
+        let q = Query { scope: span.scope, start_ms: 0, end_ms: std.u64.MAX }
+        let actors = encoded.bytes.view_of()[span.offset..span.offset + 8 * span.rows]
+        assert actor_count(actors) == unique_actors(part, q, .None).answer
+        assert column_scan(encoded, q).answer == reference(rows, q)
+        q.kind = .Some(seed % 16)
+        q.start_ms = 1700000000000
+        q.end_ms = 1700000003000
+        assert column_scan(encoded, q).answer == reference(rows, q)
+        q.start_ms = span.last_ms + 1
+        q.end_ms = std.u64.MAX
+        assert column_scan(encoded, q).examined == 0
+    }
+}
+
+test "column writer rejects overflowing kind codes" {
+    let rows = generate(1, 0)
+    rows[0].kind = 256
+    let result = try columns(seal(move rows))
+    assert result.is_err()
+}

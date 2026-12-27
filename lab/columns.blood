@@ -1,0 +1,126 @@
+namespace microlytics.lab
+
+// Experimental v1: scope is stored once per run. Within each run the
+// columns are actor, event kind, occurred_ms, id, received_ms. The fixture
+// generator emits 16 kinds. Refuse wider IDs instead of truncating them.
+priv struct Columns {
+    bytes: Vec<u8>
+    index: Vec<Span>
+}
+
+@derive(Copy)
+priv struct Span {
+    scope: Scope
+    offset: u64
+    rows: u64
+    first_ms: u64
+    last_ms: u64
+    actor_hash: u64
+}
+
+priv fn columns(part: Part) -> Columns fails { std.Malformed } {
+    let data = std.bytes.Bytes.with_capacity(part.rows.len() * 33)
+    let index: Vec<Span> = []
+    let start: u64 = 0
+    while start < part.rows.len() {
+        let scope = part.rows[start].scope
+        let offset = data.len()
+        let end = start
+        let first_ms = std.u64.MAX
+        let last_ms: u64 = 0
+        while end < part.rows.len() && part.rows[end].scope == scope {
+            let e = part.rows[end]
+            if e.kind > 255 { fail std.Malformed { at: end } }
+            data.push_u64_le(e.actor)
+            first_ms = std.num.min(first_ms, e.occurred_ms)
+            last_ms = std.num.max(last_ms, e.occurred_ms)
+            end += 1
+        }
+        let actor_hash = std.hash.xxh64(data.view_of()[offset..data.len()], 0)
+        for i in start..end { data.push_byte(part.rows[i].kind.to_u8()) }
+        for i in start..end { data.push_u64_le(part.rows[i].occurred_ms) }
+        for i in start..end { data.push_u64_le(part.rows[i].id) }
+        for i in start..end { data.push_u64_le(part.rows[i].received_ms) }
+        index.push(Span { scope, offset, rows: end - start, first_ms, last_ms, actor_hash })
+        start = end
+    }
+    // Append the directory so a reader can fetch it independently.
+    for span in index {
+        data.push_u64_le(span.scope.project)
+        data.push_u64_le(span.scope.environment)
+        data.push_u64_le(span.offset)
+        data.push_u64_le(span.rows)
+        data.push_u64_le(span.first_ms)
+        data.push_u64_le(span.last_ms)
+        data.push_u64_le(span.actor_hash)
+    }
+    data.push_u64_le(index.len())
+    Columns { bytes: std.bytes.Bytes.into_vec(move data), index: move index }
+}
+
+priv fn actor_count(data: [u8]) -> Answer {
+    let result = Answer {}
+    let last: u64 = 0
+    for i in 0..(data.len() / 8) {
+        let actor = std.bytes.load_u64_le(data, i * 8)
+        if i == 0 || actor != last {
+            result.count += 1
+            result.id_sum = result.id_sum.wrapping_add(actor)
+            last = actor
+        }
+    }
+    result
+}
+
+priv fn column_scan(part: Columns, q: Query) -> Scan {
+    let result = Scan { answer: Answer {}, examined: 0 }
+    for span in part.index {
+        if span.scope != q.scope || span.first_ms >= q.end_ms || span.last_ms < q.start_ms { continue }
+        let data = part.bytes.view_of()
+        let kinds = span.offset + span.rows * 8
+        let times = kinds + span.rows
+        let ids = times + span.rows * 8
+        for i in 0..span.rows {
+            result.examined += 1
+            if q.kind is .Some(k) { if data[kinds + i].to_u64() != k { continue } }
+            if q.actor is .Some(a) { if std.bytes.load_u64_le(data, span.offset + i * 8) != a { continue } }
+            let t = std.bytes.load_u64_le(data, times + i * 8)
+            if t < q.start_ms || t >= q.end_ms { continue }
+            result.answer.count += 1
+            result.answer.id_sum = result.answer.id_sum.wrapping_add(std.bytes.load_u64_le(data, ids + i * 8))
+        }
+    }
+    result
+}
+
+priv fn measure_columns(run: Run, part: Part, rows: [Event], q: Query)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let a = begin()
+    let .Ok(encoded) = try columns(part) else { fail std.sys.io(.Invalid, "unsupported event kind") }
+    let encoding = finish(a, run, "encode_columns", "memory")
+    encoding.layout = "scope_columns_v1"
+    encoding.io_bytes = .Some(encoded.bytes.len())
+    let b = begin()
+    let got = column_scan(encoded, q)
+    let sample = finish(b, run, "kind_time_window", "memory")
+    sample.layout = "scope_columns_v1"
+    sample.examined = .Some(got.examined)
+    sample.matched = .Some(got.answer.count)
+    if got.answer != reference(rows, q) { fail std.sys.io(.Invalid, "column query mismatch") }
+    emit(encoding)?
+    emit(sample)?
+    for span in encoded.index {
+        if span.scope != (Scope { project: 1, environment: 0 }) { continue }
+        let data = encoded.bytes.view_of()[span.offset..span.offset + span.rows * 8]
+        let start = begin()
+        let distinct = actor_count(data)
+        let count = finish(start, run, "unique_actors", "memory")
+        count.layout = "scope_columns_v1"
+        count.examined = .Some(span.rows)
+        count.matched = .Some(distinct.count)
+        count.io_bytes = .Some(data.len())
+        let all = Query { scope: span.scope, start_ms: 0, end_ms: std.u64.MAX }
+        if distinct != unique_actors(part, all, .None).answer { fail std.sys.io(.Invalid, "column distinct mismatch") }
+        emit(count)?
+    }
+}

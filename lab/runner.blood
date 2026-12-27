@@ -177,6 +177,7 @@ priv fn iteration(run: Run, root: str) needs { std.sys.Fs, std.sys.Stdio, std.sy
     q.start_ms = 1700000000000
     q.end_ms = q.start_ms + run.rows * 5
     compare(run, rows, part, q, "kind_time_window")?
+    measure_columns(run, part, rows, q)?
     if root == "s3" {
         let .Some(put) = std.sys.Env.var("MICROLYTICS_BENCH_PUT_URL") else { fail std.sys.io(.Invalid, "missing benchmark PUT URL") }
         let .Some(get) = std.sys.Env.var("MICROLYTICS_BENCH_GET_URL") else { fail std.sys.io(.Invalid, "missing benchmark GET URL") }
