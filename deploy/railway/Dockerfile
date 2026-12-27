@@ -22,6 +22,6 @@ FROM --platform=linux/amd64 debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates util-linux diffutils \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=compiler /usr/local/bin/microlytics /usr/local/bin/microlytics
-COPY --chmod=0755 deploy/railway.sh deploy/edge.sh /usr/local/bin/
-RUN sed -i 's/\r$//' /usr/local/bin/railway.sh /usr/local/bin/edge.sh
+COPY --chmod=0755 deploy/railway/railway.sh deploy/railway/edge.sh deploy/railway/reader.sh /usr/local/bin/
+RUN sed -i 's/\r$//' /usr/local/bin/railway.sh /usr/local/bin/edge.sh /usr/local/bin/reader.sh
 CMD ["/usr/local/bin/railway.sh"]

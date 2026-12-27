@@ -16,9 +16,15 @@ token() {
     [[ ${#1} -ge 24 && $1 != *[![:graph:]]* ]]
 }
 
+backend_host() {
+    local label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+    local pattern="^(${label}[.])+railway[.]internal$"
+    [[ ${#1} -le 253 && $1 =~ $pattern ]]
+}
+
 port "${PORT-}" || die "invalid PORT"
 port "${MICROLYTICS_BACKEND_PORT-}" || die "invalid MICROLYTICS_BACKEND_PORT"
-[[ ${MICROLYTICS_BACKEND_HOST-} == ?*.railway.internal ]] || die "invalid MICROLYTICS_BACKEND_HOST"
+backend_host "${MICROLYTICS_BACKEND_HOST-}" || die "invalid MICROLYTICS_BACKEND_HOST"
 token "${MICROLYTICS_TOKEN-}" || die "MICROLYTICS_TOKEN requires at least 24 visible ASCII characters"
 token "${MICROLYTICS_UPDATE_TOKEN-}" && [[ $MICROLYTICS_UPDATE_TOKEN != "$MICROLYTICS_TOKEN" ]] ||
     die "invalid or duplicate MICROLYTICS_UPDATE_TOKEN"

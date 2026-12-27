@@ -1,9 +1,11 @@
 [build]
 builder = "DOCKERFILE"
-dockerfilePath = "Dockerfile"
+dockerfilePath = "deploy/railway/Dockerfile"
 
 [deploy]
-startCommand = "/usr/local/bin/edge.sh"
+startCommand = "/usr/local/bin/railway.sh writer"
+sleepApplication = true
+requiredMountPath = "/data"
 healthcheckPath = "/healthz"
 restartPolicyType = "ON_FAILURE"
 numReplicas = 1
