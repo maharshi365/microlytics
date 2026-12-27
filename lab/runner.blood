@@ -206,7 +206,7 @@ priv fn iteration(run: Run, root: str) needs { std.sys.Fs, std.sys.Stdio, std.sy
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad } {
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad, kv.Error, microlytics.core.Error } {
     let args = std.os.args()
     if args.len() == 1 && args[0] == "summary" {
         summarize()?
@@ -215,6 +215,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
     if args.len() < 3 || args.len() > 5 {
         std.sys.Stdio.eprintln("usage: lab ROWS SEED ITERATIONS [memory|merge|ABSOLUTE_SCRATCH_DIRECTORY|s3] [PART_ROWS]")
         std.sys.Stdio.eprintln("       lab ROWS SEED ITERATIONS rustfs ABSOLUTE_CACHE_DIRECTORY")
+        std.sys.Stdio.eprintln("       lab ROWS SEED ITERATIONS durable ABSOLUTE_SCRATCH_DIRECTORY")
         std.sys.Stdio.eprintln("       lab summary < samples.jsonl")
         return 2
     }
@@ -226,6 +227,16 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         return 2
     }
     let root = if args.len() >= 4 { args[3] } else { "memory" }
+    if root == "durable" {
+        if args.len() != 5 || rows < 10 || repeats > 1024 || seed > std.u64.MAX - 1000000 {
+            std.sys.Stdio.eprintln("durable requires a scratch directory, >=10 rows, <=1024 iterations and seed <= 18446744073708551615")
+            return 2
+        }
+        let dir = std.r#test.TempDir.new_in(args[4], "durable")?
+        defer std.r#test.TempDir.close(move dir)?
+        durable(dir.path(), rows, seed, repeats)?
+        return 0
+    }
     if root == "rustfs" {
         if rows < 1000 || args.len() != 5 {
             std.sys.Stdio.eprintln("usage: lab ROWS SEED ITERATIONS rustfs ABSOLUTE_CACHE_DIRECTORY (>=1000 rows)")

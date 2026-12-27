@@ -1,0 +1,82 @@
+namespace microlytics.lab
+
+// Fixed query fixture. Each measured append uses a separate scope so the
+// query result and scan size stay constant while the same WAL is busy.
+priv fn fixture_batch(first: u64, size: u64, seed: u64) -> microlytics.core.Batch {
+    let events = Vec.with_capacity<microlytics.core.Event>(size)
+    for i in first..first + size {
+        let session = 1 + i / 10
+        let name = if i % 10 == 9 { "purchase" } else { "view" }
+        events.push(microlytics.core.Event { id: i + 1, actor: 1 + (session + seed) % 1000,
+            session, occurred_ms: 1700000000000 + i, name })
+    }
+    microlytics.core.Batch { events: move events }
+}
+
+priv fn measure_query(mut db: kv.KvDb, run: Run, scope: microlytics.core.Scope, op: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, kv.Error, microlytics.core.Error } {
+    let q = microlytics.core.Query { start_ms: 1700000000000, end_ms: 1700000000000 + run.rows,
+        distinct: true, name: .Some("purchase") }
+    let start = begin()
+    let answer = microlytics.core.query(mut db, scope, q)?
+    let sample = finish(start, run, op, "kv")
+    sample.layout = "batch_columns_v1"
+    sample.examined = .Some(answer.scanned)
+    sample.matched = .Some(answer.events)
+    if answer.events != run.rows / 10 || answer.users != .Some(std.num.min(1000, run.rows / 10)) ||
+        answer.sessions != .Some(run.rows / 10) { fail std.sys.io(.Invalid, "durable query mismatch") }
+    emit(sample)?
+}
+
+priv fn durable(path: str, rows: u64, seed: u64, repeats: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { kv.Error, microlytics.core.Error, std.sys.IoError } {
+    let scope = microlytics.core.Scope { project: 1, environment: 0 }
+    let writer = microlytics.core.Scope { project: 2, environment: 0 }
+    {
+        let db = kv.KvDb.open(path)?
+        defer kv.KvDb.close(move db)?
+        let start: u64 = 0
+        while start < rows {
+            let n = std.num.min(500, rows - start)
+            let batch = fixture_batch(start, n, seed)
+            microlytics.core.ingest(mut db, scope, batch, 1700001000000)?
+            start += n
+        }
+        db.flush()?
+    }
+    let db = kv.KvDb.open(path)?
+    defer kv.KvDb.close(move db)?
+    let data = Vec.filled<u8>(262144, 37)
+    for i in 0..repeats {
+        let run = Run { rows, seed, iteration: i, part_rows: 500 }
+        measure_query(mut db, run, scope, "purchase_before_recording")?
+        let batch = fixture_batch(i * 500, 500, seed)
+        let a = begin()
+        let receipt = microlytics.core.ingest(mut db, writer, batch, 1700001000000 + i)?
+        let write = finish(a, run, "commit_500", "kv")
+        write.layout = "batch_columns_v1"
+        if receipt.accepted != 500 || receipt.sequence != i + 1 { fail std.sys.io(.Invalid, "commit mismatch") }
+        emit(write)?
+        let b = begin()
+        let retry = microlytics.core.ingest(mut db, writer, batch, 1700001000001 + i)?
+        let duplicate = finish(b, run, "retry_500", "kv")
+        duplicate.layout = "batch_columns_v1"
+        if retry.accepted != 0 || retry.duplicates != 500 { fail std.sys.io(.Invalid, "retry mismatch") }
+        emit(duplicate)?
+        let c = begin()
+        let replay = microlytics.core.append_chunk(mut db, scope, 1, i, data)?
+        let recording = finish(c, run, "append_recording", "kv")
+        recording.layout = "batch_columns_v1"
+        recording.io_bytes = .Some(data.len())
+        if replay.chunks != i + 1 { fail std.sys.io(.Invalid, "chunk mismatch") }
+        emit(recording)?
+        measure_query(mut db, run, scope, "purchase_after_recording")?
+        let d = begin()
+        let loaded = microlytics.core.chunk(mut db, scope, 1, i)?
+        let read = finish(d, run, "read_recording", "kv")
+        read.layout = "batch_columns_v1"
+        read.io_bytes = .Some(loaded.len())
+        if loaded != data { fail std.sys.io(.Invalid, "replay mismatch") }
+        emit(read)?
+    }
+}
