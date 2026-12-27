@@ -7,6 +7,7 @@ pub struct Sample {
     pub layout: str = "scope_actor_time_v1"
     pub operation: str
     pub backend: str
+    pub network: str = "local"
     pub seed: u64
     pub iteration: u64
     pub rows: u64
@@ -99,15 +100,17 @@ priv fn distinct(run: Run, rows: [Event], part: Part, scope: Scope, grouped: boo
     emit(candidate)?
 }
 
-priv fn disk(run: Run, dir: std.r#test.TempDir, root: str, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn disk(run: Run, dir: std.r#test.TempDir, root: str, data: [u8], layout: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let path = dir.join("part")?
     let a = begin()
     std.sys.Fs.write_durable(path, data, .Stable)?
     let write = finish(a, run, "stable_replace", root)
+    write.layout = layout.clone()
     write.io_bytes = .Some(data.len())
     let b = begin()
     let loaded = std.sys.Fs.read(path)?
     let read = finish(b, run, "read_after_write", root)
+    read.layout = layout.clone()
     read.io_bytes = .Some(loaded.len())
     if loaded.view_of() != data { fail std.sys.io(.Invalid, "disk round trip mismatch") }
     emit(write)?
@@ -188,7 +191,11 @@ priv fn iteration(run: Run, root: str) needs { std.sys.Fs, std.sys.Stdio, std.sy
         object_io(run, move data, put, get)?
     } else if !root.is_empty() && root != "memory" {
         let dir = std.r#test.TempDir.new_in(root, "microlytics")?
-        let result = try disk(run, dir, root, data.view_of())
+        let result = try {
+            disk(run, dir, root, data.view_of(), "scope_actor_time_v1")?
+            let .Ok(encoded) = try columns(part) else { fail std.sys.io(.Invalid, "unsupported event kind") }
+            disk(run, dir, root, encoded.bytes, "scope_columns_v1")?
+        }
         std.r#test.TempDir.close(move dir)?
         if result is .Err(e) { fail e }
     }
@@ -218,8 +225,9 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
             std.sys.Stdio.eprintln("usage: lab ROWS SEED ITERATIONS rustfs ABSOLUTE_CACHE_DIRECTORY (>=1000 rows)")
             return 2
         }
+        let network = std.sys.Env.var("MICROLYTICS_NETWORK").unwrap_or("local")
         provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-            for i in 0..repeats { tiered(Run { rows, seed, iteration: i, part_rows: rows }, args[4])? }
+            for i in 0..repeats { tiered(Run { rows, seed, iteration: i, part_rows: rows }, args[4], network)? }
         }
         return 0
     }

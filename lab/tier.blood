@@ -4,6 +4,7 @@ namespace microlytics.lab
 // row buffers. Keys are immutable within the isolated benchmark bucket.
 priv struct Ticket {
     url: str
+    network: str = "local"
     size: u64
     directory: u64
     digest: u64
@@ -101,6 +102,7 @@ priv fn timed_read(run: Run, ticket: Ticket, span: Span, expected: Answer,
     let sample = finish(a, run, operation, "rustfs")
     if answer != expected { fail std.sys.io(.Invalid, "tiered distinct mismatch") }
     sample.layout = "scope_columns_v1"
+    sample.network = ticket.network.clone()
     sample.examined = .Some(span.rows)
     sample.matched = .Some(answer.count)
     sample.io_bytes = .Some(if result.hit { 0 } else { result.bytes.len() })
@@ -115,6 +117,7 @@ priv fn exercise(run: Run, dir: std.r#test.TempDir, ticket: Ticket, answers: [An
     let index = directory(ticket, footer)?
     let sample = finish(a, run, "directory_get", "rustfs")
     sample.layout = "scope_columns_v1"
+    sample.network = ticket.network.clone()
     sample.io_bytes = .Some(footer.len())
     emit(sample)?
     let cache = Cache {}
@@ -133,7 +136,7 @@ priv fn exercise(run: Run, dir: std.r#test.TempDir, ticket: Ticket, answers: [An
     }
 }
 
-priv fn tiered(run: Run, root: str) needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn tiered(run: Run, root: str, network: str) needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let rows = generate(run.rows, run.seed)
     let answers: Vec<Answer> = []
     for env in 0..3 {
@@ -150,17 +153,30 @@ priv fn tiered(run: Run, root: str) needs { http.Client, std.sys.Fs, std.sys.Std
     let directory = object.index.len() * 56 + 8
     let digest = std.hash.xxh64(object.bytes.view_of()[size - directory..size], 0)
     let key = std.hash.xxh64(object.bytes, 0)
-    let ticket = Ticket { url: "http://store:9000/microlytics-lab/fixtures/$key", size, directory, digest }
+    let ticket = Ticket { url: "http://store:9000/microlytics-lab/fixtures/$key", size, directory, digest, network: network.clone() }
     let put = http.ClientRequest.put(ticket.url).with_bytes_body(move object.bytes)
     let a = begin()
     let .Ok(reply) = try http.Client.execute(put) else { fail std.sys.io(.Invalid, "local PUT transport failed") }
     let sample = finish(a, run, "column_put", "rustfs")
     if reply.status != 200 { fail std.sys.io(.Invalid, "local PUT status ${reply.status}") }
     sample.layout = "scope_columns_v1"
+    sample.network = network.clone()
     sample.io_bytes = .Some(size)
     emit(sample)?
     let dir = std.r#test.TempDir.new_in(root, "tier")?
     let result = try exercise(run, dir, ticket, answers)
     std.r#test.TempDir.close(move dir)?
     if result is .Err(e) { fail e }
+    // Baseline after the cache trace so this full read cannot prewarm it.
+    let get = http.ClientRequest.get(ticket.url).with_max_response_bytes(size)
+    let start = begin()
+    let .Ok(full) = try http.Client.execute(get) else { fail std.sys.io(.Invalid, "whole GET transport failed") }
+    let read = finish(start, run, "whole_get", "rustfs")
+    if full.status != 200 || full.body.len() != size || std.hash.xxh64(full.body, 0) != key {
+        fail std.sys.io(.Invalid, "whole object mismatch")
+    }
+    read.network = network.clone()
+    read.layout = "scope_columns_v1"
+    read.io_bytes = .Some(size)
+    emit(read)?
 }

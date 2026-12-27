@@ -1,0 +1,22 @@
+# Use with -p microlytics-shaped -f lab/compose.yaml -f lab/shaped.yaml.
+# Only the two disposable network namespaces are affected.
+services:
+  shape:
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile
+    network_mode: service:store
+    cap_add: [NET_ADMIN]
+    depends_on:
+      store:
+        condition: service_healthy
+    entrypoint: ["tc"]
+    command: ["qdisc", "replace", "dev", "eth0", "root", "netem", "delay", "5ms", "rate", "1gbit"]
+  reader:
+    cap_add: [NET_ADMIN]
+    depends_on:
+      shape:
+        condition: service_completed_successfully
+    environment:
+      MICROLYTICS_NETWORK: 10ms-1gbit
+    entrypoint: ["/bin/sh", "-ec", "tc qdisc replace dev eth0 root netem delay 5ms rate 1gbit; exec lab \"$$@\"", "lab"]

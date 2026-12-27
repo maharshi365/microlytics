@@ -15,6 +15,7 @@ priv struct Summary {
     operation: str
     layout: str
     backend: str
+    network: str
     samples: u64
     first_ns: u64
     p50_ns: u64
@@ -38,7 +39,7 @@ priv fn summarize() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malform
         if s.schema != 1 { fail std.sys.io(.Invalid, "unknown sample schema") }
         let found = for item in mut series {
             if item.first.rows != s.rows || item.first.part_rows != s.part_rows ||
-                item.first.seed != s.seed || item.first.workload != s.workload {
+                item.first.seed != s.seed || item.first.workload != s.workload || item.first.network != s.network {
                 fail std.sys.io(.Invalid, "mixed workloads")
             }
             if item.first.operation == s.operation && item.first.backend == s.backend && item.first.layout == s.layout {
@@ -69,6 +70,7 @@ priv fn summarize() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malform
             part_rows: item.first.part_rows, rows_rewritten: item.first.rows_rewritten,
             io_bytes: item.first.io_bytes, cache_hit: item.first.cache_hit,
             operation: item.first.operation.clone(), layout: item.first.layout.clone(), backend: item.first.backend.clone(),
+            network: item.first.network.clone(),
             samples: n, first_ns: item.first.elapsed_ns, p50_ns: percentile(item.timings, 50),
             p95_ns: if n >= 20 { .Some(percentile(item.timings, 95)) } else { .None },
             p99_ns: if n >= 100 { .Some(percentile(item.timings, 99)) } else { .None },
