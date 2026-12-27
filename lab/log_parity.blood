@@ -1,0 +1,141 @@
+namespace microlytics.log_parity
+
+priv struct Case {
+    name: str
+    query: microlytics.core.LogQuery
+    expected: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Measurement {
+    workload: str = "mixed_logs_v1"
+    operation: str
+    iteration: u64
+    rows: u64
+    query: microlytics.core.LogQuery
+    expected: u64
+    matched: u64
+    samples: u64
+    elapsed_ns: u64
+}
+
+priv fn generate(i: u64, epoch: u64) -> microlytics.core.LogRecord fails { std.json.Bad } {
+    // Permute each minute, with occasional records delayed by five minutes.
+    let slot = i / 100 * 100 + i * 37 % 100
+    let delay: u64 = if i >= 500 && i % 71 == 0 { 300000 } else { 0 }
+    let occurred_ms = epoch + slot * 600 - delay
+    let service = if i % 5 == 0 { "worker-${i / 5 % 1021}" } else { "api-${i % 4}" }
+    let severity: u64 = if i % 17 == 0 { 17 } else if i % 7 == 0 { 13 } else { 9 }
+    let session: Option<u64> = if i % 11 == 0 { .None } else { .Some(1 + i / 25) }
+    let trace_id = "abcdef0123456789abcdef01234${10000 + i / 5}"
+    let span_id = "abcdef01234${10000 + i}"
+    let elapsed = 1 + i * 137 % 3000
+    let message = "POST /v2/orders/${i % 4001}/confirm request=$i duration_ms=$elapsed upstream=inventory"
+    for attempt in 0..i % 4 {
+        message.push(" retry=$attempt peer=inventory-${(i + attempt) % 31}:8443 reason=connection_reset")
+    }
+    if severity == 17 {
+        message.push(" deadline exceeded while waiting for upstream response")
+        let depth: u64 = 12
+        for frame in 0..depth {
+            message.push("\n  at orders.pipeline.stage$frame (src/dispatch.blood:${100 + i % 500 + frame})")
+        }
+    }
+    let attributes: std.json.Value = std.json.decode(
+        "{\"http\":{\"method\":\"POST\",\"duration_ms\":$elapsed},\"region\":\"zone-${i % 3}\",\"request_id\":$i}")?
+    let body: std.json.Value = if i % 3 == 0 {
+        std.json.decode("{\"message\":${std.json.encode(message)},\"order\":{\"id\":${i % 4001}}}")?
+    } else { .Str(move message) }
+    microlytics.core.LogRecord { occurred_ms, severity, service, session, trace_id, span_id, body, attributes }
+}
+
+priv fn matches(row: microlytics.core.LogRecord, q: microlytics.core.LogQuery) -> bool {
+    if row.occurred_ms < q.start_ms || row.occurred_ms >= q.end_ms { return false }
+    if row.severity < q.min_severity { return false }
+    if q.service is .Some(service) {
+        if row.service != service { return false }
+    }
+    if q.trace_id is .Some(trace) {
+        if row.trace_id != trace { return false }
+    }
+    q.session.is_none() || q.session == row.session
+}
+
+priv fn cases(epoch: u64, rows: u64) -> Vec<Case> fails { std.json.Bad } {
+    let anchor = generate(10013, epoch)?
+    let start_ms = epoch
+    let end_ms = epoch + rows * 600
+    [
+        Case { name: "wide", query: microlytics.core.LogQuery { start_ms, end_ms } },
+        Case { name: "narrow", query: microlytics.core.LogQuery {
+            start_ms: anchor.occurred_ms, end_ms: anchor.occurred_ms + 60000 } },
+        Case { name: "common_service", query: microlytics.core.LogQuery {
+            start_ms, end_ms, service: .Some(anchor.service.clone()) } },
+        Case { name: "rare_service", query: microlytics.core.LogQuery {
+            start_ms, end_ms, service: .Some("worker-17") } },
+        Case { name: "errors", query: microlytics.core.LogQuery { start_ms, end_ms, min_severity: 17 } },
+        Case { name: "session", query: microlytics.core.LogQuery { start_ms, end_ms, session: anchor.session } },
+        Case { name: "trace", query: microlytics.core.LogQuery {
+            start_ms, end_ms, trace_id: .Some(anchor.trace_id.clone()) } },
+        Case { name: "combined", query: microlytics.core.LogQuery {
+            start_ms: anchor.occurred_ms, end_ms: anchor.occurred_ms + 60000,
+            service: .Some(anchor.service.clone()), session: anchor.session,
+            trace_id: .Some(anchor.trace_id.clone()), min_severity: anchor.severity } },
+        Case { name: "absent", query: microlytics.core.LogQuery { start_ms, end_ms, service: .Some("missing") } },
+    ]
+}
+
+priv fn measure(mut db: kv.KvDb, scope: microlytics.core.Scope, c: Case, rows: u64, iteration: u64, limit: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, kv.Error, microlytics.core.Error } {
+    let query = c.query.clone()
+    query.limit = limit
+    let start = std.perf.now_ns()
+    let answer = microlytics.core.query_logs(mut db, scope, query)?
+    let elapsed_ns = std.perf.now_ns() - start
+    let result = Measurement { operation: c.name.clone(), iteration, rows, query, expected: c.expected,
+        matched: answer.matched, samples: answer.logs.len(), elapsed_ns }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+    if answer.matched != c.expected || answer.logs.len() != std.num.min(limit, c.expected) {
+        fail std.sys.io(.Invalid, "log count mismatch: ${c.name}")
+    }
+    for row in answer.logs {
+        if !matches(row, c.query) { fail std.sys.io(.Invalid, "log sample mismatch: ${c.name}") }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, kv.Error, microlytics.core.Error, std.json.Bad } {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("log-parity")?
+        defer std.r#test.TempDir.close(move dir)?
+        let scope = microlytics.core.Scope { project: 1, environment: 0 }
+        let epoch: u64 = 1700000000000
+        let rows: u64 = 20000
+        let checks = cases(epoch, rows)?
+        {
+            let db = kv.KvDb.open(dir.path())?
+            defer kv.KvDb.close(move db)?
+            for batch in 0..rows / 500 {
+                let logs = Vec.with_capacity<microlytics.core.LogRecord>(500)
+                for i in batch * 500..batch * 500 + 500 {
+                    let row = generate(i, epoch)?
+                    for c in mut checks {
+                        if matches(row, c.query) { c.expected += 1 }
+                    }
+                    logs.push(move row)
+                }
+                microlytics.core.ingest_logs(mut db, scope, microlytics.core.LogBatch { logs: move logs },
+                    .None, epoch + (batch + 1) * 300000)?
+            }
+            db.flush()?
+        }
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        for iteration in 0..2 {
+            for c in checks {
+                let first: u64 = if iteration == 0 { 0 } else { 20 }
+                measure(mut db, scope, c, rows, iteration, first)?
+                measure(mut db, scope, c, rows, iteration, 20 - first)?
+            }
+        }
+    }
+}

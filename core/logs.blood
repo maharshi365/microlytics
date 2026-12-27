@@ -1,0 +1,191 @@
+namespace microlytics.core
+
+@derive(std.Json)
+pub struct LogRecord {
+    pub occurred_ms: u64
+    pub severity: u64 = 0
+    pub service: str = ""
+    pub body: std.json.Value = .Null
+    pub attributes: std.json.Value = .Null
+    pub trace_id: str = ""
+    pub span_id: str = ""
+    pub session: Option<u64> = .None
+    pub severity_text: str = ""
+    pub time_unix_nano: str = ""
+    pub resource: std.json.Value = .Null
+    pub instrumentation: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct LogBatch { pub logs: Vec<LogRecord> }
+
+@derive(std.Json)
+pub struct LogQuery {
+    pub start_ms: u64
+    pub end_ms: u64
+    pub service: Option<str> = .None
+    pub min_severity: u64 = 0
+    pub session: Option<u64> = .None
+    pub trace_id: Option<str> = .None
+    pub limit: u64 = 20
+}
+
+@derive(std.Json)
+pub struct LogResult {
+    pub sequence: u64
+    pub matched: u64 = 0
+    pub logs: Vec<LogRecord>
+    pub batches_skipped: u64 = 0
+    pub rows_scanned: u64 = 0
+    pub projection_bytes: u64 = 0
+    pub sample_bytes: u64 = 0
+}
+
+priv fn log_id(text: str, width: u64) -> Vec<u8> fails { Error } {
+    if text.len() != width { fail .Invalid }
+    let .Ok(id) = try std.enc.hex_decode_vec(text) else { fail .Invalid }
+    id
+}
+
+pub fn ingest_logs(mut db: kv.KvDb, s: Scope, batch: LogBatch, key: Option<str>, now_ms: u64) -> Receipt
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let n = batch.logs.len()
+    if s.project == 0 || n == 0 { fail .Invalid }
+    if n > 500 { fail .Limit }
+    let root = "${prefix(s)}l/"
+    let current = counter(mut db, "${root}sequence")?
+    let retry: Option<u64> = .None
+    if key is .Some(k) {
+        if k.is_empty() || k.len() > 256 { fail .Invalid }
+        if db.get("${root}k/$k")? is .Some(old) {
+            if old.len() != 16 { fail Error.Corrupt }
+            let seq = std.bytes.load_u64_le(old, 0)
+            if seq == 0 || seq > current { fail Error.Corrupt }
+            if std.bytes.load_u64_le(old, 8) != n { fail .Conflict }
+            retry = .Some(seq)
+        }
+    }
+    if current == std.u64.MAX && retry.is_none() { fail .Limit }
+    let sequence = if retry is .Some(seq) { seq } else { current + 1 }
+    let writes = kv.WriteBatch.new()
+    let rows = std.bytes.Bytes.new()
+    let lo = std.u64.MAX
+    let hi: u64 = 0
+    let total: u64 = 0
+    for i in 0..n {
+        let r = batch.logs[i]
+        if r.occurred_ms == std.u64.MAX || r.severity > 24 { fail .Invalid }
+        if !r.span_id.is_empty() { let _ = log_id(r.span_id, 16)? }
+        let trace: Vec<u8> = if r.trace_id.is_empty() { [] } else { log_id(r.trace_id, 32)? }
+        let payload = std.json.encode(r)
+        if payload.len() > 65536 { fail .Limit }
+        total += payload.len()
+        if total > 4194304 { fail .Limit }
+        let path = "${root}r/$sequence/$i"
+        if retry.is_some() {
+            let .Some(old) = db.get(path)? else { fail Error.Corrupt }
+            if !same(old, payload) { fail .Conflict }
+            continue
+        }
+        writes.put(path, payload)
+        lo = std.num.min(lo, r.occurred_ms)
+        hi = std.num.max(hi, r.occurred_ms)
+        rows.push_u64_le(r.occurred_ms)
+        rows.push_byte(r.severity.to_u8())
+        if r.session is .Some(id) {
+            rows.push_byte(1)
+            rows.push_u64_le(id)
+        } else { rows.push_byte(0) }
+        rows.push_byte(trace.len().to_u8())
+        rows.push_bytes(trace)
+        rows.push_u16_le(r.service.len().to_u16())
+        rows.push_str(r.service)
+    }
+    if retry.is_some() {
+        return Receipt { sequence, accepted: 0, duplicates: n, received_ms: now_ms }
+    }
+    let index = std.bytes.Bytes.new()
+    index.push_u64_le(lo)
+    index.push_u64_le(hi)
+    index.push_u16_le(n.to_u16())
+    index.push_bytes(rows.view_of())
+    writes.put("${root}p/$sequence", index.view_of())
+    let value = std.bytes.Bytes.new()
+    value.push_u64_le(sequence)
+    writes.put("${root}sequence", value.view_of())
+    if key is .Some(k) {
+        value.push_u64_le(n)
+        writes.put("${root}k/$k", value.view_of())
+    }
+    db.write_batch(writes)?
+    Receipt { sequence, accepted: n, duplicates: 0, received_ms: now_ms }
+}
+
+priv fn scan_logs(mut db: kv.KvDb, root: str, seq: u64, data: [u8], q: LogQuery,
+    trace: [u8], mut result: LogResult) needs { std.sys.Fs } fails { kv.Error, Error } {
+    if data.len() < 18 { fail Error.Corrupt }
+    let lo = std.bytes.load_u64_le(data, 0)
+    let hi = std.bytes.load_u64_le(data, 8)
+    let n = std.bytes.load_u16_le(data, 16).to_u64()
+    if lo > hi || n == 0 || n > 500 { fail Error.Corrupt }
+    if lo >= q.end_ms || hi < q.start_ms {
+        result.batches_skipped += 1
+        return
+    }
+    if result.rows_scanned + n > 10000000 { fail .Limit }
+    result.rows_scanned += n
+    let pos: u64 = 18
+    for i in 0..n {
+        if pos + 13 > data.len() { fail Error.Corrupt }
+        let at = std.bytes.load_u64_le(data, pos)
+        let severity = data[pos + 8].to_u64()
+        let present = data[pos + 9]
+        pos += 10
+        let session: Option<u64> = .None
+        if present == 1 {
+            if pos + 11 > data.len() { fail Error.Corrupt }
+            session = .Some(std.bytes.load_u64_le(data, pos))
+            pos += 8
+        } else if present != 0 { fail Error.Corrupt }
+        let width = data[pos].to_u64()
+        pos += 1
+        if (width != 0 && width != 16) || pos + width + 2 > data.len() { fail Error.Corrupt }
+        let id = pos
+        pos += width
+        let size = std.bytes.load_u16_le(data, pos).to_u64()
+        let service = pos + 2
+        pos = service + size
+        if pos > data.len() { fail Error.Corrupt }
+        if at < q.start_ms || at >= q.end_ms || severity < q.min_severity { continue }
+        if q.session.is_some() && q.session != session { continue }
+        if !trace.is_empty() && !same(trace, data[id..id + width]) { continue }
+        if q.service is .Some(name) {
+            if !same(data[service..pos], name) { continue }
+        }
+        result.matched += 1
+        if result.logs.len() >= q.limit { continue }
+        let .Some(raw) = db.get("${root}r/$seq/$i")? else { fail Error.Corrupt }
+        result.sample_bytes += raw.len()
+        let .Ok(text) = try std.text.from_utf8_slice(raw) else { fail Error.Corrupt }
+        let .Ok(record) = try std.json.decode<LogRecord>(text) else { fail Error.Corrupt }
+        result.logs.push(move record)
+    }
+    if pos != data.len() { fail Error.Corrupt }
+}
+
+pub fn query_logs(mut db: kv.KvDb, s: Scope, q: LogQuery) -> LogResult
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    if s.project == 0 || q.start_ms >= q.end_ms || q.min_severity > 24 { fail .Invalid }
+    if q.limit > 500 { fail .Limit }
+    let trace: Vec<u8> = if q.trace_id is .Some(id) { log_id(id, 32)? } else { [] }
+    let root = "${prefix(s)}l/"
+    let sequence = counter(mut db, "${root}sequence")?
+    let result = LogResult { sequence, logs: [] }
+    for i in 0..sequence {
+        let seq = i + 1
+        let .Some(data) = db.get("${root}p/$seq")? else { fail Error.Corrupt }
+        result.projection_bytes += data.len()
+        scan_logs(mut db, root, seq, data, q, trace, mut result)?
+    }
+    result
+}

@@ -1,0 +1,106 @@
+namespace microlytics.core
+
+priv fn log_row(at: u64) -> LogRecord {
+    LogRecord { occurred_ms: at, severity: 17, service: "api", session: .Some(7),
+        trace_id: "ABCDEF0123456789abcdef0123456789", span_id: "0123456789abcdef",
+        body: .Str("timeout"), resource: .Str("host"), instrumentation: .Str("sdk"),
+        time_unix_nano: "${at}000001", severity_text: "ERROR" }
+}
+
+test "log retries survive restart and stay independent of scope and events" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("log-restart")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = Scope { project: 1, environment: 0 }
+        let other = Scope { project: 1, environment: 1 }
+        let batch = LogBatch { logs: [log_row(10), log_row(10)] }
+        let q = LogQuery { start_ms: 0, end_ms: 20 }
+        {
+            let db = kv.KvDb.open(dir.path())?
+            defer kv.KvDb.close(move db)?
+            let first = ingest_logs(mut db, s, batch, .Some("send"), 20)?
+            assert first.accepted == 2 && first.sequence == 1 && first.received_ms == 20
+            assert ingest_logs(mut db, s, batch, .None, 21)?.sequence == 2
+            assert ingest(mut db, s, Batch { events: [event(1, 10)] }, 22)?.sequence == 1
+        }
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let retry = ingest_logs(mut db, s, batch, .Some("send"), 30)?
+        assert retry.accepted == 0 && retry.duplicates == 2 && retry.sequence == 1
+        let changed = LogBatch { logs: [log_row(10), log_row(11)] }
+        assert try { ingest_logs(mut db, s, changed, .Some("send"), 31)?; false }
+            catch { Error.Conflict => true, _ => ? }
+        let result = query_logs(mut db, s, q)?
+        assert result.sequence == 2 && result.matched == 4 && result.logs.len() == 4
+        assert std.json.encode(result.logs[0]) == std.json.encode(batch.logs[0])
+        assert query_logs(mut db, other, q)?.matched == 0
+        assert ingest_logs(mut db, other, changed, .Some("send"), 32)?.accepted == 2
+        assert query_logs(mut db, s, q)?.matched == 4
+    }
+}
+
+test "invalid log batches leave no rows sequence or retry key" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("bad-logs")?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 0 }
+        let bad = [LogRecord { occurred_ms: 1, severity: 25 },
+            LogRecord { occurred_ms: 1, trace_id: "abcdef0123456789abcdef012345678x" },
+            LogRecord { occurred_ms: 1, span_id: "abc" }]
+        for r in bad {
+            let batch = LogBatch { logs: [log_row(0), r.clone()] }
+            assert try { ingest_logs(mut db, s, batch, .Some("key"), 2)?; false }
+                catch { Error.Invalid => true, _ => ? }
+        }
+        let large = LogBatch { logs: Vec.filled<LogRecord>(501, log_row(0)) }
+        assert try { ingest_logs(mut db, s, large, .None, 2)?; false } catch { Error.Limit => true, _ => ? }
+        let text = "a"
+        for i in 0..16 { text.push(text.clone()) }
+        let row = LogRecord { occurred_ms: 0, body: .Str(text[0..32768].clone()) }
+        let total = LogBatch { logs: Vec.filled<LogRecord>(128, row) }
+        assert try { ingest_logs(mut db, s, total, .None, 2)?; false } catch { Error.Limit => true, _ => ? }
+        let big = LogBatch { logs: [LogRecord { occurred_ms: 0, body: .Str(move text) }] }
+        assert try { ingest_logs(mut db, s, big, .None, 2)?; false } catch { Error.Limit => true, _ => ? }
+        assert db.get("${prefix(s)}l/r/1/0")?.is_none()
+        assert query_logs(mut db, s, LogQuery { start_ms: 0, end_ms: 2 })?.sequence == 0
+        assert ingest_logs(mut db, s, LogBatch { logs: [log_row(0)] }, .Some("key"), 3)?.accepted == 1
+    }
+}
+
+test "log projection counts exact half-open matches without reading unsampled bodies" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-query")?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 0 }
+        let quiet = log_row(12)
+        quiet.severity = 16
+        let worker = log_row(12)
+        worker.service = "worker"
+        let detached = log_row(12)
+        detached.session = .None
+        let unrelated = log_row(12)
+        unrelated.trace_id = "abcdef0123456789abcdef0123456780"
+        let batch = LogBatch { logs: [log_row(9), log_row(20), quiet, worker, detached, unrelated,
+            log_row(10), log_row(19)] }
+        ingest_logs(mut db, s, batch, .None, 30)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(20)] }, .None, 31)?
+        let q = LogQuery { start_ms: 10, end_ms: 20, min_severity: 17, service: .Some("api"),
+            trace_id: .Some("abcdef0123456789ABCDEF0123456789"), session: .Some(7), limit: 1 }
+        let remove = kv.WriteBatch.new()
+        remove.delete("${prefix(s)}l/r/1/7")
+        db.write_batch(remove)?
+        let result = query_logs(mut db, s, q)?
+        assert result.matched == 2 && result.logs.len() == 1 && result.logs[0].occurred_ms == 10
+        assert result.batches_skipped == 1 && result.rows_scanned == 8 && result.sample_bytes > 0
+        q.limit = 0
+        let count = query_logs(mut db, s, q)?
+        assert count.matched == 2 && count.logs.is_empty() && count.sample_bytes == 0
+        q.limit = 2
+        assert try { query_logs(mut db, s, q)?; false } catch { Error.Corrupt => true, _ => ? }
+        q.limit = 501
+        assert try { query_logs(mut db, s, q)?; false } catch { Error.Limit => true, _ => ? }
+        q.limit = 0
+        q.trace_id = .Some("")
+        assert try { query_logs(mut db, s, q)?; false } catch { Error.Invalid => true, _ => ? }
+    }
+}
