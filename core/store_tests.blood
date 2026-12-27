@@ -37,7 +37,18 @@ priv fn recovery(path: str) needs { std.sys.Fs, std.r#test.Asserts } fails { kv.
     let next = Page { session: 9, after: .Some(Cursor { occurred_ms: 20, id: 2 }), expected_events: .Some(3) }
     let last = timeline(mut reopened, s, next)?
     assert last.events.len() == 1 && last.events[0].event.id == 3 && !last.more
+    let reader = reader_for(s)
+    assert refresh(mut reopened, mut reader)?
     assert ingest(mut reopened, s, Batch { events: [event(4, 5)] }, 80)?.sequence == 2
+    let pinned = Query { start_ms: 0, end_ms: 30 }
+    assert read(reader, pinned)?.events == 3
+    pinned.min_sequence = 2
+    assert try { read(reader, pinned)?; false } catch { Error.Behind => true, _ => ? }
+    assert refresh(mut reopened, mut reader)?
+    assert read(reader, pinned)?.events == 4
+    pinned.min_sequence = 0
+    pinned.at_sequence = .Some(1)
+    assert read(reader, pinned)?.events == 3 && query(mut reopened, s, pinned)?.events == 3
     assert try { timeline(mut reopened, s, next)?; false } catch { Error.Conflict => true, _ => ? }
     assert append_chunk(mut reopened, s, 9, 0, "redacted")?.chunks == 1
     assert try { append_chunk(mut reopened, s, 9, 0, "changed")?; false } catch { Error.Conflict => true, _ => ? }
@@ -54,5 +65,48 @@ test "durable retry conflicts session order and recording erasure" {
         let dir = std.r#test.TempDir.with_prefix("events")?
         defer std.r#test.TempDir.close(move dir)?
         recovery(dir.path())?
+    }
+}
+
+test "pinned column reads match unsorted raw events across filter combinations" (seed: u64) {
+    let reader = reader_for(Scope { project: 1, environment: 0 })
+    let raw: Vec<Event> = []
+    for part in 0..5 {
+        let indexes: Vec<u64> = []
+        for j in 0..41 {
+            let id = part * 41 + j
+            let e = event(id + 1, (id * 79 + seed % 100) % 100)
+            e.session = id % 11 + 1
+            e.actor = e.session % 4 + 1
+            if id % 3 == 0 { e.name = "view" }
+            indexes.push(id)
+            raw.push(move e)
+        }
+        reader.parts.push(std.bytes.Bytes.into_vec(pack(raw, indexes)))
+    }
+    for mask in 0..8 {
+        let cut = (seed % 6 + mask) % 6
+        let q = Query { start_ms: 11, end_ms: 91, at_sequence: .Some(cut), distinct: true, bucket_ms: 13 }
+        if mask & 1 != 0 { q.name = .Some("view") }
+        if mask & 2 != 0 { q.actor = .Some(2) }
+        if mask & 4 != 0 { q.session = .Some(5) }
+        let users = Set.new<u64>()
+        let sessions = Set.new<u64>()
+        let counts = Vec.filled<u64>(7, 0)
+        let total: u64 = 0
+        for i in 0..cut * 41 {
+            let e = raw[i]
+            if e.occurred_ms < 11 || e.occurred_ms >= 91 { continue }
+            if q.name.is_some() && e.name != "view" { continue }
+            if q.actor.is_some() && e.actor != 2 { continue }
+            if q.session.is_some() && e.session != 5 { continue }
+            total += 1
+            users.insert(e.actor)
+            sessions.insert(e.session)
+            counts[(e.occurred_ms - 11) / 13] += 1
+        }
+        let got = read(reader, q)?
+        assert got.sequence == cut && got.events == total && got.buckets == counts
+        assert got.users == .Some(users.len()) && got.sessions == .Some(sessions.len())
     }
 }

@@ -16,10 +16,6 @@ priv fn dispatch(mut db: kv.KvDb, s: Scope, req: http.Request, recordings: bool)
         if now < 0 { fail .Invalid }
         return http.Response.json(200, ingest(mut db, s, batch, now.to_u64() / 1000000)?)
     }
-    if req.route_id == 2 {
-        let .Ok(q) = try req.json<Query>() else { fail .Invalid }
-        return http.Response.json(200, query(mut db, s, q)?)
-    }
     if req.route_id == 3 {
         let .Ok(page) = try req.json<Page>() else { fail .Invalid }
         return http.Response.json(200, timeline(mut db, s, page)?)
@@ -35,7 +31,27 @@ priv fn dispatch(mut db: kv.KvDb, s: Scope, req: http.Request, recordings: bool)
     http.Response.bytes(200, chunk(mut db, s, id, index)?)
 }
 
-pub layer Api(store: view std.sync.Mutex<kv.KvDb>, scope: Scope, move token: str, recordings: bool):
+priv fn run_query(store: std.sync.Mutex<kv.KvDb>, mut reader: ReadView, q: Query) -> Counts
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let ready = store.with { mut db => refresh(mut db, mut reader)? }
+    if ready { read(reader, q)? } else {
+        store.with { mut db => query(mut db, reader.scope, q)? }
+    }
+}
+
+priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<ReadView>,
+    scope: Scope, req: http.Request, recordings: bool) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, Error } {
+    if req.route_id == 2 {
+        let .Ok(q) = try req.json<Query>() else { fail Error.Invalid }
+        let counts = view_cache.with { mut reader => run_query(store, mut reader, q)? }
+        return http.Response.json(200, counts)
+    }
+    store.with { mut db => dispatch(mut db, scope, req, recordings)? }
+}
+
+pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mutex<ReadView>,
+    scope: Scope, move token: str, recordings: bool):
     http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/v1/scope", 0)?
@@ -54,7 +70,7 @@ pub layer Api(store: view std.sync.Mutex<kv.KvDb>, scope: Scope, move token: str
         }
         if http.unmatched_response(req) is .Some(answer) { return answer }
         try {
-            store.with { mut db => dispatch(mut db, scope, req, recordings)? }
+            respond(store, view_cache, scope, req, recordings)?
         } catch {
             Error.Invalid => http.Response.error_json(400, "invalid", "Invalid request")
             Error.Conflict => http.Response.error_json(409, "conflict", "Conflicting ID, cursor or chunk")

@@ -11,6 +11,7 @@ pub struct Query {
     pub distinct: bool = false
     pub max_rows: u64 = 10000000
     pub min_sequence: u64 = 0
+    pub at_sequence: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -92,30 +93,88 @@ priv fn consume(mut state: Accumulator, q: Query, data: [u8]) fails { Error } {
     }
 }
 
-pub fn query(mut db: kv.KvDb, scope: Scope, q: Query) -> Counts
-    needs { std.sys.Fs } fails { kv.Error, Error } {
+priv fn prepare(q: Query, available: u64) -> Accumulator fails { Error } {
     if q.start_ms >= q.end_ms || q.max_rows > 10000000 || q.max_rows == 0 { fail .Invalid }
-    let root = prefix(scope)
-    let sequence = counter(mut db, "${root}sequence")?
-    if sequence < q.min_sequence { fail .Behind }
+    let sequence = q.at_sequence ?? available
+    if sequence < q.min_sequence { if q.at_sequence.is_some() { fail .Invalid } else { fail .Behind } }
+    if sequence > available { fail .Behind }
+    if sequence > 100000 { fail .Limit }
     let state = Accumulator { counts: Counts { sequence } }
     if q.bucket_ms != 0 {
         let n = (q.end_ms - q.start_ms - 1) / q.bucket_ms + 1
         if n > 4096 { fail .Limit }
         state.counts.buckets = Vec.filled<u64>(n, 0)
     }
-    let fault: Option<Error> = .None
-    db.scan_prefix_each_while("${root}p/") { _key, data =>
-        if (try consume(mut state, q, data)) is .Err(err) {
-            fault = .Some(err)
-            false
-        } else { true }
-    }?
-    if fault is .Some(err) { fail err }
-    if state.counts.parts != sequence { fail Error.Corrupt }
+    state
+}
+
+priv fn finish(move state: Accumulator, q: Query) -> Counts fails { Error } {
+    if state.counts.parts != state.counts.sequence { fail .Corrupt }
     if q.distinct {
         state.counts.users = .Some(state.actors.len())
         state.counts.sessions = .Some(state.sessions.len())
     }
     move state.counts
+}
+
+pub fn query(mut db: kv.KvDb, scope: Scope, q: Query) -> Counts
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let root = prefix(scope)
+    let current = counter(mut db, "${root}sequence")?
+    let state = prepare(q, current)?
+    if state.counts.sequence == current {
+        let fault: Option<Error> = .None
+        db.scan_prefix_each_while("${root}p/") { _key, data =>
+            if (try consume(mut state, q, data)) is .Err(err) {
+                fault = .Some(err)
+                false
+            } else { true }
+        }?
+        if fault is .Some(err) { fail err }
+    } else {
+        for i in 0..state.counts.sequence {
+            let .Some(data) = db.get("${root}p/${i + 1}")? else { fail Error.Corrupt }
+            consume(mut state, q, data)?
+        }
+    }
+    finish(move state, q)?
+}
+
+// One view belongs to one open store and scope. Capture only immutable
+// projections. No raw properties, recording bytes or mutable session state.
+pub struct ReadView {
+    priv scope: Scope
+    priv parts: Vec<Vec<u8>> = []
+    priv bytes: u64 = 0
+    priv bypass: bool = false
+}
+
+pub fn reader_for(scope: Scope) -> ReadView { ReadView { scope } }
+
+pub fn refresh(mut db: kv.KvDb, mut reader: ReadView) -> bool
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    if reader.bypass { return false }
+    let root = prefix(reader.scope)
+    let current = counter(mut db, "${root}sequence")?
+    if current < reader.parts.len() { fail Error.Corrupt }
+    if current > 100000 { return false }
+    while reader.parts.len() < current {
+        let .Some(data) = db.get("${root}p/${reader.parts.len() + 1}")? else { fail Error.Corrupt }
+        if reader.bytes + data.len() > 33554432 {
+            reader.parts = []
+            reader.bytes = 0
+            reader.bypass = true
+            return false
+        }
+        reader.bytes += data.len()
+        reader.parts.push(move data)
+    }
+    true
+}
+
+pub fn read(reader: ReadView, q: Query) -> Counts fails { Error } {
+    if reader.bypass { fail .Limit }
+    let state = prepare(q, reader.parts.len())?
+    for i in 0..state.counts.sequence { consume(mut state, q, reader.parts[i])? }
+    finish(move state, q)?
 }

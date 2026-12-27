@@ -18,10 +18,16 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
     let scope = microlytics.core.Scope { project, environment }
     let store = std.sync.Mutex.new(kv.KvDb.open(args[1])?)
     defer close(move store)?
-    provide { microlytics.core.Api(store, scope, move token, recordings) } {
+    let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+    defer drop_cache(move cache)
+    provide { microlytics.core.Api(store, cache, scope, move token, recordings) } {
         http.serve(port.to_u16())?
     }
     0
+}
+
+priv fn drop_cache(move cache: std.sync.Mutex<microlytics.core.ReadView>) {
+    let _ = std.sync.Mutex.into_inner(move cache)
 }
 
 priv fn close(move store: std.sync.Mutex<kv.KvDb>) needs { std.sys.Fs } fails { kv.Error } {

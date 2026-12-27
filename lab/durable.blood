@@ -47,6 +47,7 @@ priv fn durable(path: str, rows: u64, seed: u64, repeats: u64)
     let db = kv.KvDb.open(path)?
     defer kv.KvDb.close(move db)?
     let data = Vec.filled<u8>(262144, 37)
+    let reader = microlytics.core.reader_for(scope)
     for i in 0..repeats {
         let run = Run { rows, seed, iteration: i, part_rows: 500 }
         measure_query(mut db, run, scope, "purchase_before_recording")?
@@ -71,6 +72,21 @@ priv fn durable(path: str, rows: u64, seed: u64, repeats: u64)
         if replay.chunks != i + 1 { fail std.sys.io(.Invalid, "chunk mismatch") }
         emit(recording)?
         measure_query(mut db, run, scope, "purchase_after_recording")?
+        let q = microlytics.core.Query { start_ms: 1700000000000, end_ms: 1700000000000 + rows,
+            name: .Some("purchase"), distinct: true }
+        let v = begin()
+        if microlytics.core.refresh(mut db, mut reader)? {
+            let answer = microlytics.core.read(reader, q)?
+            let cached = finish(v, run, "purchase_view", "kv")
+            cached.layout = "batch_columns_v1"
+            cached.examined = .Some(answer.scanned)
+            cached.matched = .Some(answer.events)
+            if answer.events != rows / 10 || answer.sessions != .Some(rows / 10) ||
+                answer.users != .Some(std.num.min(1000, rows / 10)) {
+                fail std.sys.io(.Invalid, "view mismatch")
+            }
+            emit(cached)?
+        }
         let d = begin()
         let loaded = microlytics.core.chunk(mut db, scope, 1, i)?
         let read = finish(d, run, "read_recording", "kv")
