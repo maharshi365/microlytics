@@ -1,0 +1,74 @@
+namespace microlytics.core
+
+priv fn param(req: http.Request, i: u64) -> u64 fails { Error } {
+    let .Some(text) = req.param(i) else { fail .Invalid }
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(id) = parsed else { fail .Invalid }
+    id
+}
+
+priv fn dispatch(mut db: kv.KvDb, s: Scope, req: http.Request, recordings: bool) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, Error } {
+    if req.route_id == 0 { return http.Response.json(200, s) }
+    if req.route_id == 1 {
+        let .Ok(batch) = try req.json<Batch>() else { fail .Invalid }
+        let now = std.sys.Clock.wall().ns
+        if now < 0 { fail .Invalid }
+        return http.Response.json(200, ingest(mut db, s, batch, now.to_u64() / 1000000)?)
+    }
+    if req.route_id == 2 {
+        let .Ok(q) = try req.json<Query>() else { fail .Invalid }
+        return http.Response.json(200, query(mut db, s, q)?)
+    }
+    if req.route_id == 3 {
+        let .Ok(page) = try req.json<Page>() else { fail .Invalid }
+        return http.Response.json(200, timeline(mut db, s, page)?)
+    }
+    let id = param(req, 0)?
+    if req.route_id == 4 { return http.Response.json(200, session(mut db, s, id)?) }
+    if req.route_id == 7 { return http.Response.json(200, erase_recording(mut db, s, id)?) }
+    if !recordings { fail .Disabled }
+    let index = param(req, 1)?
+    if req.route_id == 5 {
+        return http.Response.json(200, append_chunk(mut db, s, id, index, req.body_bytes())?)
+    }
+    http.Response.bytes(200, chunk(mut db, s, id, index)?)
+}
+
+pub layer Api(store: view std.sync.Mutex<kv.KvDb>, scope: Scope, move token: str, recordings: bool):
+    http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/v1/scope", 0)?
+        b.add(.Post, "/v1/events", 1)?
+        b.add(.Post, "/v1/query", 2)?
+        b.add(.Post, "/v1/timeline", 3)?
+        b.add(.Get, "/v1/sessions/{id}", 4)?
+        b.add(.Put, "/v1/recordings/{id}/{chunk}", 5)?
+        b.add(.Get, "/v1/recordings/{id}/{chunk}", 6)?
+        b.add(.Delete, "/v1/recordings/{id}", 7)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.header("authorization") != .Some("Bearer $token") {
+            return http.Response.error_json(401, "unauthorized", "Bearer token required")
+        }
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        try {
+            store.with { mut db => dispatch(mut db, scope, req, recordings)? }
+        } catch {
+            Error.Invalid => http.Response.error_json(400, "invalid", "Invalid request")
+            Error.Conflict => http.Response.error_json(409, "conflict", "Conflicting ID, cursor or chunk")
+            Error.Missing => http.Response.error_json(404, "missing", "Resource not found")
+            Error.Limit => http.Response.error_json(413, "limit", "Request or scan budget exceeded")
+            Error.Disabled => http.Response.error_json(403, "disabled", "Recording is disabled or erased")
+            Error.Behind => http.Response.error_json(503, "behind", "Requested sequence is unavailable")
+            Error.Corrupt => http.Response.error_json(500, "corrupt", "Inconsistent stored data")
+            kv.Error.CommitUnknown => http.Response.error_json(503, "unknown", "Retry with unchanged IDs after recovery")
+            kv.Error.Corrupt => http.Response.error_json(500, "corrupt", "Storage integrity check failed")
+            _ => {
+                std.sys.Stdio.eprintln("microlytics: storage unavailable")
+                http.Response.error_json(503, "storage", "Storage unavailable")
+            }
+        }
+    }
+}

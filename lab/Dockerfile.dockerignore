@@ -5,3 +5,6 @@
 !lab
 lab/*
 !lab/*.blood
+!core
+core/*
+!core/*.blood

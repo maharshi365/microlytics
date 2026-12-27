@@ -1,13 +1,29 @@
 namespace microlytics
 
-pub fn greet() -> str {
-    "hello from microlytics\n"
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, http.RouteConflict } {
+    let args = std.os.args()
+    if args.len() != 5 || args[0] != "serve" {
+        std.sys.Stdio.eprintln("usage: microlytics serve DATA_DIR PROJECT ENVIRONMENT PORT (set MICROLYTICS_TOKEN)")
+        return 2
+    }
+    let project = std.num.parse_u64(args[2]) ?? 0
+    let environment = std.num.parse_u64(args[3]) ?? std.u64.MAX
+    let port = std.num.parse_u64(args[4]) ?? 0
+    let token = std.sys.Env.var("MICROLYTICS_TOKEN").unwrap_or("")
+    if project == 0 || environment == std.u64.MAX || port == 0 || port > 65535 || token.len() < 24 {
+        std.sys.Stdio.eprintln("invalid scope, port or MICROLYTICS_TOKEN (minimum 24 bytes)")
+        return 2
+    }
+    let recordings = std.sys.Env.var("MICROLYTICS_RECORDINGS") == .Some("1")
+    let scope = microlytics.core.Scope { project, environment }
+    let store = std.sync.Mutex.new(kv.KvDb.open(args[1])?)
+    defer close(move store)?
+    provide { microlytics.core.Api(store, scope, move token, recordings) } {
+        http.serve(port.to_u16())?
+    }
+    0
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
-}
-
-test "greets" {
-    assert greet() == "hello from microlytics\n"
+priv fn close(move store: std.sync.Mutex<kv.KvDb>) needs { std.sys.Fs } fails { kv.Error } {
+    kv.KvDb.close(std.sync.Mutex.into_inner(move store))?
 }

@@ -3,6 +3,7 @@ Package {
     version: "0.1.0"
     entry: "microlytics.main"
     deps: [
+        Dep { name: "kv", source: .Blood, caps: [.Fs] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [

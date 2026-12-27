@@ -8,6 +8,7 @@ WORKDIR /work
 COPY package.blood package.lock main.blood ./
 RUN blood pkg fetch
 COPY lab/*.blood ./lab/
+COPY core/*.blood ./core/
 RUN blood --frozen check && blood --frozen test && blood --frozen build microlytics.lab.main -o /usr/local/bin/lab
 
 FROM oven/bun:1.5.0-slim

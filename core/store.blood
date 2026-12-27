@@ -1,0 +1,161 @@
+namespace microlytics.core
+
+@derive(Copy, Eq, std.Json)
+pub struct Scope { pub project: u64, pub environment: u64 }
+
+@derive(std.Json, Eq)
+pub struct Event {
+    pub id: u64
+    pub actor: u64
+    pub session: u64
+    pub occurred_ms: u64
+    pub name: str
+    pub properties: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct Batch { pub events: Vec<Event> }
+
+@derive(std.Json, Copy)
+pub struct Receipt {
+    pub sequence: u64
+    pub accepted: u64
+    pub duplicates: u64
+    pub received_ms: u64
+}
+
+@derive(std.Json, Copy)
+pub struct Session {
+    pub actor: u64
+    pub session: u64
+    pub first_ms: u64
+    pub last_ms: u64
+    pub events: u64 = 0
+    pub chunks: u64 = 0
+    pub recording_bytes: u64 = 0
+    pub erased: bool = false
+}
+
+@derive(Copy)
+pub enum Error { Invalid, Conflict, Missing, Limit, Corrupt, Disabled, Behind }
+
+priv fn prefix(s: Scope) -> str { "v1/${s.project}/${s.environment}/" }
+
+priv fn counter(mut db: kv.KvDb, key: str) -> u64 needs { std.sys.Fs } fails { kv.Error, Error } {
+    let .Some(data) = db.get(key)? else { return 0 }
+    if data.len() != 8 { fail Error.Corrupt }
+    std.bytes.load_u64_le(data, 0)
+}
+
+priv fn read_session(mut db: kv.KvDb, key: str) -> Option<Session>
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let .Some(data) = db.get(key)? else { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail Error.Corrupt }
+    let .Ok(value) = try std.json.decode<Session>(text) else { fail Error.Corrupt }
+    .Some(value)
+}
+
+pub fn session(mut db: kv.KvDb, s: Scope, id: u64) -> Session
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let .Some(value) = read_session(mut db, "${prefix(s)}s/$id")? else { fail .Missing }
+    value
+}
+
+// Separate time, actor, session and dictionary-code columns. Raw event
+// properties stay in the ID index and never enter a count scan.
+priv fn pack(events: [Event], indexes: [u64]) -> std.bytes.Bytes {
+    let names: Vec<str> = []
+    let codes = std.bytes.Bytes.new()
+    let first = std.u64.MAX
+    let last: u64 = 0
+    for i in indexes {
+        let e = events[i]
+        first = std.num.min(first, e.occurred_ms)
+        last = std.num.max(last, e.occurred_ms)
+        let code = for j in 0..names.len() {
+            if names[j] == e.name { break j }
+        } else { names.len() }
+        if code == names.len() { names.push(e.name.clone()) }
+        codes.push_u16_le(code.to_u16())
+    }
+    let out = std.bytes.Bytes.with_capacity(24 + indexes.len() * 26)
+    out.push_u64_le(first)
+    out.push_u64_le(last)
+    out.push_u32_le(indexes.len().to_u32())
+    out.push_u32_le(names.len().to_u32())
+    for name in names {
+        out.push_byte(name.len().to_u8())
+        out.push_str(name)
+    }
+    out.push_bytes(codes.view_of())
+    for i in indexes { out.push_u64_le(events[i].occurred_ms) }
+    for i in indexes { out.push_u64_le(events[i].actor) }
+    for i in indexes { out.push_u64_le(events[i].session) }
+    out
+}
+
+pub fn ingest(mut db: kv.KvDb, s: Scope, batch: Batch, now_ms: u64) -> Receipt
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    if batch.events.is_empty() || s.project == 0 { fail .Invalid }
+    if batch.events.len() > 500 { fail .Limit }
+    let root = prefix(s)
+    let current = counter(mut db, "${root}sequence")?
+    if current == std.u64.MAX { fail .Limit }
+    let writes = kv.WriteBatch.new()
+    let pending = Map.new<u64, Session>()
+    let seen = Map.new<u64, u64>()
+    let indexes: Vec<u64> = []
+    for i in 0..batch.events.len() {
+        let e = batch.events[i]
+        if e.id == 0 || e.actor == 0 || e.session == 0 || e.name.is_empty() ||
+            e.name.len() > 128 || e.occurred_ms == std.u64.MAX { fail .Invalid }
+        if !(e.properties is .Null) && !(e.properties is .Object { .. }) { fail .Invalid }
+        if seen.lookup(e.id) is .Some(j) {
+            if batch.events[j] != e { fail .Conflict }
+            continue
+        }
+        seen.insert(e.id, i)
+        let key = "${root}e/${e.id}"
+        let payload = std.json.encode(e)
+        if payload.len() > 16384 { fail .Limit }
+        if db.get(key)? is .Some(old) {
+            if old.view_of() != std.bytes.of_str(payload).view_of() { fail .Conflict }
+            continue
+        }
+        let sk = "${root}s/${e.session}"
+        let prior = pending.lookup(e.session)
+        if prior.is_none() { prior = read_session(mut db, sk)? }
+        let state = prior.unwrap_or(Session { actor: e.actor, session: e.session,
+            first_ms: e.occurred_ms, last_ms: e.occurred_ms })
+        if state.actor != e.actor { fail .Conflict }
+        state.events += 1
+        state.first_ms = std.num.min(state.first_ms, e.occurred_ms)
+        state.last_ms = std.num.max(state.last_ms, e.occurred_ms)
+        pending.insert(e.session, state)
+        writes.put(key, payload)
+        let link = std.bytes.Bytes.new()
+        link.push_str("${root}t/${e.session}/")
+        link.push_u64_be(e.occurred_ms)
+        link.push_u64_be(e.id)
+        let value = std.bytes.Bytes.new()
+        value.push_u64_le(e.id)
+        value.push_u64_le(now_ms)
+        writes.put(link.view_of(), value.view_of())
+        indexes.push(i)
+    }
+    let sequence = current
+    if !indexes.is_empty() {
+        sequence += 1
+        for id in pending.keys_view() {
+            if pending.lookup(id) is .Some(state) {
+                writes.put("${root}s/$id", std.json.encode(state))
+            }
+        }
+        let seq = std.bytes.Bytes.new()
+        seq.push_u64_le(sequence)
+        writes.put("${root}sequence", seq.view_of())
+        writes.put("${root}p/$sequence", pack(batch.events, indexes).view_of())
+        db.write_batch(writes)?
+    }
+    Receipt { sequence, received_ms: now_ms, accepted: indexes.len(), duplicates: batch.events.len() - indexes.len() }
+}

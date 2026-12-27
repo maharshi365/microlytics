@@ -1,0 +1,103 @@
+namespace microlytics.core
+
+@derive(std.Json, Copy)
+pub struct Cursor { pub occurred_ms: u64, pub id: u64 }
+
+@derive(std.Json, Copy)
+pub struct Page {
+    pub session: u64
+    pub after: Option<Cursor> = .None
+    pub limit: u64 = 50
+    pub expected_events: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct Item { pub event: Event, pub received_ms: u64 }
+
+@derive(std.Json)
+pub struct Timeline { pub session: Session, pub events: Vec<Item>, pub more: bool }
+
+pub fn timeline(mut db: kv.KvDb, s: Scope, page: Page) -> Timeline
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    if page.limit == 0 || page.limit > 100 { fail .Limit }
+    let state = session(mut db, s, page.session)?
+    if page.expected_events is .Some(n) { if n != state.events { fail .Conflict } }
+    let base = "${prefix(s)}t/${page.session}"
+    let lower = std.bytes.Bytes.new()
+    lower.push_str("$base/")
+    if page.after is .Some(cursor) {
+        lower.push_u64_be(cursor.occurred_ms)
+        lower.push_u64_be(cursor.id)
+        lower.push_byte(0)
+    }
+    let upper = std.bytes.of_str("${base}0")
+    let ids: Vec<u64> = []
+    let times: Vec<u64> = []
+    let damaged = false
+    db.scan_each_while(.Some(lower.view_of()), .Some(upper.view_of())) { _key, value =>
+        if value.len() != 16 {
+            damaged = true
+            false
+        } else {
+            ids.push(std.bytes.load_u64_le(value, 0))
+            times.push(std.bytes.load_u64_le(value, 8))
+            ids.len() <= page.limit
+        }
+    }?
+    if damaged { fail Error.Corrupt }
+    let events: Vec<Item> = []
+    for i in 0..std.num.min(ids.len(), page.limit) {
+        let .Some(data) = db.get("${prefix(s)}e/${ids[i]}")? else { fail Error.Corrupt }
+        let .Ok(text) = try std.text.from_utf8_slice(data) else { fail Error.Corrupt }
+        let .Ok(event) = try std.json.decode<Event>(text) else { fail Error.Corrupt }
+        if event.session != page.session || event.id != ids[i] { fail Error.Corrupt }
+        events.push(Item { event: move event, received_ms: times[i] })
+    }
+    Timeline { session: state, events: move events, more: ids.len() > page.limit }
+}
+
+// Recordings are opaque, pre-redacted client chunks. Ordered append makes
+// a missing upload visible to the sender and bounds the deletion work.
+pub fn append_chunk(mut db: kv.KvDb, s: Scope, id: u64, index: u64, bytes: [u8]) -> Session
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    if bytes.is_empty() || bytes.len() > 1048576 { fail .Limit }
+    let state = session(mut db, s, id)?
+    if state.erased { fail .Disabled }
+    let key = "${prefix(s)}r/$id/$index"
+    if index < state.chunks {
+        let .Some(old) = db.get(key)? else { fail Error.Corrupt }
+        if old.view_of() != bytes { fail .Conflict }
+        return state
+    }
+    if index != state.chunks { fail .Conflict }
+    if index >= 4096 || state.recording_bytes + bytes.len() > 268435456 { fail .Limit }
+    state.chunks += 1
+    state.recording_bytes += bytes.len()
+    let writes = kv.WriteBatch.new()
+    writes.put(key, bytes)
+    writes.put("${prefix(s)}s/$id", std.json.encode(state))
+    db.write_batch(writes)?
+    state
+}
+
+pub fn chunk(mut db: kv.KvDb, s: Scope, id: u64, index: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let state = session(mut db, s, id)?
+    if index >= state.chunks || state.erased { fail .Missing }
+    let .Some(data) = db.get("${prefix(s)}r/$id/$index")? else { fail Error.Corrupt }
+    move data
+}
+
+pub fn erase_recording(mut db: kv.KvDb, s: Scope, id: u64) -> Session
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let state = session(mut db, s, id)?
+    if state.erased { return state }
+    let writes = kv.WriteBatch.new()
+    for i in 0..state.chunks { writes.delete("${prefix(s)}r/$id/$i") }
+    state.erased = true
+    state.chunks = 0
+    state.recording_bytes = 0
+    writes.put("${prefix(s)}s/$id", std.json.encode(state))
+    db.write_batch(writes)?
+    state
+}

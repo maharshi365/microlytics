@@ -1,0 +1,121 @@
+namespace microlytics.core
+
+@derive(std.Json)
+pub struct Query {
+    pub start_ms: u64
+    pub end_ms: u64
+    pub name: Option<str> = .None
+    pub actor: Option<u64> = .None
+    pub session: Option<u64> = .None
+    pub bucket_ms: u64 = 0
+    pub distinct: bool = false
+    pub max_rows: u64 = 10000000
+    pub min_sequence: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Counts {
+    pub sequence: u64
+    pub events: u64 = 0
+    pub users: Option<u64> = .None
+    pub sessions: Option<u64> = .None
+    pub buckets: Vec<u64> = []
+    pub scanned: u64 = 0
+    pub parts: u64 = 0
+    pub skipped: u64 = 0
+}
+
+priv struct Accumulator {
+    counts: Counts
+    actors: Set<u64> = Set.new<u64>()
+    sessions: Set<u64> = Set.new<u64>()
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool { a == b }
+
+priv fn consume(mut state: Accumulator, q: Query, data: [u8]) fails { Error } {
+    if data.len() < 24 { fail .Corrupt }
+    let lo = std.bytes.load_u64_le(data, 0)
+    let hi = std.bytes.load_u64_le(data, 8)
+    let n = std.bytes.load_u32_le(data, 16).to_u64()
+    let names = std.bytes.load_u32_le(data, 20).to_u64()
+    if n == 0 || n > 500 || names == 0 || names > n || lo > hi { fail .Corrupt }
+    state.counts.parts += 1
+    if state.counts.parts > 100000 { fail .Limit }
+    if lo >= q.end_ms || hi < q.start_ms {
+        state.counts.skipped += 1
+        return
+    }
+    let pos: u64 = 24
+    let code = names
+    for j in 0..names {
+        if pos >= data.len() { fail .Corrupt }
+        let len = data[pos].to_u64()
+        pos += 1
+        if len == 0 || pos + len > data.len() { fail .Corrupt }
+        if q.name is .Some(name) {
+            if same(data[pos..pos + len], name) { code = j }
+        }
+        pos += len
+    }
+    if data.len() != pos + n * 26 { fail .Corrupt }
+    if q.name.is_some() && code == names {
+        state.counts.skipped += 1
+        return
+    }
+    let all_times = lo >= q.start_ms && hi < q.end_ms
+    if all_times && !q.distinct && q.bucket_ms == 0 && q.actor.is_none() &&
+        q.session.is_none() && (q.name.is_none() || names == 1) {
+        state.counts.events += n
+        return
+    }
+    if state.counts.scanned + n > q.max_rows { fail .Limit }
+    state.counts.scanned += n
+    let times = pos + n * 2
+    let actors = times + n * 8
+    let sessions = actors + n * 8
+    for i in 0..n {
+        if code != names && std.bytes.load_u16_le(data, pos + i * 2).to_u64() != code { continue }
+        let t = std.bytes.load_u64_le(data, times + i * 8)
+        if t < q.start_ms || t >= q.end_ms { continue }
+        let actor = std.bytes.load_u64_le(data, actors + i * 8)
+        if q.actor is .Some(a) { if a != actor { continue } }
+        let session = std.bytes.load_u64_le(data, sessions + i * 8)
+        if q.session is .Some(s) { if s != session { continue } }
+        state.counts.events += 1
+        if q.bucket_ms > 0 { state.counts.buckets[(t - q.start_ms) / q.bucket_ms] += 1 }
+        if q.distinct {
+            state.actors.insert(actor)
+            state.sessions.insert(session)
+            if state.actors.len() + state.sessions.len() > 1000000 { fail .Limit }
+        }
+    }
+}
+
+pub fn query(mut db: kv.KvDb, scope: Scope, q: Query) -> Counts
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    if q.start_ms >= q.end_ms || q.max_rows > 10000000 || q.max_rows == 0 { fail .Invalid }
+    let root = prefix(scope)
+    let sequence = counter(mut db, "${root}sequence")?
+    if sequence < q.min_sequence { fail .Behind }
+    let state = Accumulator { counts: Counts { sequence } }
+    if q.bucket_ms != 0 {
+        let n = (q.end_ms - q.start_ms - 1) / q.bucket_ms + 1
+        if n > 4096 { fail .Limit }
+        state.counts.buckets = Vec.filled<u64>(n, 0)
+    }
+    let fault: Option<Error> = .None
+    db.scan_prefix_each_while("${root}p/") { _key, data =>
+        if (try consume(mut state, q, data)) is .Err(err) {
+            fault = .Some(err)
+            false
+        } else { true }
+    }?
+    if fault is .Some(err) { fail err }
+    if state.counts.parts != sequence { fail Error.Corrupt }
+    if q.distinct {
+        state.counts.users = .Some(state.actors.len())
+        state.counts.sessions = .Some(state.sessions.len())
+    }
+    move state.counts
+}
