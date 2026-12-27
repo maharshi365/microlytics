@@ -16,7 +16,7 @@ priv fn exercise(root: str, scope: microlytics.core.Scope, bucket: microlytics.r
     ] }
     microlytics.core.ingest_logs(mut primary, scope, logs, .Some("archive"), 10)?
     let logs_only = microlytics.remote.checkpoint(mut primary, scope, bucket)?
-    if logs_only.sequence != 0 || logs_only.log_sequence != 1 {
+    if logs_only.sequence != 0 || logs_only.log_sequence != 1 || logs_only.recording_revision != 0 {
         fail std.sys.io(.Invalid, "log-only checkpoint")
     }
     let log_query = microlytics.core.LogQuery { start_ms: 0, end_ms: 100 }
@@ -25,8 +25,8 @@ priv fn exercise(root: str, scope: microlytics.core.Scope, bucket: microlytics.r
         defer kv.KvDb.close(move early)?
         let revived = microlytics.remote.restore(mut early, scope, bucket)?
         let sample = microlytics.core.query_logs(mut early, scope, log_query)?
-        if revived.sequence != 0 || revived.log_sequence != 1 || sample.matched != 1 ||
-            sample.logs.len() != 1 || sample.logs[0].body != logs.logs[0].body {
+        if revived.sequence != 0 || revived.log_sequence != 1 || revived.recording_revision != 0 ||
+            sample.matched != 1 || sample.logs.len() != 1 || sample.logs[0].body != logs.logs[0].body {
             fail std.sys.io(.Invalid, "log-only restore")
         }
     }
@@ -50,16 +50,19 @@ priv fn exercise(root: str, scope: microlytics.core.Scope, bucket: microlytics.r
     let end = std.perf.now_ns()
     let retry = microlytics.remote.checkpoint(mut primary, scope, bucket)?
     if sealed.through != 64 || first.sequence != 67 || first.log_sequence != 1 ||
+        first.recording_revision != 1 || retry.recording_revision != first.recording_revision ||
         first.uploaded == 0 || retry.uploaded != 0 || retry.generation != first.generation {
         fail std.sys.io(.Invalid, "checkpoint retry")
     }
-    microlytics.remote.restore(mut stale, scope, bucket)?
-    if microlytics.core.chunk(mut stale, scope, 1, 0)? != replay {
+    let before_erase = microlytics.remote.restore(mut stale, scope, bucket)?
+    if before_erase.recording_revision != first.recording_revision ||
+        microlytics.core.chunk(mut stale, scope, 1, 0)? != replay {
         fail std.sys.io(.Invalid, "recording did not survive restore")
     }
     microlytics.core.erase_recording(mut primary, scope, 1)?
     let erased = microlytics.remote.checkpoint(mut primary, scope, bucket)?
-    if erased.sequence != first.sequence || erased.generation == first.generation || erased.uploaded != 1 {
+    if erased.sequence != first.sequence || erased.log_sequence != first.log_sequence ||
+        erased.recording_revision != 2 || erased.generation == first.generation || erased.uploaded != 2 {
         fail std.sys.io(.Invalid, "recording-only checkpoint")
     }
     let blocked = try {
@@ -70,6 +73,10 @@ priv fn exercise(root: str, scope: microlytics.core.Scope, bucket: microlytics.r
     let restore_start = std.perf.now_ns()
     let restored = microlytics.remote.restore(mut recovered, scope, bucket)?
     let restore_ns = std.perf.now_ns() - restore_start
+    if restored.recording_revision != erased.recording_revision ||
+        microlytics.core.recording_revision(mut recovered, scope)? != restored.recording_revision {
+        fail std.sys.io(.Invalid, "restored recording revision mismatch")
+    }
     let repeated = microlytics.core.ingest_logs(mut recovered, scope, logs, .Some("archive"), 20)?
     let result = microlytics.core.query_logs(mut recovered, scope, log_query)?
     if restored.log_sequence != 1 || repeated.sequence != 1 || result.matched != 1 ||

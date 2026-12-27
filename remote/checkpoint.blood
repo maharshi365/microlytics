@@ -1,9 +1,8 @@
 namespace microlytics.remote
 
-// The local database is exclusively owned throughout this offline operation.
 // Keep the manifest small enough for one conditional PUT. Limit the first
 // restore implementation to one bounded, atomic KV transaction.
-priv const MAX_CHECKPOINT: u64 = 134217728
+pub const MAX_CHECKPOINT: u64 = 134217728
 
 priv fn same(a: [u8], b: [u8]) -> bool { a == b }
 
@@ -21,10 +20,27 @@ priv struct Manifest {
 pub struct Checkpoint {
     pub sequence: u64
     pub log_sequence: u64
+    pub recording_revision: u64 = 0
     pub bytes: u64
     pub blocks: u64
     pub uploaded: u64
     pub generation: str
+}
+
+@derive(std.Json)
+priv struct Pending {
+    parent: str
+    proposed: Vec<str> = []
+}
+
+pub struct Capture {
+    priv marker: str
+    priv pending: Pending
+    priv manifest: Manifest
+    priv recording_revision: u64
+    priv pages: Vec<Vec<u8>>
+    priv body: Vec<u8>
+    priv generation: str
 }
 
 priv fn catalog(b: Bucket, s: microlytics.core.Scope) -> str {
@@ -49,6 +65,8 @@ priv fn parse_manifest(data: [u8], scope: microlytics.core.Scope) -> Manifest fa
 priv struct CheckpointCounters {
     sequence: u64 = 0
     log_sequence: u64 = 0
+    recording_revision: u64 = 0
+    revision_seen: bool = false
     events: bool = false
     logs: bool = false
 }
@@ -63,6 +81,11 @@ priv fn observe_counter(mut c: CheckpointCounters, suffix: [u8], value: [u8]) ->
         }
     } else {
         c.events = true
+        if same(suffix, "recording_revision") {
+            if c.revision_seen || value.len() != 8 { return false }
+            c.revision_seen = true
+            c.recording_revision = std.bytes.load_u64_le(value, 0)
+        }
         if same(suffix, "sequence") {
             if c.sequence != 0 || value.len() != 8 { return false }
             c.sequence = std.bytes.load_u64_le(value, 0)
@@ -129,22 +152,35 @@ priv fn publish_block(b: Bucket, path: str, move page: Vec<u8>, key: str)
 
 pub fn checkpoint(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Checkpoint
     needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Remote, kv.Error, microlytics.core.Error } {
+    let snapshot = capture(mut db, s, b)?
+    let receipt = publish(move snapshot, b)?
+    acknowledge(mut db, s, b, receipt)?
+    move receipt
+}
+
+priv fn read_pending(mut db: kv.KvDb, marker: str) -> Pending
+    needs { std.sys.Fs } fails { kv.Error, Remote } {
+    let parent = ""
+    if db.get(marker)? is .Some(data) {
+        let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .Damaged }
+        if text.len() != 64 { fail .Damaged }
+        parent = text
+    }
+    let .Some(data) = db.get("${marker}pending")? else { return Pending { parent } }
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .Damaged }
+    let .Ok(pending) = try std.json.decode<Pending>(text) else { fail .Damaged }
+    if pending.parent != parent { fail .Stale }
+    move pending
+}
+
+pub fn capture(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Capture
+    needs { std.sys.Fs } fails { kv.Error, Remote, microlytics.core.Error } {
     let root = microlytics.core.prefix(s)
     let counters = CheckpointCounters {}
     let pages = blocks(db, root, mut counters)?
     if pages.is_empty() { fail .Empty }
     let sequence = counters.sequence
     let log_sequence = counters.log_sequence
-    let head = "${root}latest"
-    let remote = request(b, head, .None, .None)?
-    let previous = db.get(catalog(b, s))?
-    let old = Manifest { scope: s, sequence: 0, log_sequence: 0 }
-    let condition = "*"
-    if remote.status == 200 {
-        old = parse_manifest(remote.body, s)?
-        let .Some(tag) = remote.headers.get("etag") else { fail .Rejected }
-        condition = tag
-    }
     let m = Manifest { scope: s, sequence, log_sequence }
     for page in pages {
         m.blocks.push(digest(page))
@@ -153,17 +189,45 @@ pub fn checkpoint(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Chec
     let body = std.bytes.of_str(std.json.encode(m))
     let generation = digest(body)
     let marker = catalog(b, s)
-    // A lost response can leave the new manifest visible before the local
-    // marker is updated. Identical content makes that retry safe.
-    let unchanged = remote.status == 200 && remote.body == body
+    let pending = read_pending(mut db, marker)?
+    // Each distinct retry may lose its PUT response. Keep all local proposals
+    // until one is acknowledged. Never learn a candidate from a remote GET.
+    if !pending.proposed.contains(generation) {
+        pending.proposed.push(generation.clone())
+        let writes = kv.WriteBatch.new()
+        writes.put("${marker}pending", std.json.encode(pending))
+        db.write_batch(writes)?
+    }
+    Capture { marker, pending: move pending, manifest: move m, recording_revision: counters.recording_revision,
+        pages: move pages, body: move body, generation }
+}
+
+pub fn publish(move snapshot: Capture, b: Bucket) -> Checkpoint
+    needs { http.Client, std.sys.Clock } fails { Remote } {
+    let s = snapshot.manifest.scope
+    if snapshot.marker != catalog(b, s) { fail .Config }
+    let root = microlytics.core.prefix(s)
+    let head = "${root}latest"
+    let remote = request(b, head, .None, .None)?
+    let old = Manifest { scope: s, sequence: 0, log_sequence: 0 }
+    let condition = "*"
+    if remote.status == 200 {
+        old = parse_manifest(remote.body, s)?
+        let .Some(tag) = remote.headers.get("etag") else { fail .Rejected }
+        condition = tag
+    }
+    let sequence = snapshot.manifest.sequence
+    let log_sequence = snapshot.manifest.log_sequence
+    let unchanged = remote.status == 200 && remote.body == snapshot.body
     if remote.status == 200 && !unchanged {
-        let .Some(prior) = previous else { fail .Stale }
-        if !same(prior, digest(remote.body)) || old.sequence > sequence || old.log_sequence > log_sequence { fail .Stale }
-    } else if remote.status == 404 && previous.is_some() { fail .Stale }
+        let prior = digest(remote.body)
+        if (snapshot.pending.parent != prior && !snapshot.pending.proposed.contains(prior)) ||
+            old.sequence > sequence || old.log_sequence > log_sequence { fail .Stale }
+    } else if remote.status == 404 && !snapshot.pending.parent.is_empty() { fail .Stale }
     let uploaded: u64 = 0
-    while !pages.is_empty() {
-        let key = m.blocks[pages.len() - 1]
-        let page = pages.pop() ?? []
+    while !snapshot.pages.is_empty() {
+        let key = snapshot.manifest.blocks[snapshot.pages.len() - 1]
+        let page = snapshot.pages.pop() ?? []
         let path = "${root}blocks/$key"
         if old.blocks.contains(key) {
             let retained = request(b, path, .None, .None)?
@@ -176,12 +240,21 @@ pub fn checkpoint(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Chec
         uploaded += 1
     }
     if !unchanged {
-        let _ = request(b, head, .Some(move body), .Some(move condition))?
+        let _ = request(b, head, .Some(move snapshot.body), .Some(move condition))?
     }
+    Checkpoint { sequence, log_sequence, recording_revision: snapshot.recording_revision,
+        bytes: snapshot.manifest.bytes, blocks: snapshot.manifest.blocks.len(), uploaded, generation: snapshot.generation }
+}
+
+pub fn acknowledge(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket, receipt: Checkpoint)
+    needs { std.sys.Fs } fails { kv.Error, Remote } {
+    let marker = catalog(b, s)
+    let pending = read_pending(mut db, marker)?
+    if pending.proposed.is_empty() || pending.proposed[pending.proposed.len() - 1] != receipt.generation { fail .Stale }
     let writes = kv.WriteBatch.new()
-    writes.put(marker, generation)
+    writes.put(marker, receipt.generation)
+    writes.delete("${marker}pending")
     db.write_batch(writes)?
-    Checkpoint { sequence, log_sequence, bytes: m.bytes, blocks: m.blocks.len(), uploaded, generation }
 }
 
 priv fn unpack(mut writes: kv.WriteBatch, data: [u8], root: str, mut counters: CheckpointCounters) fails { Remote } {
@@ -225,7 +298,8 @@ pub fn restore(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Checkpo
     let latest = request(b, "${root}latest", .None, .None)?
     if latest.status != 200 || digest(latest.body) != generation { fail .Stale }
     writes.put(catalog(b, s), generation)
+    writes.delete("${catalog(b, s)}pending")
     db.write_batch(writes)?
     Checkpoint { sequence: manifest.sequence, log_sequence: manifest.log_sequence,
-        bytes, blocks: manifest.blocks.len(), uploaded: 0, generation }
+        recording_revision: counters.recording_revision, bytes, blocks: manifest.blocks.len(), uploaded: 0, generation }
 }
