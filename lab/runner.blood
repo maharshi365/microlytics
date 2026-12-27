@@ -19,6 +19,7 @@ pub struct Sample {
     pub matched: Option<u64> = .None
     pub io_bytes: Option<u64> = .None
     pub rows_rewritten: Option<u64> = .None
+    pub cache_hit: Option<bool> = .None
 }
 
 @derive(Copy)
@@ -212,6 +213,16 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         return 2
     }
     let root = if args.len() >= 4 { args[3] } else { "memory" }
+    if root == "rustfs" {
+        if rows < 1000 || args.len() != 5 {
+            std.sys.Stdio.eprintln("usage: lab ROWS SEED ITERATIONS rustfs ABSOLUTE_CACHE_DIRECTORY (>=1000 rows)")
+            return 2
+        }
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            for i in 0..repeats { tiered(Run { rows, seed, iteration: i, part_rows: rows }, args[4])? }
+        }
+        return 0
+    }
     let part_rows = if args.len() == 5 { std.num.parse_u64(args[4])? } else { (rows + 1) / 2 }
     if part_rows == 0 || part_rows > rows || (rows - 1) / part_rows >= 65536 {
         std.sys.Stdio.eprintln("part rows must be 1..ROWS and produce at most 65536 parts")

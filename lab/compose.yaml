@@ -1,0 +1,41 @@
+name: microlytics-lab
+services:
+  store:
+    image: rustfs/rustfs:1.0.0
+    environment:
+      RUSTFS_ACCESS_KEY: lab-local
+      RUSTFS_SECRET_KEY: lab-disposable-only
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ENABLE: "false"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/health"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  init:
+    image: amazon/aws-cli:2.31.13
+    depends_on:
+      store:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: lab-local
+      AWS_SECRET_ACCESS_KEY: lab-disposable-only
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        api() { aws --endpoint-url http://store:9000 s3api "$$@" --bucket microlytics-lab; }
+        api head-bucket 2>/dev/null || api create-bucket
+        api put-bucket-policy --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":["s3:GetObject","s3:PutObject"],"Resource":["arn:aws:s3:::microlytics-lab/fixtures/*"]}]}'
+  reader:
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    command: ["1000000", "42", "21", "rustfs", "/tmp"]
+networks:
+  default:
+    internal: true

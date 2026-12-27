@@ -1,0 +1,7 @@
+*
+!main.blood
+!package.blood
+!package.lock
+!lab
+lab/*
+!lab/*.blood

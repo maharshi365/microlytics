@@ -1,0 +1,166 @@
+namespace microlytics.lab
+
+// Lab-only catalog entry: a reader needs this small ticket, not the writer's
+// row buffers. Keys are immutable within the isolated benchmark bucket.
+priv struct Ticket {
+    url: str
+    size: u64
+    directory: u64
+    digest: u64
+}
+
+priv fn fetch(ticket: Ticket, offset: u64, size: u64) -> Vec<u8>
+    needs { http.Client } fails { std.sys.IoError } {
+    if size == 0 || offset >= ticket.size || size > ticket.size - offset {
+        fail std.sys.io(.Invalid, "range outside object")
+    }
+    let last = offset + size - 1
+    let request = http.ClientRequest.get(ticket.url).with_max_response_bytes(size)
+    let .Ok(req) = try request.with_header("Range", "bytes=$offset-$last") else {
+        fail std.sys.io(.Invalid, "invalid byte range")
+    }
+    let .Ok(reply) = try http.Client.execute(req) else { fail std.sys.io(.Invalid, "range transport failed") }
+    if reply.status != 206 || reply.body.len() != size ||
+        reply.headers.get("content-range") != .Some("bytes $offset-$last/${ticket.size}") {
+        fail std.sys.io(.Invalid, "invalid range response: ${reply.status}")
+    }
+    move reply.body
+}
+
+priv fn directory(ticket: Ticket, bytes: [u8]) -> Vec<Span> fails { std.sys.IoError } {
+    if bytes.len() < 8 || bytes.len() != ticket.directory || bytes.len() > ticket.size ||
+        std.hash.xxh64(bytes, 0) != ticket.digest {
+        fail std.sys.io(.Invalid, "invalid directory")
+    }
+    let count = std.bytes.load_u64_le(bytes, bytes.len() - 8)
+    if (bytes.len() - 8) % 56 != 0 || count != (bytes.len() - 8) / 56 {
+        fail std.sys.io(.Invalid, "invalid span count")
+    }
+    let index = Vec.with_capacity<Span>(count)
+    let end: u64 = 0
+    for i in 0..count {
+        let at = i * 56
+        let scope = Scope { project: std.bytes.load_u64_le(bytes, at),
+            environment: std.bytes.load_u64_le(bytes, at + 8) }
+        let offset = std.bytes.load_u64_le(bytes, at + 16)
+        let rows = std.bytes.load_u64_le(bytes, at + 24)
+        if offset != end || rows == 0 || rows > (ticket.size - bytes.len() - end) / 33 {
+            fail std.sys.io(.Invalid, "invalid span bounds")
+        }
+        end += rows * 33
+        index.push(Span { scope, offset, rows, first_ms: std.bytes.load_u64_le(bytes, at + 32),
+            last_ms: std.bytes.load_u64_le(bytes, at + 40), actor_hash: std.bytes.load_u64_le(bytes, at + 48) })
+    }
+    if end != ticket.size - bytes.len() { fail std.sys.io(.Invalid, "incomplete directory") }
+    index
+}
+
+// Each cache belongs to one immutable object. Slots cap file count and
+// size. Oversized reads bypass admission rather than evicting hot entries.
+@derive(Copy)
+priv struct Slot { offset: u64, touched: u64 }
+priv struct Cache { slots: Vec<Slot> = [], tick: u64 = 0 }
+priv struct Projection { bytes: Vec<u8>, hit: bool }
+
+priv fn cached(mut cache: Cache, dir: std.r#test.TempDir, ticket: Ticket, span: Span)
+    -> Projection needs { http.Client, std.sys.Fs } fails { std.sys.IoError } {
+    let size = span.rows * 8
+    cache.tick += 1
+    let slot = cache.slots.len()
+    if slot == 2 {
+        slot = if cache.slots[0].touched < cache.slots[1].touched { 0 } else { 1 }
+    }
+    for i in 0..cache.slots.len() {
+        if cache.slots[i].offset != span.offset { continue }
+        let path = dir.join("slot-$i")?
+        if (try std.sys.Fs.read(path)) is .Ok(data) {
+            if data.len() == size && std.hash.xxh64(data, 0) == span.actor_hash {
+                cache.slots[i].touched = cache.tick
+                return Projection { bytes: move data, hit: true }
+            }
+        }
+        slot = i
+        break
+    }
+    let data = fetch(ticket, span.offset, size)?
+    if std.hash.xxh64(data, 0) != span.actor_hash { fail std.sys.io(.Invalid, "corrupt projection") }
+    if size <= 4194304 {
+        std.sys.Fs.write_atomic(dir.join("slot-$slot")?, data)?
+        let entry = Slot { offset: span.offset, touched: cache.tick }
+        if slot == cache.slots.len() { cache.slots.push(entry) } else { cache.slots[slot] = entry }
+    }
+    Projection { bytes: move data, hit: false }
+}
+
+priv fn timed_read(run: Run, ticket: Ticket, span: Span, expected: Answer,
+    dir: std.r#test.TempDir, mut cache: Cache, operation: str)
+    needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let a = begin()
+    let result = cached(mut cache, dir, ticket, span)?
+    let answer = actor_count(result.bytes)
+    let sample = finish(a, run, operation, "rustfs")
+    if answer != expected { fail std.sys.io(.Invalid, "tiered distinct mismatch") }
+    sample.layout = "scope_columns_v1"
+    sample.examined = .Some(span.rows)
+    sample.matched = .Some(answer.count)
+    sample.io_bytes = .Some(if result.hit { 0 } else { result.bytes.len() })
+    sample.cache_hit = .Some(result.hit)
+    emit(sample)?
+}
+
+priv fn exercise(run: Run, dir: std.r#test.TempDir, ticket: Ticket, answers: [Answer])
+    needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let a = begin()
+    let footer = fetch(ticket, ticket.size - ticket.directory, ticket.directory)?
+    let index = directory(ticket, footer)?
+    let sample = finish(a, run, "directory_get", "rustfs")
+    sample.layout = "scope_columns_v1"
+    sample.io_bytes = .Some(footer.len())
+    emit(sample)?
+    let cache = Cache {}
+    let operations = ["cold", "repeat", "second", "touch_first", "third", "protected", "revisit_second"]
+    let trace: Vec<u64> = [0, 0, 1, 0, 2, 0, 1]
+    for i in 0..trace.len() {
+        let env = trace[i]
+        let scope = Scope { project: 1, environment: env }
+        let found = for span in index {
+            if span.scope == scope {
+                timed_read(run, ticket, span, answers[env], dir, mut cache, operations[i])?
+                break true
+            }
+        } else { false }
+        if !found { fail std.sys.io(.Invalid, "missing fixture environment") }
+    }
+}
+
+priv fn tiered(run: Run, root: str) needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let rows = generate(run.rows, run.seed)
+    let answers: Vec<Answer> = []
+    for env in 0..3 {
+        let actors = Set.new<u64>()
+        for e in rows {
+            if e.scope.project == 1 && e.scope.environment == env { actors.insert(e.actor) }
+        }
+        let answer = Answer { count: actors.len() }
+        for actor in actors.items_view() { answer.id_sum += actor }
+        answers.push(answer)
+    }
+    let .Ok(object) = try columns(seal(move rows)) else { fail std.sys.io(.Invalid, "invalid fixture") }
+    let size = object.bytes.len()
+    let directory = object.index.len() * 56 + 8
+    let digest = std.hash.xxh64(object.bytes.view_of()[size - directory..size], 0)
+    let key = std.hash.xxh64(object.bytes, 0)
+    let ticket = Ticket { url: "http://store:9000/microlytics-lab/fixtures/$key", size, directory, digest }
+    let put = http.ClientRequest.put(ticket.url).with_bytes_body(move object.bytes)
+    let a = begin()
+    let .Ok(reply) = try http.Client.execute(put) else { fail std.sys.io(.Invalid, "local PUT transport failed") }
+    let sample = finish(a, run, "column_put", "rustfs")
+    if reply.status != 200 { fail std.sys.io(.Invalid, "local PUT status ${reply.status}") }
+    sample.layout = "scope_columns_v1"
+    sample.io_bytes = .Some(size)
+    emit(sample)?
+    let dir = std.r#test.TempDir.new_in(root, "tier")?
+    let result = try exercise(run, dir, ticket, answers)
+    std.r#test.TempDir.close(move dir)?
+    if result is .Err(e) { fail e }
+}

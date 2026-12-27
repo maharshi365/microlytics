@@ -10,6 +10,8 @@ priv struct Summary {
     rows: u64
     part_rows: u64
     rows_rewritten: Option<u64>
+    io_bytes: Option<u64>
+    cache_hit: Option<bool>
     operation: str
     layout: str
     backend: str
@@ -42,7 +44,7 @@ priv fn summarize() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malform
             if item.first.operation == s.operation && item.first.backend == s.backend && item.first.layout == s.layout {
                 if s.iteration != item.timings.len() + 1 || s.matched != item.first.matched ||
                     s.examined != item.first.examined || s.io_bytes != item.first.io_bytes ||
-                    s.rows_rewritten != item.first.rows_rewritten {
+                    s.rows_rewritten != item.first.rows_rewritten || s.cache_hit != item.first.cache_hit {
                     fail std.sys.io(.Invalid, "inconsistent sample series")
                 }
                 item.timings.push(s.elapsed_ns)
@@ -65,6 +67,7 @@ priv fn summarize() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malform
         let summary = Summary {
             schema: 1, workload: item.first.workload.clone(), seed: item.first.seed, rows: item.first.rows,
             part_rows: item.first.part_rows, rows_rewritten: item.first.rows_rewritten,
+            io_bytes: item.first.io_bytes, cache_hit: item.first.cache_hit,
             operation: item.first.operation.clone(), layout: item.first.layout.clone(), backend: item.first.backend.clone(),
             samples: n, first_ns: item.first.elapsed_ns, p50_ns: percentile(item.timings, 50),
             p95_ns: if n >= 20 { .Some(percentile(item.timings, 95)) } else { .None },

@@ -1,0 +1,55 @@
+namespace microlytics.lab
+
+test "published directory locates exact actor ranges and rejects changed metadata" (seed: u64) {
+    let object = columns(seal(generate(101, seed)))?
+    let size = object.bytes.len()
+    let length = object.index.len() * 56 + 8
+    let footer = object.bytes.slice(size - length, size)
+    let ticket = Ticket { url: "", size, directory: length, digest: std.hash.xxh64(footer, 0) }
+    let decoded = directory(ticket, footer)?
+    for span in decoded {
+        let projection = object.bytes.view_of()[span.offset..span.offset + span.rows * 8]
+        assert std.hash.xxh64(projection, 0) == span.actor_hash
+    }
+    footer[0] = footer[0] ^ 1
+    assert (try directory(ticket, footer)).is_err()
+}
+
+test "range reads refuse servers ignoring the Range header" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/fixture", 200, "abcdefgh")
+        let ticket = Ticket { url: "https://example.org/fixture", size: 33, directory: 0, digest: 0 }
+        assert (try fetch(ticket, 0, 8)).is_err()
+    }
+}
+
+test "cache repairs corrupted local data and survives an unavailable origin" {
+    let headers = http.ClientHeaders.new()
+    headers.set("content-range", "bytes 0-7/33")?
+    let expected = std.bytes.of_str("abcdefgh")
+    let config = http.ClientStubConfig { default_reply: .Some(.Ok {
+        status: 206, headers: move headers, body: expected.clone(),
+    }) }
+    let span = Span { scope: Scope { project: 1, environment: 0 }, offset: 0, rows: 1,
+        first_ms: 0, last_ms: 1, actor_hash: std.hash.xxh64(expected, 0) }
+    let ticket = Ticket { url: "https://example.org/fixture", size: 33, directory: 0, digest: 0 }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tier")?
+        let cache = Cache {}
+        let check = try {
+            provide { http.Client.Stub(move config) } {
+                let cold = cached(mut cache, dir, ticket, span)?
+                assert !cold.hit && cold.bytes == expected
+                std.sys.write_text(dir.join("slot-0")?, "abcdxxxx")?
+                let repaired = cached(mut cache, dir, ticket, span)?
+                assert !repaired.hit && repaired.bytes == expected
+            }
+            provide { http.Client.Stub(.empty()) } {
+                let hot = cached(mut cache, dir, ticket, span)?
+                assert hot.hit && hot.bytes == expected
+            }
+        }
+        std.r#test.TempDir.close(move dir)?
+        if check is .Err(e) { fail e }
+    }
+}
