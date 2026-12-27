@@ -6,6 +6,8 @@
 lab/*
 !lab/*.blood
 !lab/mixed.sh
+!lab/load.ts
+!lab/recovery.ts
 !core
 core/*
 !core/*.blood

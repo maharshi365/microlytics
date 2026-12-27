@@ -22,7 +22,16 @@ RUN blood --frozen check && blood --frozen test && blood --frozen build microlyt
     && blood --frozen build microlytics.sender.main -o /usr/local/bin/sender \
     && blood --frozen build microlytics.log_parity.main -o /usr/local/bin/log-parity
 
-FROM oven/bun:1.5.0-slim
+FROM debian:trixie-slim AS server
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 0700 -o 10001 -g 10001 /data
+COPY --from=compiler /usr/local/bin/microlytics /usr/local/bin/microlytics
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/microlytics"]
+CMD ["serve", "/data", "1", "1", "8080"]
+
+FROM oven/bun:1.5.0-slim AS lab
 RUN apt-get update && apt-get install -y --no-install-recommends iproute2 && rm -rf /var/lib/apt/lists/*
 COPY --from=compiler /usr/local/bin/lab /usr/local/bin/lab
 COPY --from=compiler /usr/local/bin/archive /usr/local/bin/archive
@@ -30,4 +39,5 @@ COPY --from=compiler /usr/local/bin/microlytics /usr/local/bin/sender /usr/local
 COPY --from=compiler /usr/local/bin/log-parity /usr/local/bin/log-parity
 COPY lab/mixed.sh /usr/local/bin/mixed.sh
 RUN sed -i 's/\r$//' /usr/local/bin/mixed.sh
+COPY lab/load.ts lab/recovery.ts /tmp/
 ENTRYPOINT ["/usr/local/bin/lab"]

@@ -8,6 +8,16 @@ const seed = Number(Bun.argv[4] ?? Bun.env.LOAD_SEED ?? 42);
 ok(seconds > 0 && seconds <= 600 && Number.isInteger(clients) && clients >= 1 && clients <= 64);
 ok(Number.isSafeInteger(seed) && seed >= 0 && seed <= 0xffffffff);
 
+const backups = Bun.env.LOAD_BACKUPS === "1";
+const lab = {
+  MICROLYTICS_RUSTFS_LAB: "1", MICROLYTICS_BUCKET: "microlytics-lab",
+  AWS_REGION: "us-east-1", AWS_ACCESS_KEY_ID: "lab-local", AWS_SECRET_ACCESS_KEY: "lab-disposable-only",
+};
+const project = backups ? 1_000_000 + parseInt(crypto.randomUUID().replaceAll("-", "").slice(0, 12), 16) : 1;
+const backup = {
+  project, observedPublications: 0, publicationsDuringLoad: 0, highestSequenceDuringLoad: 0,
+  sequence: 0, logSequence: 0, recordingRevision: 0, backedUp: false, catchUpMs: 0, lastError: "",
+};
 const reader = crypto.randomUUID();
 const writer = crypto.randomUUID();
 const dir = mkdtempSync("/tmp/microlytics-load-");
@@ -29,12 +39,13 @@ async function stop() {
   ok(child.signalCode === "SIGKILL", `unexpected server exit: ${child.exitCode}`);
 }
 
-async function start(port: number) {
-  url = `http://127.0.0.1:${port}/v1`;
-  server = Bun.spawn(["microlytics", "serve", dir, "1", "1", String(port)], {
+async function start() {
+  url = "http://127.0.0.1:18080/v1";
+  server = Bun.spawn(["microlytics", "serve", dir, String(project), "1", "18080"], {
     env: {
       PATH: Bun.env.PATH, MICROLYTICS_TOKEN: reader, MICROLYTICS_WRITE_TOKEN: writer,
       MICROLYTICS_RECORDINGS: "1", MICROLYTICS_COMPACT_MS: "100",
+      ...(backups && { ...lab, MICROLYTICS_CHECKPOINT_MS: "1000" }),
     },
     stdout: "ignore", stderr: "inherit",
   });
@@ -44,12 +55,12 @@ async function start(port: number) {
       headers: { Authorization: `Bearer ${reader}` }, redirect: "error", signal: AbortSignal.timeout(1000),
     }).catch(() => null);
     if (res) {
-      deepStrictEqual(await res.json(), { project: 1, environment: 1 });
+      deepStrictEqual(await res.json(), { project, environment: 1 });
       return;
     }
     await Bun.sleep(50);
   }
-  throw Error(`server not ready on ${port}`);
+  throw Error(`server not ready at ${url}`);
 }
 
 async function request(path: string, body?: object | string, key?: string, conflict = false) {
@@ -73,12 +84,53 @@ async function request(path: string, body?: object | string, key?: string, confl
     const text = await res.text();
     ok(res.status === (conflict ? 409 : 200), `${res.status}: ${text.slice(0, 200)}`);
     if (conflict) checks.conflicts++;
-    return method === "GET" ? text : JSON.parse(text);
+    return method === "GET" && path !== "/status" ? text : JSON.parse(text);
   } catch (err) {
     if (phase === "load") sample.errors++;
     throw Error(`${method} ${path}: ${err}`);
   } finally {
     if (phase === "load") sample.ms.push(now() - begin);
+  }
+}
+
+const generations = new Set<string>();
+let nextStatus = 0;
+
+async function sampleBackup() {
+  const { remote } = await request("/status");
+  ok(remote.enabled, "periodic backup disabled");
+  backup.lastError = remote.last_error;
+  backup.sequence = remote.sequence;
+  backup.logSequence = remote.log_sequence;
+  backup.recordingRevision = remote.recording_revision;
+  backup.backedUp = remote.backed_up === true;
+  if (remote.generation && remote.last_success_ms > 0) {
+    generations.add(remote.generation);
+    backup.observedPublications = generations.size;
+    if (phase === "load") {
+      backup.publicationsDuringLoad = generations.size;
+      backup.highestSequenceDuringLoad = Math.max(backup.highestSequenceDuringLoad, remote.sequence);
+    }
+  }
+}
+
+async function catchUp() {
+  phase = "catch-up";
+  ok(backup.highestSequenceDuringLoad > 0, `no publication during traffic: ${backup.lastError}`);
+  const begin = now();
+  try {
+    while (now() - begin < 30000) {
+      await sampleBackup();
+      if (backup.backedUp && now() - begin < 30000) {
+        ok(backup.sequence === accepted && backup.logSequence === logs &&
+          backup.recordingRevision === acknowledged.length * 2, "backup coverage mismatch");
+        return;
+      }
+      await Bun.sleep(200);
+    }
+    throw Error(`backup catch-up timeout: ${backup.lastError}`);
+  } finally {
+    backup.catchUpMs = Math.round(now() - begin);
   }
 }
 
@@ -218,6 +270,7 @@ function finish(error?: unknown) {
   }));
   console.log(JSON.stringify({
     seed, seconds, clients, elapsedMs: Math.round(elapsed), phase, routes, errors,
+    ...(backups && { backup }),
     correctness: { passed: !errors.length, events: accepted * 4, logs, chunks: acknowledged.length * 2, ...checks },
   }));
   process.exit(errors.length ? 1 : 0);
@@ -227,13 +280,26 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => f
 setTimeout(() => finish("overall timeout"), (seconds * 4 + 60) * 1000);
 
 try {
-  await start(18080);
+  if (backups) {
+    for (const [key, value] of Object.entries(lab)) {
+      ok(Bun.env[key] === value, `expected disposable RustFS lab setting for ${key}`);
+    }
+    ok(Bun.env.AWS_SESSION_TOKEN === undefined && Bun.env.MICROLYTICS_S3_HOST === undefined,
+      "RustFS lab does not accept session tokens or endpoint overrides");
+  }
+  await start();
   phase = "load";
   const begin = now();
   try {
     await parallel(async i => {
       const actor = 1000000000 + i;
       for (let n = 0; n === 0 || now() < begin + seconds * 1000; n++) {
+        // Sample between journeys so the observation precedes more writes.
+        if (backups && n > 0 && now() >= nextStatus) {
+          nextStatus = Infinity;
+          await sampleBackup();
+          nextStatus = now() + 200;
+        }
         const j = journey(1 + i + n * clients, actor);
         await upload(j, false);
         if (n === 0 || j.mix % 5 === 0) await upload(j, true);
@@ -246,9 +312,10 @@ try {
   } finally {
     elapsed = now() - begin;
   }
+  if (backups) await catchUp();
   await stop();
   phase = "recovery";
-  await start(18081);
+  await start();
   ok(accepted === submitted && acknowledged.length === accepted && logs === 2 * accepted);
   await snapshot();
   await parallel(async i => {

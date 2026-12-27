@@ -44,13 +44,30 @@ services:
     depends_on:
       init:
         condition: service_completed_successfully
-    environment:
+    environment: &archive-environment
       MICROLYTICS_RUSTFS_LAB: "1"
       MICROLYTICS_BUCKET: microlytics-lab
       AWS_REGION: us-east-1
       AWS_ACCESS_KEY_ID: lab-local
       AWS_SECRET_ACCESS_KEY: lab-disposable-only
     entrypoint: ["/usr/local/bin/archive"]
+  load:
+    profiles: [load]
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile
+    network_mode: none
+    entrypoint: ["bun", "/tmp/load.ts"]
+  recovery:
+    profiles: [recovery]
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment: *archive-environment
+    entrypoint: ["bun", "/tmp/recovery.ts"]
   mixed:
     profiles: [mixed]
     build:
