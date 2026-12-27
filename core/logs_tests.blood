@@ -182,6 +182,69 @@ test "log bounds reject malformed values only when the query uses the index" {
     }
 }
 
+test "wide log queries bypass batch bounds and track late arrivals" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-range")?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 0 }
+        for i in 0..8 {
+            ingest_logs(mut db, s, LogBatch { logs: [log_row(20 + i)] }, .None, 100)?
+        }
+        let q = LogQuery { start_ms: 20, end_ms: 28, limit: 0 }
+        let wide = query_logs(mut db, s, q)?
+        assert wide.index_bytes == 24 && wide.matched == 8 && wide.sample_bytes == 0
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(10)] }, .None, 101)?
+        let late = query_logs(mut db, s, q)?
+        assert late.index_bytes == 24 + 9 * 16 && late.batches_skipped == 1 && late.matched == 8
+        q.start_ms = 10
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(28)] }, .None, 102)?
+        let edge = query_logs(mut db, s, q)?
+        assert edge.index_bytes == 24 + 10 * 16 && edge.batches_skipped == 1 && edge.matched == 9
+        q.end_ms = 29
+        q.limit = 3
+        let covered = query_logs(mut db, s, q)?
+        q.full_scan = true
+        let full = query_logs(mut db, s, q)?
+        assert covered.index_bytes == 24 && full.index_bytes == 0 && covered.matched == 10
+        assert covered.projection_bytes == full.projection_bytes && covered.matched == full.matched
+        assert std.json.encode(covered.logs) == std.json.encode(full.logs)
+    }
+}
+
+test "missing partial and stale log ranges preserve matches and fall back to batch bounds" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-range-fallback")?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 0 }
+        let key = "${prefix(s)}l/range"
+        for i in 0..8 {
+            ingest_logs(mut db, s, LogBatch { logs: [log_row(10 + i)] }, .None, 100)?
+        }
+        let .Some(old) = db.get(key)? else { fail Error.Corrupt }
+        let remove = kv.WriteBatch.new()
+        remove.delete(key)
+        db.write_batch(remove)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(1)] }, .None, 101)?
+        let q = LogQuery { start_ms: 1, end_ms: 18 }
+        let missing = query_logs(mut db, s, q)?
+        assert missing.index_bytes == 9 * 16 && missing.matched == 9
+        let partial = kv.WriteBatch.new()
+        partial.put(key, "short")
+        db.write_batch(partial)?
+        let short = query_logs(mut db, s, q)?
+        assert short.index_bytes == 5 + 9 * 16 && short.matched == 9
+        let stale = kv.WriteBatch.new()
+        stale.put(key, old)
+        db.write_batch(stale)?
+        let fallback = query_logs(mut db, s, q)?
+        assert fallback.index_bytes == 24 + 9 * 16 && fallback.matched == 9
+        assert std.json.encode(fallback.logs) == std.json.encode(missing.logs)
+        q.end_ms = 2
+        let narrow = query_logs(mut db, s, q)?
+        assert narrow.matched == 1 && narrow.logs[0].occurred_ms == 1 && narrow.batches_skipped == 8
+    }
+}
+
 test "log sample byte limit preserves exact counts across batches" {
     provide { std.sys.MemFs } {
         let db = kv.KvDb.open("log-sample-limit")?

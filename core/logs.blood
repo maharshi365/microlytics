@@ -50,6 +50,17 @@ priv fn log_id(text: str, width: u64) -> Vec<u8> fails { Error } {
     id
 }
 
+@derive(Copy)
+priv struct LogRange { lo: u64, hi: u64 }
+
+priv fn log_range(data: [u8], sequence: u64) -> Option<LogRange> {
+    if data.len() != 24 || std.bytes.load_u64_le(data, 0) != sequence { return .None }
+    let lo = std.bytes.load_u64_le(data, 8)
+    let hi = std.bytes.load_u64_le(data, 16)
+    if lo > hi || hi == std.u64.MAX { return .None }
+    .Some(LogRange { lo, hi })
+}
+
 pub fn ingest_logs(mut db: kv.KvDb, s: Scope, batch: LogBatch, key: Option<str>, now_ms: u64) -> Receipt
     needs { std.sys.Fs } fails { kv.Error, Error } {
     let n = batch.logs.len()
@@ -117,6 +128,24 @@ pub fn ingest_logs(mut db: kv.KvDb, s: Scope, batch: LogBatch, key: Option<str>,
     let value = std.bytes.Bytes.new()
     value.push_u64_le(sequence)
     writes.put("${root}sequence", value.view_of())
+    let observed = LogRange { lo, hi }
+    let complete = current == 0
+    if current != 0 {
+        if db.get("${root}range")? is .Some(data) {
+            if log_range(data, current) is .Some(prior) {
+                observed.lo = std.num.min(lo, prior.lo)
+                observed.hi = std.num.max(hi, prior.hi)
+                complete = true
+            }
+        }
+    }
+    if complete {
+        let hint = std.bytes.Bytes.new()
+        hint.push_u64_le(sequence)
+        hint.push_u64_le(observed.lo)
+        hint.push_u64_le(observed.hi)
+        writes.put("${root}range", hint.view_of())
+    }
     if key is .Some(k) {
         value.push_u64_le(n)
         writes.put("${root}k/$k", value.view_of())
@@ -187,6 +216,15 @@ pub fn query_logs(mut db: kv.KvDb, s: Scope, q: LogQuery) -> LogResult
     if sequence > 100000 { fail .Limit }
     let use_bounds = !q.full_scan && (q.start_ms != 0 || q.end_ms != std.u64.MAX)
     let result = LogResult { sequence, logs: [] }
+    // Amortize the hint lookup over several batches. It can only disable pruning.
+    if use_bounds && sequence >= 8 {
+        if db.get("${root}range")? is .Some(data) {
+            result.index_bytes += data.len()
+            if log_range(data, sequence) is .Some(observed) {
+                if q.start_ms <= observed.lo && q.end_ms > observed.hi { use_bounds = false }
+            }
+        }
+    }
     for i in 0..sequence {
         let seq = i + 1
         if use_bounds {
