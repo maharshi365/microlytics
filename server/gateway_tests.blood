@@ -1,0 +1,106 @@
+namespace microlytics
+
+priv fn gateway_call(method: http.Method, port: u16, target: str) -> http.ClientResponse
+    needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.new(method, "http://127.0.0.1:$port$target").with_bearer("control")?
+    req.timeout = http.ClientTimeout { total_ms: 3000 }
+    http.Client.execute(req)?
+}
+
+test "gateway accepts resume on the same listener while an API request waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}),
+        GatewayWorker(18081, 18082, "control") } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close(move listener)?
+        let port = std.sys.Net.local_port(listener)?
+        http.ClientStubCtrl.on_get("/v1/status", 200, "resumed")
+        scope {
+            let server = fork { gateway_on(listener) ?? 1 }
+            defer std.tasks.Task.cancel(move server)
+            let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { http.LiteralLookup, http.ClientFetch(config) } {
+                assert gateway_call(.Post, port, "/_update/pause")?.status == 200
+                scope {
+                    let pending = fork { gateway_call(.Get, port, "/v1/status") ?? http.ClientResponse { status: 0 } }
+                    let waiting = false
+                    let deadline = std.sys.Clock.now() + 2000000000
+                    while std.sys.Clock.now() < deadline {
+                        let snapshot = gateway_call(.Get, port, "/_update/status") ?? http.ClientResponse { status: 0 }
+                        let status = snapshot.json<GatewayStatus>() ?? GatewayStatus { port: 0 }
+                        if status.waiting == 1 && status.inflight == 0 {
+                            waiting = true
+                            break
+                        }
+                    }
+                    assert waiting
+                    let resumed = gateway_call(.Post, port, "/_update/resume/18082") ?? http.ClientResponse { status: 0 }
+                    assert resumed.status == 200
+                    let response = std.tasks.Task.join_ok(move pending)
+                    assert response.text()? == "resumed"
+                }
+            }
+            assert http.ClientStubCtrl.request_count() == 1
+            assert http.ClientStubCtrl.requests()[0].url == "http://127.0.0.1:18082/v1/status"
+        }
+    }
+}
+
+test "gateway protects controls and only switches after pause" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}),
+        GatewayWorker(18081, 18082, "control"), GatewayRoutes } {
+        assert http.call_exchange(http.TestReq.get("/_update/status")).status == 401
+        assert http.call_exchange(http.TestReq.post("/_update/pause").bearer("admin")).status == 401
+        assert http.call_exchange(http.TestReq.post("/_update/resume/18082").bearer("control")).status == 409
+        let paused = http.call_exchange(http.TestReq.post("/_update/pause").bearer("control"))
+        assert paused.status == 200
+        let before: GatewayStatus = paused.json()?
+        assert before.paused && before.port == 18081 && before.inflight == 0
+        assert http.call_exchange(http.TestReq.post("/_update/resume/1").bearer("control")).status == 400
+        assert http.call_exchange(http.TestReq.post("/_update/resume/18082").bearer("admin")).status == 401
+        assert http.call_exchange(http.TestReq.post("/v1/events")).status == 503
+        assert std.sys.Clock.now() == 15000000000
+        assert http.ClientStubCtrl.request_count() == 0
+        assert http.call_exchange(http.TestReq.post("/_update/resume/18082").bearer("control")).status == 200
+        let after: GatewayStatus = http.call_exchange(http.TestReq.get("/_update/status").bearer("control")).json()?
+        assert !after.paused && after.port == 18082 && after.waiting == 0
+        http.ClientStubCtrl.on_get("/v1/scope", 200, "{}")
+        assert http.call_exchange(http.TestReq.get("/v1/scope")).status == 200
+        assert http.ClientStubCtrl.requests()[0].url == "http://127.0.0.1:18082/v1/scope"
+    }
+}
+
+test "gateway preserves request bytes and headers and returns upstream errors unchanged" {
+    let headers = http.ClientHeaders.new()
+    headers.set("content-type", "application/x-protobuf")?
+    headers.set("content-encoding", "gzip")?
+    let config = http.ClientStubConfig { default_reply: .Some(.Ok { status: 409, headers, body: [255, 0, 128] }) }
+    provide { std.sys.Clock.Test, http.Client.Stub(move config), GatewayWorker(18081, 18082, "control"), GatewayRoutes } {
+        let payload: Vec<u8> = [0, 254, 1]
+        let req = http.TestReq.put("/v1/recordings/1/2?a=%2F").bearer("writer")
+            .header("idempotency-key", "chunk-2").header("content-type", "application/octet-stream")
+            .header("content-encoding", "gzip").body_bytes(payload)
+        let reply = http.call_exchange(req)
+        assert reply.status == 409
+        assert reply.body == [255, 0, 128]
+        assert reply.content_type() == .Some("application/x-protobuf")
+        assert reply.header("content-encoding") == .Some("gzip")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].method == .Put && sent[0].url == "http://127.0.0.1:18081/v1/recordings/1/2?a=%2F"
+        assert sent[0].headers.get("authorization") == .Some("Bearer writer")
+        assert sent[0].headers.get("idempotency-key") == .Some("chunk-2")
+        assert sent[0].headers.get("content-type") == .Some("application/octet-stream")
+        assert sent[0].headers.get("content-encoding") == .Some("gzip")
+        assert sent[0].body == .Bytes { data: payload }
+    }
+}
+
+test "gateway never retries a failed dispatch and releases its inflight slot" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}),
+        GatewayWorker(18081, 18082, "control"), GatewayRoutes } {
+        assert http.call_exchange(http.TestReq.delete("/v1/recordings/3")).status == 502
+        assert http.ClientStubCtrl.request_count() == 1
+        let status: GatewayStatus = http.call_exchange(http.TestReq.get("/_update/status").bearer("control")).json()?
+        assert status.inflight == 0
+    }
+}

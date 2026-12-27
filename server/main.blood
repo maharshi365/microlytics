@@ -43,17 +43,16 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
         }
         return 0
     }
-    if args.len() != 5 || args[0] != "serve" {
+    let is_gateway = args.len() == 4 && args[0] == "gateway"
+    if !is_gateway && (args.len() != 5 || args[0] != "serve") {
         std.sys.Stdio.eprintln("usage: microlytics serve DATA_DIR PROJECT ENVIRONMENT PORT (set MICROLYTICS_TOKEN)")
+        std.sys.Stdio.eprintln("       microlytics gateway PORT INITIAL_PORT ALTERNATE_PORT (set MICROLYTICS_TOKEN and MICROLYTICS_UPDATE_TOKEN)")
         std.sys.Stdio.eprintln("       microlytics compact|checkpoint|restore DATA_DIR PROJECT ENVIRONMENT")
         return 2
     }
-    let project = std.num.parse_u64(args[2]) ?? 0
-    let environment = std.num.parse_u64(args[3]) ?? std.u64.MAX
-    let port = std.num.parse_u64(args[4]) ?? 0
     let token = std.sys.Env.var("MICROLYTICS_TOKEN").unwrap_or("")
-    if project == 0 || environment == std.u64.MAX || port == 0 || port > 65535 || token.len() < 24 {
-        std.sys.Stdio.eprintln("invalid scope, port or MICROLYTICS_TOKEN (minimum 24 bytes)")
+    if token.len() < 24 {
+        std.sys.Stdio.eprintln("invalid MICROLYTICS_TOKEN (minimum 24 bytes)")
         return 2
     }
     let write_token = std.sys.Env.var("MICROLYTICS_WRITE_TOKEN")
@@ -62,6 +61,30 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
             std.sys.Stdio.eprintln("MICROLYTICS_WRITE_TOKEN must differ from MICROLYTICS_TOKEN and contain at least 24 bytes without surrounding whitespace")
             return 2
         }
+    }
+    if is_gateway {
+        let port = std.num.parse_u64(args[1]) ?? 0
+        let initial = std.num.parse_u64(args[2]) ?? 0
+        let alternate = std.num.parse_u64(args[3]) ?? 0
+        if !gateway_ports(port, initial, alternate) {
+            std.sys.Stdio.eprintln("gateway requires three distinct ports from 1 to 65535")
+            return 2
+        }
+        let control = std.sys.Env.var("MICROLYTICS_UPDATE_TOKEN").unwrap_or("")
+        if !update_token_valid(control, token, write_token) {
+            std.sys.Stdio.eprintln("MICROLYTICS_UPDATE_TOKEN must differ from admin and writer tokens and contain at least 24 bytes without surrounding whitespace")
+            return 2
+        }
+        provide { std.tasks.PoolTasks } {
+            return gateway(port.to_u16(), initial.to_u16(), alternate.to_u16(), control)?
+        }
+    }
+    let project = std.num.parse_u64(args[2]) ?? 0
+    let environment = std.num.parse_u64(args[3]) ?? std.u64.MAX
+    let port = std.num.parse_u64(args[4]) ?? 0
+    if project == 0 || environment == std.u64.MAX || port == 0 || port > 65535 {
+        std.sys.Stdio.eprintln("invalid scope or port")
+        return 2
     }
     let recordings = std.sys.Env.var("MICROLYTICS_RECORDINGS") == .Some("1")
     let configured_ms: Option<u64> = try microlytics.maintenance.interval(std.sys.Env.var("MICROLYTICS_COMPACT_MS"))
@@ -97,6 +120,42 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
             }
         }
     }
+}
+
+priv fn gateway_ports(port: u64, initial: u64, alternate: u64) -> bool {
+    port > 0 && port <= 65535 && initial > 0 && initial <= 65535 && alternate > 0 && alternate <= 65535 &&
+        port != initial && port != alternate && initial != alternate
+}
+
+priv fn update_token_valid(control: str, admin: str, writer: Option<str>) -> bool {
+    if writer is .Some(value) {
+        if value == control { return false }
+    }
+    control.len() >= 24 && control.trim() == control && control != admin
+}
+
+test "gateway requires three distinct nonzero ports within u16 range" {
+    assert gateway_ports(18080, 18081, 18082)
+    assert gateway_ports(1, 2, 65535)
+    assert !gateway_ports(0, 2, 3)
+    assert !gateway_ports(1, 65536, 3)
+    assert !gateway_ports(1, 2, 65536)
+    assert !gateway_ports(1, 1, 3)
+    assert !gateway_ports(1, 2, 1)
+    assert !gateway_ports(1, 2, 2)
+}
+
+test "gateway control token is independent of admin and optional writer" {
+    let admin = "aaaaaaaaaaaaaaaaaaaaaaaa"
+    let writer = "bbbbbbbbbbbbbbbbbbbbbbbb"
+    let control = "cccccccccccccccccccccccc"
+    assert update_token_valid(control, admin, .None)
+    assert update_token_valid(control, admin, .Some(writer.clone()))
+    assert !update_token_valid("", admin, .None)
+    assert !update_token_valid(control[0..23], admin, .None)
+    assert !update_token_valid("$control ", admin, .None)
+    assert !update_token_valid(admin, admin, .None)
+    assert !update_token_valid(writer, admin, .Some(writer.clone()))
 }
 
 priv fn serve(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, listener: std.os.Fd,

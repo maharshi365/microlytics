@@ -20,6 +20,7 @@ RUN blood --frozen check && blood --frozen test && blood --frozen build microlyt
     && blood --frozen build microlytics.archive.main -o /usr/local/bin/archive \
     && blood --frozen build microlytics.main -o /usr/local/bin/microlytics \
     && blood --frozen build microlytics.sender.main -o /usr/local/bin/sender \
+    && blood --frozen build microlytics.actors.main -o /usr/local/bin/actors \
     && blood --frozen build microlytics.log_parity.main -o /usr/local/bin/log-parity
 
 FROM debian:trixie-slim AS server
@@ -31,13 +32,23 @@ USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/microlytics"]
 CMD ["serve", "/data", "1", "1", "8080"]
 
+FROM oven/bun:1.5.0-slim AS managed
+RUN install -d -m 0700 -o 10001 -g 10001 /data
+COPY --from=compiler /usr/local/bin/microlytics /usr/local/bin/microlytics
+COPY lab/update.sh /usr/local/bin/update.sh
+RUN sed -i 's/\r$//' /usr/local/bin/update.sh
+USER 10001:10001
+ENTRYPOINT ["sh", "/usr/local/bin/update.sh"]
+CMD ["/data/db", "1", "1", "/usr/local/bin/microlytics"]
+
 FROM oven/bun:1.5.0-slim AS lab
 RUN apt-get update && apt-get install -y --no-install-recommends iproute2 && rm -rf /var/lib/apt/lists/*
 COPY --from=compiler /usr/local/bin/lab /usr/local/bin/lab
 COPY --from=compiler /usr/local/bin/archive /usr/local/bin/archive
 COPY --from=compiler /usr/local/bin/microlytics /usr/local/bin/sender /usr/local/bin/
 COPY --from=compiler /usr/local/bin/log-parity /usr/local/bin/log-parity
+COPY --from=compiler /usr/local/bin/actors /usr/local/bin/actors
 COPY lab/mixed.sh /usr/local/bin/mixed.sh
-RUN sed -i 's/\r$//' /usr/local/bin/mixed.sh
-COPY lab/load.ts lab/recovery.ts /tmp/
+COPY lab/load.ts lab/recovery.ts lab/update.sh lab/update_test.ts lab/sql_parity.ts /tmp/
+RUN sed -i 's/\r$//' /usr/local/bin/mixed.sh /tmp/update.sh
 ENTRYPOINT ["/usr/local/bin/lab"]

@@ -1,0 +1,164 @@
+namespace microlytics
+
+@derive(Copy, std.Json)
+priv struct GatewayStatus {
+    pub paused: bool = false,
+    pub port: u16,
+    pub inflight: u64 = 0,
+    pub waiting: u64 = 0,
+}
+
+priv const PAUSE: u32 = 1
+priv const RESUME: u32 = 2
+priv const GATEWAY_STATUS: u32 = 3
+
+priv fn gateway_control(state: std.sync.Mutex<GatewayStatus>, req: http.Request,
+    initial: u16, alternate: u16, control: str) -> http.Response needs { std.sys.Clock } {
+    let auth = req.header("authorization").unwrap_or("")
+    if !auth.starts_with("Bearer ") || !std.crypto.ct_eq(auth[7..auth.len()], control) {
+        return http.Response.status_json(401)
+    }
+    if req.route_id == RESUME {
+        let port = req.param(0).unwrap_or("")
+        if port != "$initial" && port != "$alternate" { return http.Response.status_json(400) }
+        return state.with { mut s =>
+            if !s.paused || s.inflight != 0 { return http.Response.status_json(409) }
+            s.port = if port == "$initial" { initial } else { alternate }
+            s.paused = false
+            http.Response.json(200, s)
+        }
+    }
+    if req.route_id == PAUSE {
+        state.with { mut s => s.paused = true }
+        loop {
+            let snapshot = state.with { mut s => s }
+            if !snapshot.paused { return http.Response.status_json(409) }
+            if snapshot.inflight == 0 { return http.Response.json(200, snapshot) }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    state.with { mut s => http.Response.json(200, s) }
+}
+
+priv fn forward_gateway(req: http.Request, port: u16) -> http.Response needs { http.Client } {
+    let .Ok(path) = try std.text.from_utf8_slice(req.path()) else { return http.Response.status_json(400) }
+    let .Ok(query) = try std.text.from_utf8_slice(req.query()) else { return http.Response.status_json(400) }
+    let url = "http://127.0.0.1:$port$path"
+    if !query.is_empty() { url.push("?$query") }
+    let upstream = http.ClientRequest.new(req.method(), url)
+    upstream.max_response_bytes = 33554432
+    for name in ["authorization", "idempotency-key", "content-type", "content-encoding"] {
+        if req.header(name) is .Some(value) {
+            if (try upstream.headers.set(name, value)).is_err() { return http.Response.status_json(400) }
+        }
+    }
+    if req.body_bytes().len() != 0 {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(req.body_bytes())
+        upstream.body = .Bytes { data: std.bytes.Bytes.into_vec(move bytes) }
+    }
+    let .Ok(reply) = try http.Client.execute(upstream) else { return http.Response.status_json(502) }
+    let content_type = reply.header("content-type").unwrap_or("application/octet-stream")
+    let headers = ""
+    if reply.header("content-encoding") is .Some(encoding) { headers.push("Content-Encoding: $encoding\r\n") }
+    http.Response { status: reply.status, content_type, headers, body: .Bytes(move reply.body) }
+}
+
+priv fn acquire_gateway(state: std.sync.Mutex<GatewayStatus>) -> Option<u16> needs { std.sys.Clock } {
+    let first: Option<u16> = state.with { mut s =>
+        if s.paused {
+            s.waiting += 1
+            return .None
+        }
+        s.inflight += 1
+        .Some(s.port)
+    }
+    if first.is_some() { return first }
+    let start = std.sys.Clock.now()
+    loop {
+        std.sys.Clock.sleep(std.time.millis(10))
+        let expired = std.sys.Clock.now() - start >= 15000000000
+        let ready: Option<u16> = state.with { mut s =>
+            if expired || !s.paused { s.waiting -= 1 }
+            if expired || s.paused { return .None }
+            s.inflight += 1
+            .Some(s.port)
+        }
+        if expired || ready.is_some() { return ready }
+    }
+}
+
+priv layer GatewayWorker(initial: u16, alternate: u16, move control: str):
+    http.WorkerHandler needs { http.Client, std.sys.Clock } {
+    let state: std.sync.Mutex<GatewayStatus> = new_gateway(initial)
+    defer drop_gateway(move state)
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id == PAUSE || req.route_id == RESUME || req.route_id == GATEWAY_STATUS {
+            return .Reply(gateway_control(state, req, initial, alternate, control))
+        }
+        let .Some(port) = acquire_gateway(state) else { return .Reply(http.Response.status_json(503)) }
+        let answer = forward_gateway(req, port)
+        state.with { mut s => s.inflight -= 1 }
+        .Reply(answer)
+    }
+}
+
+priv layer GatewayRoutes: http.Exchange needs { http.WorkerHandler } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "/_update/pause", PAUSE, .Worker {})?
+        b.add(.Post, "/_update/resume/{port}", RESUME)?
+        b.add(.Get, "/_update/status", GATEWAY_STATUS)?
+        b.add_with_plan(.Get, "/v1/*path", 4, .Worker {})?
+        b.add_with_plan(.Post, "/v1/*path", 5, .Worker {})?
+        b.add_with_plan(.Put, "/v1/*path", 6, .Worker {})?
+        b.add_with_plan(.Delete, "/v1/*path", 7, .Worker {})?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(answer) }
+        // Status and resume execute inline, even when every worker is waiting.
+        http.WorkerHandler.handle(meta, mut req, body)
+    }
+}
+
+priv fn new_gateway(port: u16) -> std.sync.Mutex<GatewayStatus> {
+    std.sync.Mutex.new(GatewayStatus { port })
+}
+
+priv fn drop_gateway(move state: std.sync.Mutex<GatewayStatus>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+pub fn gateway(port: u16, initial: u16, alternate: u16, control: str) -> u8
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    if !gateway_ports(port.to_u64(), initial.to_u64(), alternate.to_u64()) || control.is_empty() { return 2 }
+    let listener = listen_with_retry(port)?
+    defer std.sys.Net.close(move listener)?
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.LiteralLookup, http.ClientFetch(config), GatewayWorker(initial, alternate, control.clone()) } {
+        gateway_on(listener)?
+    }
+}
+
+priv fn gateway_on(listener: std.os.Fd) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.WorkerHandler }
+    fails { std.sys.IoError, http.RouteConflict } {
+    provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+        // One slot per worker: paused requests cannot accumulate in a second queue.
+        let workers = std.num.min(32, http.WorkerPool.max_workers())
+        let .Ok(pool) = try http.WorkerPool.new(http.WorkerConfig {
+            workers, offload: http.OffloadOptions { max_in_flight: workers }, max_response_bytes: 34603008
+        }) else { return 1 }
+        defer pool.release()
+        scope {
+            let task = fork { pool.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer pool.close()
+            provide { http.WorkerLane.FromPool(pool), GatewayRoutes } {
+                http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(100) })?
+            }
+        }
+    }
+    0
+}
