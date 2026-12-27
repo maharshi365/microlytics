@@ -1,0 +1,44 @@
+namespace microlytics.lab
+
+test "durable events depend on seed and absolute row, independent of batch boundaries" {
+    let batch = fixture_batch(0, 35, 42)
+    let tail = fixture_batch(7, 28, 42)
+    let other = fixture_batch(0, 35, 43)
+    let purchases: u64 = 0
+    for i in 0..35 {
+        let e = batch.events[i]
+        if i >= 7 { assert e == tail.events[i - 7] }
+        assert e.id == i + 1 && e.occurred_ms == 1700000000000 + i
+        assert e.session == 1 + i / 10 && e.actor == 1 + (e.session + 42) % 1000
+        if i % 10 == 9 {
+            assert e.name == "purchase"
+            purchases += 1
+        } else {
+            assert e.name == "view"
+        }
+    }
+    assert purchases == 3
+    assert batch.events[9].properties != other.events[9].properties
+}
+
+test "durable properties vary by visit and retain checkout context" {
+    let batch = fixture_batch(0, 100, 42)
+    let channels: Set<str> = Set.new()
+    let products: Set<str> = Set.new()
+    let devices: Set<str> = Set.new()
+    for j in 0..10 {
+        let checkout = batch.events[j * 10 + 8].properties
+        let order = batch.events[j * 10 + 9].properties
+        assert checkout.get("action")? != order.get("action")?
+        assert checkout.get("device")? == order.get("device")?
+        let product = order.get("product")?
+        assert checkout.get("product")? == product
+        assert product.get("price_cents")?.is_number()
+        let device = order.get("device")?
+        assert device.get("mobile")?.is_bool()
+        let _ = devices.insert(device.get("browser")?.as_str() ?? "")
+        let _ = products.insert(product.get("sku")?.as_str() ?? "")
+        let _ = channels.insert(order.get("channel")?.as_str() ?? "")
+    }
+    assert devices.len() > 1 && products.len() > 1 && channels.len() > 1
+}

@@ -1,0 +1,117 @@
+namespace microlytics.fixtures
+
+priv fn replay_size(key: u64) -> u64 {
+    let roll = std.hash.xxh64("size", key)
+    let bucket = roll % 100
+    let offset = roll / 100
+    if bucket < 75 { return 4096 + offset % 12288 }
+    if bucket < 95 { return 16384 + offset % 32768 }
+    if bucket < 99 { return 49152 + offset % 81920 }
+    131072 + offset % 124929
+}
+
+priv fn product_card(key: u64, index: u64) -> str {
+    let h = std.hash.xxh64("card/$index", key)
+    let colors = ["Moss", "Clay", "Plum", "Ochre", "Ink", "Pine", "Sky", "Slate"]
+    let goods = ["Trail pack", "Camp mug", "Day tent", "Rain shell", "Dry bag", "Lantern", "Flask", "Mat"]
+    let name = "${colors[h % 8]} ${goods[h / 8 % 8]}"
+    let code = "GEAR-${10000 + h / 64 % 90000}-$index"
+    let price = 12 + h / 6400000 % 230
+    let stock = h / 1600000000 % 48
+    let card = "<article class='product' data-sku='$code'><a href='/products/$code'>"
+    card.push("<img loading='lazy' width='240' height='180' src='/images/$code.webp' alt='$name'><h3>$name</h3></a>")
+    if h % 3 == 0 {
+        card.push("<details><summary>Specifications</summary><dl><dt>Weight</dt><dd>${90 + h % 3900} g</dd><dt>Warranty</dt><dd>${1 + h % 5} years</dd></dl></details>")
+    }
+    if h % 5 == 0 {
+        card.push("<small>Rated 4.${h / 5 % 10} from ${12 + h % 814} reviews</small>")
+    }
+    card.push("<p>USD $price.00</p>")
+    if stock == 0 {
+        card.push("<button disabled>Sold out</button>")
+    } else {
+        card.push("<span>$stock available</span><button data-save='$code'>Save for later</button>")
+    }
+    card.push("</article>\n")
+    move card
+}
+
+priv fn shop_page(key: u64, sku: str, size: u64) -> str {
+    let layout = std.hash.xxh64("layout", key)
+    let columns = 2 + layout % 4
+    let page = "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'>"
+    page.push("<title>Field Supply | Trail kits</title><style>body{margin:auto;max-width:80rem;font:16px system-ui;color:#203734}")
+    page.push(".catalog{display:grid;grid-template-columns:repeat($columns,minmax(0,1fr));gap:1rem}.product{padding:1rem;border:1px solid #ddd}")
+    page.push("img{max-width:100%;height:auto}button{background:#16463d;color:white;padding:.75rem}@media(max-width:640px){.catalog{grid-template-columns:1fr}}</style></head><body>")
+    page.push("<header><nav><a href='/'>Field Supply</a> / <a href='/kits'>Kits</a> / <a href='#cart'>Cart</a></nav></header><main>")
+    if layout % 3 == 0 {
+        page.push("<aside>Free shipping on trail kits this weekend</aside>")
+    }
+    let safe = sku.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    page.push("<section><h1>Trail kit <span id='sku'>$safe</span></h1><p>Pack, bottle and field guide</p><button id='add'>Add to cart</button></section>")
+    page.push("<aside id='cart'><h2>Cart</h2><output id='status'>Empty</output><p id='item'></p><button id='checkout' disabled>Checkout</button>")
+    page.push("<form><label>Email<input disabled value='[redacted]'></label><label>Address<input disabled value='[redacted]'></label></form></aside>")
+    page.push("<section><h2>Related equipment</h2><div class='catalog'>\n")
+    let end = "</div></section></main><footer>Field Supply</footer></body></html>"
+    if page.len() + end.len() > size {
+        let head = "<!doctype html><html><head><title>Kit ${key % 10000}</title></head><body>"
+        let tail = "</body></html>"
+        if size < head.len() + tail.len() {
+            let minimal = "<!doctype html><title>${key % 10}</title>"
+            if size < minimal.len() { return std.text.repeat(" ", size) }
+            return "$minimal${std.text.repeat(" ", size - minimal.len())}"
+        }
+        page = head.clone()
+        end = tail.clone()
+    }
+    let limit = size - end.len()
+    let index: u64 = 0
+    while page.len() < limit {
+        let card = product_card(key, index)
+        if card.len() > limit - page.len() { break }
+        page.push(card)
+        index += 1
+    }
+    // Fit short links in the remaining space, keeping every element complete.
+    while page.len() < limit {
+        let ref_id = std.hash.xxh64("link/$index", key) % 100000
+        let link = "<a href='/kits/$ref_id'>Kit $ref_id</a>"
+        if link.len() > limit - page.len() { break }
+        page.push(link)
+        index += 1
+    }
+    page.push(std.text.repeat(" ", limit - page.len()))
+    page.push(end)
+    move page
+}
+
+pub fn snapshot_bytes(seed: u64, index: u64, size: u64) -> Vec<u8> {
+    let key = std.hash.xxh64("snapshot/$index", seed)
+    std.bytes.of_str(shop_page(key, "KIT-${100 + key % 97}", size))
+}
+
+priv fn replay_label(value: str) -> str {
+    if value.len() <= 128 { return value.clone() }
+    value[0..value.floor_char_boundary(128)].clone()
+}
+
+pub fn recording(seed: u64, session: u64, start_ms: u64, sku: str, outcome: str) -> Vec<str> {
+    let key = std.hash.xxh64("recording/$session", seed)
+    let viewport = std.hash.xxh64("viewport", key)
+    let scroll = std.hash.xxh64("scroll", key)
+    let start = std.num.min(start_ms, std.u64.MAX - 9000)
+    let label = replay_label(sku)
+    let html = shop_page(key, label, replay_size(key))
+    let item = std.json.encode(label)
+    let result = std.json.encode(replay_label(outcome))
+    let path = if outcome == "order_confirmed" { "/confirmation" } else { "/cart" }
+    let width = if viewport % 2 == 0 { 360 + viewport % 72 } else { 1024 + viewport % 641 }
+    let height = 720 + viewport / 72 % 321
+    let chunks: Vec<str> = []
+    chunks.push("{\"type\":\"full_snapshot\",\"at_ms\":$start,\"html\":${std.json.encode(html)}}")
+    chunks.push("{\"type\":\"mutation\",\"at_ms\":${start + 500},\"events\":[{\"type\":\"viewport\",\"width\":$width,\"height\":$height},{\"type\":\"scroll\",\"x\":0,\"y\":${80 + scroll % 240}}]}")
+    chunks.push("{\"type\":\"mutation\",\"at_ms\":${start + 3000},\"events\":[{\"type\":\"click\",\"selector\":\"#add\"},{\"type\":\"text\",\"selector\":\"#item\",\"text\":$item},{\"type\":\"text\",\"selector\":\"#status\",\"text\":\"1 item\"},{\"type\":\"attribute\",\"selector\":\"#checkout\",\"disabled\":false}]}")
+    chunks.push("{\"type\":\"mutation\",\"at_ms\":${start + 6000},\"events\":[{\"type\":\"click\",\"selector\":\"#checkout\"},{\"type\":\"navigation\",\"path\":\"/checkout\"},{\"type\":\"text\",\"selector\":\"#status\",\"text\":\"checkout_started\"}]}")
+    chunks.push("{\"type\":\"mutation\",\"at_ms\":${start + 9000},\"events\":[{\"type\":\"navigation\",\"path\":\"$path\"},{\"type\":\"text\",\"selector\":\"#status\",\"text\":$result,\"sku\":$item}]}")
+    move chunks
+}

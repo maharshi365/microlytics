@@ -25,15 +25,18 @@ priv fn exercise(root: str, scope: microlytics.core.Scope, bucket: microlytics.r
         defer kv.KvDb.close(move early)?
         let revived = microlytics.remote.restore(mut early, scope, bucket)?
         let sample = microlytics.core.query_logs(mut early, scope, log_query)?
-        if revived.sequence != 0 || revived.log_sequence != 1 || sample.matched != 1 {
+        if revived.sequence != 0 || revived.log_sequence != 1 || sample.matched != 1 ||
+            sample.logs.len() != 1 || sample.logs[0].body != logs.logs[0].body {
             fail std.sys.io(.Invalid, "log-only restore")
         }
     }
+    let refunds: u64 = 0
     for i in 0..67 {
         let events: Vec<microlytics.core.Event> = []
         for j in 0..500 {
             let id = 500 * i + j + 1
             let name = if (seed ^ id) % 5 == 0 { "refund" } else { "purchase" }
+            if name == "refund" { refunds += 1 }
             events.push(microlytics.core.Event { id, session: 1, actor, occurred_ms: id, name })
         }
         microlytics.core.ingest(mut primary, scope, microlytics.core.Batch { events: move events }, i)?
@@ -80,16 +83,20 @@ priv fn exercise(root: str, scope: microlytics.core.Scope, bucket: microlytics.r
     }
     let cuts: Vec<u64> = [0, 1, 63, 64, 65, 67]
     for cut in cuts {
-        let q = microlytics.core.Query { start_ms: 0, end_ms: 40000, actor: .Some(actor), at_sequence: .Some(cut) }
+        let q = microlytics.core.Query { start_ms: 0, end_ms: 40000, at_sequence: .Some(cut) }
         let answer = microlytics.core.query(mut recovered, scope, q)?
         if answer.events != 500 * cut { fail std.sys.io(.Invalid, "incorrect restored cut") }
+    }
+    let refund_query = microlytics.core.Query { start_ms: 0, end_ms: 40000, actor: .Some(actor), name: .Some("refund") }
+    if microlytics.core.query(mut recovered, scope, refund_query)?.events != refunds {
+        fail std.sys.io(.Invalid, "restored refund count mismatch")
     }
     let protected = try {
         microlytics.remote.restore(mut recovered, scope, bucket)?
         false
     } catch { microlytics.remote.Remote.Occupied => true, _ => ? }
     if !protected { fail std.sys.io(.Invalid, "restore overwrote existing data") }
-    std.sys.Stdio.write_out("{\"seed\":$seed,\"generator_version\":\"archive-v1\",\"project\":${scope.project},\"compact_ns\":${publication - start},\"checkpoint_ns\":${end - publication},\"restore_ns\":$restore_ns,\"initial\":${std.json.encode(first)},\"after_delete\":${std.json.encode(erased)}}\n")?
+    std.sys.Stdio.write_out("{\"generator\":\"archive_v2\",\"seed\":$seed,\"project\":${scope.project},\"compact_ns\":${publication - start},\"checkpoint_ns\":${end - publication},\"restore_ns\":$restore_ns,\"initial\":${std.json.encode(first)},\"after_delete\":${std.json.encode(erased)}}\n")?
 }
 
 pub fn main() needs { std.sys.Host }
