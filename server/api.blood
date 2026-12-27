@@ -6,6 +6,11 @@ priv const OTLP: u32 = 10
 priv const LOG_BATCH: u32 = 11
 priv const LOG_QUERY: u32 = 12
 priv const STATUS: u32 = 13
+priv const SQL: u32 = 14
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SqlInput { pub sql: str }
 
 @derive(std.Json)
 priv struct RemoteStatus {
@@ -166,6 +171,14 @@ priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<micro
         let counts = view_cache.with { mut reader => run_query(store, mut reader, scope, q)? }
         return http.Response.json(200, counts)
     }
+    if route == SQL {
+        let .Ok(input) = try req.json<SqlInput>() else { fail .Invalid }
+        let q = microlytics.core.plan_actor_sql(input.sql)?
+        let result = store.with { mut db => microlytics.core.actor_counts(mut db, scope, q)? }
+        // Each group uses at most 60 JSON bytes including its comma. Stay below the gateway's 32 MiB limit.
+        if result.groups.len() > 500000 { fail .Limit }
+        return http.Response.json(200, result)
+    }
     if route == LOG_QUERY {
         let .Ok(q) = try req.json<microlytics.core.LogQuery>() else { fail .Invalid }
         let result = store.with { mut db => microlytics.core.query_logs(mut db, scope, q)? }
@@ -202,6 +215,7 @@ pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mut
         b.add(.Get, "/v1/status", STATUS)?
         b.add(.Post, "/v1/events", EVENTS)?
         b.add(.Post, "/v1/query", 2)?
+        b.add(.Post, "/v1/sql", SQL)?
         b.add(.Post, "/v1/timeline", 3)?
         b.add(.Get, "/v1/sessions/{id}", 4)?
         b.add(.Put, "/v1/recordings/{id}/{chunk}", UPLOAD)?

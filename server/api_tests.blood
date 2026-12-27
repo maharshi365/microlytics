@@ -88,6 +88,56 @@ test "event ingestion rejects spoofed metadata and duplicate fields before stori
     }
 }
 
+test "admin SQL filters and joins ingested events by actor" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-sql")?
+        defer std.r#test.TempDir.close(move dir)?
+        let scope = microlytics.core.Scope { project: 1, environment: 1 }
+        let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
+        defer close_store(move store)?
+        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        defer close_cache(move cache)
+        let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus {})
+        defer microlytics.maintenance.drop_backup(move backup)
+        let admin = "admin-01234567890123456789"
+        let auth = "Authorization: Bearer $admin\r\nContent-Type: application/json\r\n"
+        provide { Api(store, cache, scope, move admin, .None, false, backup) } {
+            let router = http.compile_app()?
+            let path = "POST /v1/sql"
+            let sql = "SELECT actor, count(*) FROM events WHERE actor IN (1,2) GROUP BY actor"
+            let query = "{\"sql\":\"$sql\"}"
+            assert send(router, path, "", query)?.status == 401
+            for bad in ["{", "{}", "{\"sql\":1}", "{\"sql\":\"$sql\",\"project\":2}",
+                "{\"sql\":\"$sql\",\"sql\":\"$sql\"}", "{\"sql\":\"DELETE FROM events\"}"] {
+                assert send(router, path, auth, bad)?.status == 400
+            }
+            let events = microlytics.core.Batch { events: [
+                microlytics.core.Event { id: 1, actor: 1, session: 1, occurred_ms: 1, name: "view" },
+                microlytics.core.Event { id: 2, actor: 1, session: 1, occurred_ms: 2, name: "view" },
+                microlytics.core.Event { id: 3, actor: 1, session: 1, occurred_ms: 3, name: "purchase" },
+                microlytics.core.Event { id: 4, actor: 2, session: 2, occurred_ms: 4, name: "view" },
+                microlytics.core.Event { id: 5, actor: 3, session: 3, occurred_ms: 5, name: "purchase" }
+            ] }
+            assert send(router, "POST /v1/events", auth, std.json.encode(events))?.status == 200
+            let response = send(router, path, auth, query)?
+            assert response.status == 200
+            let .Text(body) = response.body else { fail microlytics.core.Error.Invalid }
+            let result = std.json.decode<microlytics.core.ActorResult>(body)?
+            assert result.sequence == 1 && result.groups.len() == 2
+            assert result.scanned == 5 && result.bytes_supplied > 0 && result.blocks_skipped == 0
+            assert result.groups[0].actor == 1 && result.groups[0].count == 3
+            assert result.groups[1].actor == 2 && result.groups[1].count == 1
+            let join = "SELECT a.actor, count(*) FROM events a JOIN events b ON a.actor = b.actor WHERE a.name = 'view' AND b.name = 'purchase' GROUP BY a.actor"
+            let joined = send(router, path, auth, "{\"sql\":\"$join\"}")?
+            assert joined.status == 200
+            let .Text(payload) = joined.body else { fail microlytics.core.Error.Invalid }
+            let pairs = std.json.decode<microlytics.core.ActorResult>(payload)?
+            assert pairs.sequence == 1 && pairs.groups.len() == 1
+            assert pairs.groups[0].actor == 1 && pairs.groups[0].count == 2
+        }
+    }
+}
+
 test "write token can ingest and upload but cannot read, erase or compact" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("api")?
@@ -116,7 +166,7 @@ test "write token can ingest and upload but cannot read, erase or compact" {
             assert upload.body is .Text(text) && text == "{}"
             for target in ["GET /v1/scope", "POST /v1/query", "POST /v1/timeline", "GET /v1/sessions/3",
                 "GET /v1/recordings/3/0", "DELETE /v1/recordings/3", "POST /v1/compact", "GET /v1/compaction",
-                "POST /v1/logs/query", "GET /v1/status"] {
+                "POST /v1/logs/query", "GET /v1/status", "POST /v1/sql"] {
                 assert send(router, target, write, "")?.status == 403
             }
             let read = send(router, "GET /v1/recordings/3/0", full, "")?

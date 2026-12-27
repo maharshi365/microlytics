@@ -1,0 +1,70 @@
+namespace microlytics.core
+
+test "actor SQL defaults and filtered counts" {
+    let plain = plan_actor_sql("SELECT actor, count(*) FROM events GROUP BY actor")?
+    assert plain.start_ms == 0 && plain.end_ms == std.u64.MAX
+    assert plain.name.is_none() && plain.actors.is_none() && plain.join_name.is_none()
+    assert plain.at_sequence.is_none() && !plain.full_scan
+    let q = plan_actor_sql(" \tSeLect\nactor,COUNT ( * )from events WHERE occurred_ms<999 AND name='Check Out' and actor IN(1, 2) AND occurred_ms>=3 GROUP by actor ;\r\n")?
+    assert q.start_ms == 3 && q.end_ms == 999
+    assert q.name == .Some("Check Out")
+    assert q.actors == .Some([1, 2])
+    let single = plan_actor_sql("select actor,count(*) from events where actor=1 and name='It''s café' group by actor")?
+    assert single.actors == .Some([1])
+    assert single.name == .Some("It's café")
+}
+
+test "actor SQL joins require matching time predicates" {
+    let head = "select a.actor,count(*) from events a"
+    let pair = "join events b on a.actor=b.actor where b.name='purchase' and a.name='view'"
+    let tail = "group by a.actor"
+    let q = plan_actor_sql("$head inner $pair and a.actor in (8,9) and b.occurred_ms<20 and a.occurred_ms>=5 and a.occurred_ms<20 and b.occurred_ms>=5 $tail;")?
+    assert q.name == .Some("view") && q.join_name == .Some("purchase")
+    assert q.actors == .Some([8, 9]) && q.start_ms == 5 && q.end_ms == 20
+    let unbounded = plan_actor_sql("$head $pair $tail")?
+    assert unbounded.join_name == .Some("purchase") && unbounded.end_ms == std.u64.MAX
+    for extra in ["a.occurred_ms>=0", "b.occurred_ms<20", "a.occurred_ms<20 and b.occurred_ms<21", "b.actor=3", "actor=3", "a.name='view'"] {
+        assert try { plan_actor_sql("$head $pair and $extra $tail")?; false } catch { Error.Invalid => true, _ => ? }
+    }
+}
+
+test "actor SQL rejects unsupported statements and incomplete joins" {
+    for sql in [
+        "", "delete from events", "select actor,count(actor) from events group by actor",
+        "select actor,count(*) from events group by actor; drop table events",
+        "select actor,count(*) from events group by actor;;",
+        "select actor,count(*) from events group by actor order by actor",
+        "select a.actor,count(*) from events a join events b on a.actor=b.actor where a.name='x' group by a.actor",
+        "select a.actor,count(*) from events a join events c on a.actor=c.actor where a.name='x' and c.name='y' group by a.actor",
+        "select a.actor,count(*) from events a join events b on a.actor=b.session where a.name='x' and b.name='y' group by a.actor",
+    ] {
+        assert try { plan_actor_sql(sql)?; false } catch { Error.Invalid => true, _ => ? }
+    }
+}
+
+test "actor SQL rejects malformed or repeated filters" {
+    for predicate in [
+        "actor in ()", "actor in (1,)", "actor=-1", "actor=18446744073709551616",
+        "actor=1and actor=2", "actor=1 or actor=2", "actor=1 and actor in (1)",
+        "name='x' and name='y'", "name='x' and name actor=2", "name='unterminated", "name=x", "session=1",
+        "occurred_ms>=0 and occurred_ms>=1", "occurred_ms<3 and occurred_ms<3",
+        "occurred_ms>=4 and occurred_ms<4", "occurred_ms<=4", "actor=1 and",
+    ] {
+        let sql = "select actor,count(*) from events where $predicate group by actor"
+        assert try { plan_actor_sql(sql)?; false } catch { Error.Invalid => true, _ => ? }
+    }
+}
+
+test "actor SQL limits include the boundary" {
+    let ids = "1"
+    for i in 2..=1000 { ids.push(",$i") }
+    let head = "select actor,count(*) from events where actor in"
+    let sql = "$head ($ids) group by actor"
+    let q = plan_actor_sql(sql)?
+    assert (q.actors ?? []).len() == 1000
+    assert try { plan_actor_sql("$head ($ids,1001) group by actor")?; false } catch { Error.Limit => true, _ => ? }
+    while sql.len() < 16384 { sql.push(" ") }
+    assert plan_actor_sql(sql)?.actors == q.actors
+    sql.push(" ")
+    assert try { plan_actor_sql(sql)?; false } catch { Error.Limit => true, _ => ? }
+}

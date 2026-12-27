@@ -1,0 +1,137 @@
+namespace microlytics.core
+
+priv struct SqlCursor {
+    text: str
+    pos: u64 = 0
+}
+
+priv fn SqlCursor.skip_space(mut c: SqlCursor) {
+    while c.pos < c.text.len() {
+        let b = c.text.byte(c.pos)
+        if !std.text.is_ascii_space(b) && b != 11 { break }
+        c.pos += 1
+    }
+}
+
+priv fn SqlCursor.take(mut c: SqlCursor, token: str) -> bool {
+    c.skip_space()
+    let end = c.pos + token.len()
+    if end > c.text.len() || !std.bytes.eq_ignore_ascii_case(c.text, c.pos, end, token) {
+        return false
+    }
+    if std.text.is_ascii_alpha(token.byte(0)) && end < c.text.len() &&
+        std.text.is_ascii_alnum(c.text.byte(end)) { return false }
+    c.pos = end
+    true
+}
+
+priv fn SqlCursor.expect(mut c: SqlCursor, tokens: [str]) fails { Error } {
+    for token in tokens {
+        if !c.take(token) { fail .Invalid }
+    }
+}
+
+priv fn SqlCursor.number(mut c: SqlCursor) -> u64 fails { Error } {
+    c.skip_space()
+    let start = c.pos
+    while c.pos < c.text.len() && std.text.is_ascii_digit(c.text.byte(c.pos)) {
+        c.pos += 1
+    }
+    if start == c.pos || (c.pos < c.text.len() && std.text.is_ascii_alpha(c.text.byte(c.pos))) {
+        fail .Invalid
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(c.text[start..c.pos])
+    let .Some(value) = parsed else { fail .Invalid }
+    value
+}
+
+priv fn SqlCursor.event_name(mut c: SqlCursor) -> str fails { Error } {
+    c.expect(["=", "'"])?
+    let start = c.pos
+    while c.pos < c.text.len() {
+        let byte = c.text.byte(c.pos)
+        c.pos += 1
+        if byte == 39 {
+            if c.pos < c.text.len() && c.text.byte(c.pos) == 39 {
+                c.pos += 1
+            } else {
+                let raw = c.text[start..c.pos - 1].clone()
+                return raw.replace("''", "'")
+            }
+        }
+    }
+    fail .Invalid
+}
+
+priv fn SqlCursor.actor_ids(mut c: SqlCursor) -> Vec<u64> fails { Error } {
+    if c.take("=") { return [c.number()?] }
+    c.expect(["in", "("])?
+    let ids = [c.number()?]
+    while c.take(",") {
+        if ids.len() >= 1000 { fail .Limit }
+        ids.push(c.number()?)
+    }
+    c.expect([")"])?
+    ids
+}
+
+priv struct SqlFilters {
+    name: Option<str> = .None
+    actors: Option<Vec<u64>> = .None
+    start: Option<u64> = .None
+    end: Option<u64> = .None
+}
+
+priv fn SqlCursor.predicate(mut c: SqlCursor, mut filters: SqlFilters, allow_actor: bool) fails { Error } {
+    if filters.name.is_none() && c.take("name") {
+        filters.name = .Some(c.event_name()?)
+    } else if allow_actor && filters.actors.is_none() && c.take("actor") {
+        filters.actors = .Some(c.actor_ids()?)
+    } else if c.take("occurred_ms") {
+        if filters.start.is_none() && c.take(">=") {
+            filters.start = .Some(c.number()?)
+        } else if filters.end.is_none() && c.take("<") {
+            filters.end = .Some(c.number()?)
+        } else { fail .Invalid }
+    } else { fail .Invalid }
+}
+
+pub fn plan_actor_sql(sql: str) -> ActorQuery fails { Error } {
+    if sql.len() > 16384 { fail .Limit }
+    let c = SqlCursor { text: sql.clone() }
+    c.expect(["select"])?
+    let joined = c.take("a")
+    if joined { c.expect(["."])? }
+    c.expect(["actor", ",", "count", "(", "*", ")", "from", "events"])?
+    if joined {
+        c.expect(["a"])?
+        let _ = c.take("inner")
+        c.expect(["join", "events", "b", "on", "a", ".", "actor", "=", "b", ".", "actor"])?
+    }
+    let left = SqlFilters {}
+    let right = SqlFilters {}
+    if c.take("where") {
+        loop {
+            if joined && c.take("b") {
+                c.expect(["."])?
+                c.predicate(mut right, false)?
+            } else {
+                if joined { c.expect(["a", "."])? }
+                c.predicate(mut left, true)?
+            }
+            if !c.take("and") { break }
+        }
+    }
+    if joined && (left.name.is_none() || right.name.is_none() ||
+        left.start != right.start || left.end != right.end) { fail .Invalid }
+    c.expect(["group", "by"])?
+    if joined { c.expect(["a", "."])? }
+    c.expect(["actor"])?
+    let _ = c.take(";")
+    c.skip_space()
+    if c.pos != c.text.len() { fail .Invalid }
+    let start = left.start ?? 0
+    let end = left.end ?? std.u64.MAX
+    if start >= end { fail .Invalid }
+    ActorQuery { start_ms: start, end_ms: end, name: left.name, actors: left.actors, join_name: right.name }
+}
