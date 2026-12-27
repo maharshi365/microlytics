@@ -1,0 +1,67 @@
+namespace microlytics.otlp
+
+priv fn export_records(rows: str) -> str {
+    let payload = "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":["
+    payload.push(rows)
+    payload.push("]}]}]}")
+    payload
+}
+
+test "OTLP decodes nested values and keeps resource, scope and exact time" {
+    let data = """
+    {"resourceLogs":[{"resource":{"attributes":[
+      {"key":"service.name","value":{"stringValue":"api"}},
+      {"key":"session.id","value":{"intValue":"12"}}]},
+      "scopeLogs":[{"scope":{"name":"lib","version":"1"},"logRecords":[
+        {"timeUnixNano":"1700000000000999999","severityNumber":17,"severityText":"ERROR",
+         "traceId":"0123456789ABCDEF0123456789ABCDEF","spanId":"0011223344556677",
+         "attributes":[{"key":"session.id","value":{"stringValue":"42"}}],
+         "body":{"kvlistValue":{"values":[{"key":"nested","value":{"arrayValue":{"values":[
+           {"boolValue":true},{"intValue":"-9"},{"doubleValue":1.25},{"bytesValue":"YQ=="}
+         ]}}}]}}}, {"observedTimeUnixNano":12345678}]},
+        {"logRecords":[{"attributes":[{"key":"session.id","value":{"stringValue":"guest"}}]}]}]},
+      {"scopeLogs":[{"logRecords":[{}]}]}]}
+    """
+    let batch = decode_otlp(data, 77)?
+    assert batch.logs.len() == 4
+    let first = batch.logs[0]
+    assert first.occurred_ms == 1700000000000 && first.time_unix_nano == "1700000000000999999"
+    assert first.service == "api" && first.session == .Some(42)
+    assert first.severity == 17 && first.severity_text == "ERROR"
+    assert first.trace_id == "0123456789ABCDEF0123456789ABCDEF" && first.span_id == "0011223344556677"
+    assert first.body.encode() == "{\"nested\":[true,-9,1.25,\"YQ==\"]}"
+    assert first.attributes.encode() == "{\"session.id\":\"42\"}"
+    assert first.resource.get("attributes")?.len() == 2
+    assert first.instrumentation.get("version")?.as_str() == .Some("1")
+    assert batch.logs[1].occurred_ms == 12 && batch.logs[1].session == .Some(12)
+    assert batch.logs[2].session.is_none() && batch.logs[2].instrumentation.is_null()
+    assert batch.logs[3].occurred_ms == 77 && batch.logs[3].service.is_empty()
+}
+
+test "OTLP accepts empty exports and rejects malformed containers and records" {
+    assert decode_otlp("{}", 0)?.logs.is_empty()
+    assert decode_otlp("{\"resourceLogs\":[]}", 0)?.logs.is_empty()
+    for data in ["{", "null", "[]", "{\"resourceLogs\":{}}", "{\"resourceLogs\":[false]}"] {
+        assert (try decode_otlp(data, 0)).is_err()
+    }
+    for row in [
+        "false", "{\"timeUnixNano\":\"18446744073709551616\"}", "{\"timeUnixNano\":\"1e9\"}",
+        "{\"traceId\":\"abcd\"}", "{\"spanId\":\"001122334455667g\"}", "{\"severityNumber\":25}",
+        "{\"body\":{\"intValue\":\"x\"}}", "{\"body\":{\"boolValue\":false,\"stringValue\":\"x\"}}",
+        "{\"attributes\":[{\"key\":\"a\"}]}", "{\"body\":{\"bytesValue\":\"!\"}}"
+    ] {
+        assert (try decode_otlp(export_records(row), 0)).is_err()
+    }
+}
+
+test "OTLP caps records and shared metadata expansion" {
+    let rows = "{}"
+    for _ in 1..500 { rows.push(",{}") }
+    assert decode_otlp(export_records(rows), 1)?.logs.len() == 500
+    let name = ""
+    for _ in 0..1024 { name.push("0123456789abcdef") }
+    let large = export_records(rows).replace("\"logRecords\"", "\"scope\":{\"name\":\"$name\"},\"logRecords\"")
+    assert try { decode_otlp(large, 1)?; false } catch { microlytics.core.Error.Limit => true, _ => ? }
+    rows.push(",{}")
+    assert try { decode_otlp(export_records(rows), 1)?; false } catch { microlytics.core.Error.Limit => true, _ => ? }
+}

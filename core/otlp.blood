@@ -1,0 +1,162 @@
+namespace microlytics.otlp
+
+priv fn object(v: std.json.Value) fails { microlytics.core.Error } {
+    let .Object { keys, .. } = v else { fail .Invalid }
+    if keys.len() > 64 { fail .Limit }
+    for i in 0..keys.len() {
+        for j in 0..i {
+            if keys.get(i) == keys.get(j) { fail .Invalid }
+        }
+    }
+}
+
+priv fn entries(v: std.json.Value, key: str) -> [std.json.Value] from { v } fails { microlytics.core.Error } {
+    object(v)?
+    let .Some(list) = v.get_view(key) else {
+        let .Object { values, .. } = v else { fail .Invalid }
+        return values.slice(0, 0)
+    }
+    let .List { items } = list else { fail .Invalid }
+    items.slice(0, items.len())
+}
+
+priv fn text(v: std.json.Value, key: str) -> str fails { microlytics.core.Error } {
+    let .Some(field) = v.get_view(key) else { return "" }
+    let .Some(s) = field.as_str() else { fail .Invalid }
+    s
+}
+
+priv fn identifier(v: std.json.Value, key: str, width: u64) -> str fails { microlytics.core.Error } {
+    let s = text(v, key)?
+    if s.is_empty() { return "" }
+    if s.len() != width { fail .Invalid }
+    let .Ok(bytes) = try std.enc.hex_decode_vec(s) else { fail .Invalid }
+    for b in bytes {
+        if b != 0 { return s }
+    }
+    fail .Invalid
+}
+
+priv fn nanos(v: std.json.Value, key: str) -> u64 fails { microlytics.core.Error } {
+    let .Some(field) = v.get_view(key) else { return 0 }
+    if field.as_u64() is .Some(n) { return n }
+    let .Some(s) = field.as_str_view() else { fail .Invalid }
+    if s.starts_with("+") { fail .Invalid }
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    let .Some(n) = parsed else { fail .Invalid }
+    n
+}
+
+priv fn attributes(v: std.json.Value, key: str) -> std.json.Value fails { microlytics.core.Error } {
+    let pairs = entries(v, key)?
+    if pairs.len() > 256 { fail .Limit }
+    let out = std.json.object()
+    let seen: Set<str> = Set.new()
+    for pair in pairs {
+        object(pair)?
+        let name = text(pair, "key")?
+        if name.is_empty() || !seen.insert(name.clone()) { fail .Invalid }
+        let .Some(value) = pair.get_view("value") else { fail .Invalid }
+        out.push(name, any_value(value)?)
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn any_value(v: std.json.Value) -> std.json.Value fails { microlytics.core.Error } {
+    if !v.is_object() || v.len() > 1 { fail .Invalid }
+    if v.len() == 0 { return .Null }
+    if v.get_view("stringValue") is .Some(s) && s.is_str() { return s.to_owned() }
+    if v.get_view("boolValue") is .Some(b) && b.is_bool() { return b.to_owned() }
+    if v.get_view("intValue") is .Some(i) {
+        if i.as_i64() is .Some(n) { return std.json.Value.from_i64(n) }
+        let .Some(s) = i.as_str_view() else { fail .Invalid }
+        if s.starts_with("+") { fail .Invalid }
+        let parsed: Option<i64> = try std.num.parse_i64(s)
+        let .Some(n) = parsed else { fail .Invalid }
+        return std.json.Value.from_i64(n)
+    }
+    if v.get_view("doubleValue") is .Some(d) && d.as_f64().is_some() { return d.to_owned() }
+    if v.get_view("bytesValue") is .Some(b) {
+        let .Some(s) = b.as_str_view() else { fail .Invalid }
+        let .Ok(_) = try std.enc.base64_decode_vec(s, .Standard) else { fail .Invalid }
+        return b.to_owned()
+    }
+    if v.get_view("kvlistValue") is .Some(kv) { return attributes(kv, "values")? }
+    if v.get_view("arrayValue") is .Some(array) {
+        let result: Vec<std.json.Value> = []
+        for item in entries(array, "values")? { result.push(any_value(item)?) }
+        return .List { items: result.items }
+    }
+    fail .Invalid
+}
+
+priv fn session_id(attrs: std.json.Value) -> Option<u64> {
+    let .Some(id) = attrs.get_view("session.id") else { return .None }
+    if id.as_str_view() is .Some(s) {
+        let parsed: Option<u64> = try std.num.parse_u64(s)
+        return parsed
+    }
+    id.as_u64()
+}
+
+priv fn record(v: std.json.Value, now_ms: u64) -> microlytics.core.LogRecord fails { microlytics.core.Error } {
+    let attrs = attributes(v, "attributes")?
+    let time = nanos(v, "timeUnixNano")?
+    let observed = nanos(v, "observedTimeUnixNano")?
+    let stamp = if time == 0 { observed } else { time }
+    let severity: u64 = 0
+    if v.get_view("severityNumber") is .Some(field) {
+        let .Some(n) = field.as_u64() else { fail .Invalid }
+        if n > 24 { fail .Invalid }
+        severity = n
+    }
+    let body: std.json.Value = if v.get_view("body") is .Some(b) { any_value(b)? } else { .Null }
+    microlytics.core.LogRecord {
+        occurred_ms: if stamp == 0 { now_ms } else { stamp / 1000000 },
+        time_unix_nano: if stamp == 0 { "" } else { "$stamp" },
+        severity, severity_text: text(v, "severityText")?,
+        trace_id: identifier(v, "traceId", 32)?, span_id: identifier(v, "spanId", 16)?,
+        body, session: session_id(attrs), attributes: attrs
+    }
+}
+
+pub fn decode_otlp(data: [u8], now_ms: u64) -> microlytics.core.LogBatch fails { microlytics.core.Error } {
+    if data.len() > 1048576 { fail .Limit }
+    let .Ok(root) = try std.json.decode_value_bytes(data, 32) else { fail .Invalid }
+    if root.len() > 0 && root.get_view("resourceLogs").is_none() { fail .Invalid }
+    let logs: Vec<microlytics.core.LogRecord> = []
+    let remaining: u64 = 4194304
+    for group in entries(root, "resourceLogs")? {
+        let resource = group.get("resource") ?? std.json.Value.Null
+        let service: str = ""
+        let session: Option<u64> = .None
+        if group.get_view("resource").is_some() {
+            let attrs = attributes(resource, "attributes")?
+            service = text(attrs, "service.name")?
+            session = session_id(attrs)
+        }
+        for scope in entries(group, "scopeLogs")? {
+            let instrumentation = scope.get("scope") ?? std.json.Value.Null
+            if scope.get_view("scope").is_some() {
+                let _ = attributes(instrumentation, "attributes")?
+                let _ = text(instrumentation, "name")?
+                let _ = text(instrumentation, "version")?
+            }
+            for item in entries(scope, "logRecords")? {
+                if logs.len() >= 500 { fail .Limit }
+                let log = record(item, now_ms)?
+                log.service = service.clone()
+                log.resource = resource.clone()
+                log.instrumentation = instrumentation.clone()
+                if log.session.is_none() && log.attributes.get_view("session.id").is_none() {
+                    log.session = session
+                }
+                let size = std.json.encode(log).len()
+                if size > 65536 || size > remaining { fail .Limit }
+                remaining -= size
+                logs.push(move log)
+            }
+        }
+    }
+    microlytics.core.LogBatch { logs }
+}
