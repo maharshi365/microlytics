@@ -5,15 +5,29 @@ RUN curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0
     && echo '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  blood.tar.gz' | sha256sum -c - \
     && tar xzf blood.tar.gz && rm blood.tar.gz
 WORKDIR /work
-COPY package.blood package.lock main.blood maintenance.blood maintenance_tests.blood ./
+COPY workspace.blood package.blood package.lock ./
+COPY core/package.blood ./core/
+COPY otlp/package.blood ./otlp/
+COPY remote/package.blood ./remote/
+COPY lab/package.blood ./lab/
 RUN blood pkg fetch
 COPY lab/*.blood ./lab/
 COPY core/*.blood ./core/
+COPY otlp/*.blood ./otlp/
+COPY remote/*.blood ./remote/
+COPY server/*.blood ./server/
 RUN blood --frozen check && blood --frozen test && blood --frozen build microlytics.lab.main -o /usr/local/bin/lab \
-    && blood --frozen build microlytics.archive.main -o /usr/local/bin/archive
+    && blood --frozen build microlytics.archive.main -o /usr/local/bin/archive \
+    && blood --frozen build microlytics.main -o /usr/local/bin/microlytics \
+    && blood --frozen build microlytics.sender.main -o /usr/local/bin/sender \
+    && blood --frozen build microlytics.log_parity.main -o /usr/local/bin/log-parity
 
 FROM oven/bun:1.5.0-slim
 RUN apt-get update && apt-get install -y --no-install-recommends iproute2 && rm -rf /var/lib/apt/lists/*
 COPY --from=compiler /usr/local/bin/lab /usr/local/bin/lab
 COPY --from=compiler /usr/local/bin/archive /usr/local/bin/archive
+COPY --from=compiler /usr/local/bin/microlytics /usr/local/bin/sender /usr/local/bin/
+COPY --from=compiler /usr/local/bin/log-parity /usr/local/bin/log-parity
+COPY lab/mixed.sh /usr/local/bin/mixed.sh
+RUN sed -i 's/\r$//' /usr/local/bin/mixed.sh
 ENTRYPOINT ["/usr/local/bin/lab"]

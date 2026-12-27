@@ -19,6 +19,44 @@ priv fn close_cache(move cache: std.sync.Mutex<microlytics.core.ReadView>) {
     let _ = std.sync.Mutex.into_inner(move cache)
 }
 
+test "event ingestion rejects spoofed metadata and duplicate fields before storing any event" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("event-api")?
+        defer std.r#test.TempDir.close(move dir)?
+        let scope = microlytics.core.Scope { project: 1, environment: 1 }
+        let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
+        defer close_store(move store)?
+        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        defer close_cache(move cache)
+        let token = "admin-01234567890123456789"
+        let auth = "Authorization: Bearer $token\r\n"
+        provide { Api(store, cache, scope, move token, .None, false) } {
+            let router = http.compile_app()?
+            let path = "POST /v1/events"
+            let fields = "\"actor\":2,\"session\":3,\"occurred_ms\":4,\"name\":\"click\""
+            let first = "{\"id\":1,$fields}"
+            let second = "\"id\":2,$fields"
+            for key in ["microlytics", "received_ms", "project", "environment", "ingest_delay_ms", "extra"] {
+                let envelope = "{\"events\":[$first],\"$key\":null}"
+                let spoof = "{\"events\":[$first,{$second,\"$key\":null}]}"
+                assert send(router, path, auth, envelope)?.status == 400
+                assert send(router, path, auth, spoof)?.status == 400
+            }
+            let duplicate = "{\"events\":[$first],\"events\":[$first]}"
+            assert send(router, path, auth, duplicate)?.status == 400
+            let repeated = "{\"events\":[$first,{$second,\"\\u0069d\":2}]}"
+            assert send(router, path, auth, repeated)?.status == 400
+            assert send(router, "GET /v1/sessions/3", auth, "")?.status == 404
+            let props = "{\"microlytics\":null,\"received_ms\":1,\"project\":2,\"environment\":3,\"ingest_delay_ms\":[{}]}"
+            let valid = "{\"events\":[$first,{$second,\"properties\":$props}]}"
+            let result = send(router, path, auth, valid)?
+            assert result.status == 200
+            let .Text(body) = result.body else { fail microlytics.core.Error.Invalid }
+            assert std.json.decode<microlytics.core.Receipt>(body)?.accepted == 2
+        }
+    }
+}
+
 test "write token can ingest and upload but cannot read, erase or compact" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("api")?

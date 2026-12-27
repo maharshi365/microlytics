@@ -62,13 +62,40 @@ priv fn json_export(req: http.Request) -> bool {
     true
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EventInput {
+    pub id: u64
+    pub actor: u64
+    pub session: u64
+    pub occurred_ms: u64
+    pub name: str
+    pub properties: std.json.Value = .Null
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BatchInput { pub events: Vec<EventInput> }
+
+priv fn event_batch(req: http.Request) -> microlytics.core.Batch fails { microlytics.core.Error } {
+    let .Ok(input) = try req.json<BatchInput>() else { fail .Invalid }
+    let events = Vec.with_capacity<microlytics.core.Event>(input.events.len())
+    for e in move input.events {
+        events.push(microlytics.core.Event {
+            id: e.id, actor: e.actor, session: e.session, occurred_ms: e.occurred_ms,
+            name: move e.name, properties: move e.properties
+        })
+    }
+    microlytics.core.Batch { events }
+}
+
 priv fn receive(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, req: http.Request)
     -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, microlytics.core.Error } {
     let now = std.sys.Clock.wall().ns
     if now < 0 { fail .Invalid }
     let ms = now.to_u64() / 1000000
     if req.route_id == EVENTS {
-        let .Ok(batch) = try req.json<microlytics.core.Batch>() else { fail .Invalid }
+        let batch = event_batch(req)?
         let receipt = store.with { mut db => microlytics.core.ingest(mut db, scope, batch, ms)? }
         return http.Response.json(200, receipt)
     }

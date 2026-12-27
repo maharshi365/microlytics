@@ -1,0 +1,7 @@
+Package {
+    name: "microlytics.core"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Clock, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty]
+    deps: [Dep { name: "kv", source: .Blood, caps: [.Fs] }]
+}

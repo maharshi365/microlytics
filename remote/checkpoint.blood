@@ -45,6 +45,7 @@ priv fn parse_manifest(data: [u8], scope: microlytics.core.Scope) -> Manifest fa
     move m
 }
 
+@derive(Copy)
 priv struct CheckpointCounters {
     sequence: u64 = 0
     log_sequence: u64 = 0
