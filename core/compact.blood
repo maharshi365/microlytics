@@ -1,5 +1,7 @@
 namespace microlytics.core
 
+pub const MAX_OBJECT_BYTES: u64 = 6291456
+
 // The last complete block and the deleted inputs change in one WAL frame.
 // Sequence numbers remain logical positions, independent of physical layout.
 priv const WIDTH: u64 = 64
@@ -76,7 +78,7 @@ pub struct Progress {
     pub byte_percent: f64 = 0.0
     pub max_block_bytes: u64 = MAX_LOCAL_BLOCK
     pub max_block_rows: u64 = MAX_LOCAL_ROWS
-    pub max_object_bytes: u64 = MAX_BLOCK
+    pub max_object_bytes: u64 = MAX_OBJECT_BYTES
 }
 
 priv fn percent(done: u64, all: u64) -> f64 {

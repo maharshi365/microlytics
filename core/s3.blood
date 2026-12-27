@@ -1,4 +1,4 @@
-namespace microlytics.core
+namespace microlytics.remote
 
 // Path-style S3 requests. Object keys consist only of fixed path segments,
 // decimal scope IDs and lowercase digests; no caller-supplied query strings.

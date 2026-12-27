@@ -39,7 +39,7 @@ pub struct Session {
 @derive(Copy)
 pub enum Error { Invalid, Conflict, Missing, Limit, Corrupt, Disabled, Behind }
 
-priv fn prefix(s: Scope) -> str { "v1/${s.project}/${s.environment}/" }
+pub fn prefix(s: Scope) -> str { "v1/${s.project}/${s.environment}/" }
 
 priv fn counter(mut db: kv.KvDb, key: str) -> u64 needs { std.sys.Fs } fails { kv.Error, Error } {
     let .Some(data) = db.get(key)? else { return 0 }

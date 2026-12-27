@@ -1,0 +1,78 @@
+namespace microlytics.api
+
+priv fn send(router: http.Router, target: str, headers: str, body: str) -> http.Response
+    needs { http.App } fails { microlytics.core.Error } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("$target HTTP/1.1\r\nHost: localhost\r\n$headers")
+    rx.push_str("Content-Length: ${body.len()}\r\n\r\n$body")
+    let scan: u64 = 0
+    let .Whole { req } = http.next_request(rx.view_of(), mut scan, 4096) else { fail .Invalid }
+    let request = http.Request.from_wire(req, move rx)
+    http.dispatch(router, mut request)
+}
+
+priv fn close_store(move store: std.sync.Mutex<kv.KvDb>) needs { std.sys.Fs } fails { kv.Error } {
+    kv.KvDb.close(std.sync.Mutex.into_inner(move store))?
+}
+
+priv fn close_cache(move cache: std.sync.Mutex<microlytics.core.ReadView>) {
+    let _ = std.sync.Mutex.into_inner(move cache)
+}
+
+test "write token can ingest and upload but cannot read, erase or compact" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api")?
+        defer std.r#test.TempDir.close(move dir)?
+        let scope = microlytics.core.Scope { project: 1, environment: 1 }
+        let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
+        defer close_store(move store)?
+        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        defer close_cache(move cache)
+        let admin = "admin-01234567890123456789"
+        let writer = "write-01234567890123456789"
+        let full = "Authorization: Bearer $admin\r\n"
+        let write = "Authorization: Bearer $writer\r\n"
+        provide { Api(store, cache, scope, admin.clone(), .Some(writer.clone()), true) } {
+            let router = http.compile_app()?
+            assert send(router, "POST /v1/events", "", "{}")?.status == 401
+            assert send(router, "GET /v1/scope", "Authorization: Bearer invalid\r\n", "")?.status == 401
+            let event = microlytics.core.Event { id: 1, actor: 2, session: 3, occurred_ms: 4, name: "click" }
+            let data = std.json.encode(microlytics.core.Batch { events: [event] })
+            assert send(router, "POST /v1/events", write, data)?.status == 200
+            let upload = send(router, "PUT /v1/recordings/3/0", write, "chunk")?
+            assert upload.status == 200
+            assert upload.body is .Text(text) && text == "{}"
+            for target in ["GET /v1/scope", "POST /v1/query", "POST /v1/timeline", "GET /v1/sessions/3",
+                "GET /v1/recordings/3/0", "DELETE /v1/recordings/3", "POST /v1/compact", "GET /v1/compaction",
+                "POST /v1/logs/query"] {
+                assert send(router, target, write, "")?.status == 403
+            }
+            let read = send(router, "GET /v1/recordings/3/0", full, "")?
+            assert read.status == 200 && read.body is .Bytes(bytes) && bytes == std.bytes.of_str("chunk")
+            let state = send(router, "PUT /v1/recordings/3/0", full, "chunk")?
+            assert state.body is .Text(json) && json.contains("recording_bytes")
+            let logs = std.json.encode(microlytics.core.LogBatch { logs: [microlytics.core.LogRecord { occurred_ms: 5 }] })
+            assert send(router, "POST /v1/logs/batch", write, logs)?.status == 200
+            let otlp = "${write}Content-Type: application/json\r\n"
+            assert send(router, "POST /v1/logs", otlp, "{}")?.status == 200
+            let keyed = "${otlp}Idempotency-Key: no-time\r\n"
+            let export = "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{}]}]}]}"
+            for i in 0..2 {
+                let result = send(router, "POST /v1/logs", keyed, export)?
+                assert result.status == 200 && result.body is .Text(acknowledged) && acknowledged == "{}"
+            }
+            let query = std.json.encode(microlytics.core.LogQuery { start_ms: 0, end_ms: 1 })
+            let response = send(router, "POST /v1/logs/query", full, query)?
+            let .Text(answer) = response.body else { fail microlytics.core.Error.Invalid }
+            assert std.json.decode<microlytics.core.LogResult>(answer)?.matched == 1
+            let bad = send(router, "POST /v1/logs", write, "{}")?
+            assert bad.status == 415 && bad.body is .Text(error) && error.contains("message")
+            assert send(router, "POST /v1/logs", "${otlp}Content-Encoding: gzip\r\n", "{}")?.status == 415
+        }
+        provide { Api(store, cache, scope, move admin, .None, true) } {
+            let router = http.compile_app()?
+            assert send(router, "PUT /v1/recordings/3/0", write, "chunk")?.status == 401
+            assert send(router, "GET /v1/sessions/3", full, "")?.status == 200
+        }
+    }
+}

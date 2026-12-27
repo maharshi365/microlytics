@@ -1,93 +1,175 @@
-namespace microlytics.core
+namespace microlytics.api
 
-priv fn param(req: http.Request, i: u64) -> u64 fails { Error } {
+priv const EVENTS: u32 = 1
+priv const UPLOAD: u32 = 5
+priv const OTLP: u32 = 10
+priv const LOG_BATCH: u32 = 11
+priv const LOG_QUERY: u32 = 12
+
+@derive(std.Json)
+priv struct Status { pub code: u64, pub message: str }
+
+priv fn problem(route: u32, status: u16, code: str, message: str) -> http.Response {
+    if route != OTLP { return http.Response.error_json(status, code, message) }
+    let rpc: u64 = match status {
+        401 => 16
+        403 => 7
+        404 => 5
+        409 => 6
+        413 => 8
+        500 => 13
+        503 => 14
+        _ => 3
+    }
+    http.Response.json(status, Status { code: rpc, message: message.clone() })
+}
+
+priv fn ack() -> http.Response {
+    http.Response { status: 200, content_type: "application/json", headers: "", body: .Text("{}") }
+}
+
+priv fn can_write(route: u32) -> bool {
+    route == EVENTS || route == UPLOAD || route == OTLP || route == LOG_BATCH
+}
+
+priv fn matches(header: Option<str>, token: str) -> bool {
+    let .Some(value) = header else { return false }
+    value.starts_with("Bearer ") && std.crypto.ct_eq(value[7..value.len()], token)
+}
+
+priv fn param(req: http.Request, i: u64) -> u64 fails { microlytics.core.Error } {
     let .Some(text) = req.param(i) else { fail .Invalid }
     let parsed: Option<u64> = try std.num.parse_u64(text)
     let .Some(id) = parsed else { fail .Invalid }
     id
 }
 
-priv fn dispatch(mut db: kv.KvDb, s: Scope, req: http.Request, recordings: bool) -> http.Response
-    needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, Error } {
-    if req.route_id == 0 { return http.Response.json(200, s) }
-    if req.route_id == 8 { return http.Response.json(200, compact(mut db, s, 1)?) }
-    if req.route_id == 9 { return http.Response.json(200, progress(mut db, s)?) }
-    if req.route_id == 1 {
-        let .Ok(batch) = try req.json<Batch>() else { fail .Invalid }
-        let now = std.sys.Clock.wall().ns
-        if now < 0 { fail .Invalid }
-        return http.Response.json(200, ingest(mut db, s, batch, now.to_u64() / 1000000)?)
-    }
-    if req.route_id == 3 {
-        let .Ok(page) = try req.json<Page>() else { fail .Invalid }
-        return http.Response.json(200, timeline(mut db, s, page)?)
-    }
-    let id = param(req, 0)?
-    if req.route_id == 4 { return http.Response.json(200, session(mut db, s, id)?) }
-    if req.route_id == 7 { return http.Response.json(200, erase_recording(mut db, s, id)?) }
-    if !recordings { fail .Disabled }
-    let index = param(req, 1)?
-    if req.route_id == 5 {
-        return http.Response.json(200, append_chunk(mut db, s, id, index, req.body_bytes())?)
-    }
-    http.Response.bytes(200, chunk(mut db, s, id, index)?)
-}
-
-priv fn run_query(store: std.sync.Mutex<kv.KvDb>, mut reader: ReadView, q: Query) -> Counts
-    needs { std.sys.Fs } fails { kv.Error, Error } {
-    let ready = store.with { mut db => refresh(mut db, mut reader)? }
-    if ready { read(reader, q)? } else {
-        store.with { mut db => query(mut db, reader.scope, q)? }
+priv fn run_query(store: std.sync.Mutex<kv.KvDb>, mut reader: microlytics.core.ReadView,
+    scope: microlytics.core.Scope, q: microlytics.core.Query) -> microlytics.core.Counts
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    let ready = store.with { mut db => microlytics.core.refresh(mut db, mut reader)? }
+    if ready { microlytics.core.read(reader, q)? } else {
+        store.with { mut db => microlytics.core.query(mut db, scope, q)? }
     }
 }
 
-priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<ReadView>,
-    scope: Scope, req: http.Request, recordings: bool) -> http.Response
-    needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, Error } {
-    if req.route_id == 2 {
-        let .Ok(q) = try req.json<Query>() else { fail Error.Invalid }
-        let counts = view_cache.with { mut reader => run_query(store, mut reader, q)? }
+priv fn json_export(req: http.Request) -> bool {
+    let .Some(media) = req.header("content-type") else { return false }
+    if !media.split(";")[0].trim().eq_ignore_ascii_case("application/json") { return false }
+    if req.header("content-encoding") is .Some(encoding) {
+        return encoding.eq_ignore_ascii_case("identity")
+    }
+    true
+}
+
+priv fn receive(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, req: http.Request)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, microlytics.core.Error } {
+    let now = std.sys.Clock.wall().ns
+    if now < 0 { fail .Invalid }
+    let ms = now.to_u64() / 1000000
+    if req.route_id == EVENTS {
+        let .Ok(batch) = try req.json<microlytics.core.Batch>() else { fail .Invalid }
+        let receipt = store.with { mut db => microlytics.core.ingest(mut db, scope, batch, ms)? }
+        return http.Response.json(200, receipt)
+    }
+    let key = req.header("idempotency-key")
+    let batch = if req.route_id == OTLP {
+        if !json_export(req) { return problem(OTLP, 415, "format", "Expected uncompressed application/json") }
+        // A keyed retry must decode to the same records even when timestamps are absent.
+        let fallback = if key.is_some() { 0 } else { ms }
+        let export = microlytics.otlp.decode_otlp(req.body_bytes(), fallback)?
+        if export.logs.is_empty() { return ack() }
+        move export
+    } else {
+        let .Ok(native) = try req.json<microlytics.core.LogBatch>() else { fail .Invalid }
+        move native
+    }
+    let receipt = store.with { mut db => microlytics.core.ingest_logs(mut db, scope, batch, key, ms)? }
+    if req.route_id == OTLP { ack() } else { http.Response.json(200, receipt) }
+}
+
+priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<microlytics.core.ReadView>,
+    scope: microlytics.core.Scope, req: http.Request, recordings: bool, admin: bool) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, microlytics.core.Error } {
+    let route = req.route_id
+    if route == EVENTS || route == OTLP || route == LOG_BATCH { return receive(store, scope, req)? }
+    if route == 0 { return http.Response.json(200, scope) }
+    if route == 2 {
+        let .Ok(q) = try req.json<microlytics.core.Query>() else { fail .Invalid }
+        let counts = view_cache.with { mut reader => run_query(store, mut reader, scope, q)? }
         return http.Response.json(200, counts)
     }
-    store.with { mut db => dispatch(mut db, scope, req, recordings)? }
+    if route == LOG_QUERY {
+        let .Ok(q) = try req.json<microlytics.core.LogQuery>() else { fail .Invalid }
+        let result = store.with { mut db => microlytics.core.query_logs(mut db, scope, q)? }
+        return http.Response.json(200, result)
+    }
+    if route == 3 {
+        let .Ok(page) = try req.json<microlytics.core.Page>() else { fail .Invalid }
+        let result = store.with { mut db => microlytics.core.timeline(mut db, scope, page)? }
+        return http.Response.json(200, result)
+    }
+    store.with { mut db =>
+        if route == 8 { return http.Response.json(200, microlytics.core.compact(mut db, scope, 1)?) }
+        if route == 9 { return http.Response.json(200, microlytics.core.progress(mut db, scope)?) }
+        let id = param(req, 0)?
+        if route == 4 { return http.Response.json(200, microlytics.core.session(mut db, scope, id)?) }
+        if route == 7 { return http.Response.json(200, microlytics.core.erase_recording(mut db, scope, id)?) }
+        if !recordings { fail microlytics.core.Error.Disabled }
+        let index = param(req, 1)?
+        if route == UPLOAD {
+            let state = microlytics.core.append_chunk(mut db, scope, id, index, req.body_bytes())?
+            if !admin { return ack() }
+            return http.Response.json(200, state)
+        }
+        http.Response.bytes(200, microlytics.core.chunk(mut db, scope, id, index)?)
+    }
 }
 
-pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mutex<ReadView>,
-    scope: Scope, move token: str, recordings: bool):
+pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mutex<microlytics.core.ReadView>,
+    scope: microlytics.core.Scope, move token: str, move write_token: Option<str>, recordings: bool):
     http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/v1/scope", 0)?
-        b.add(.Post, "/v1/events", 1)?
+        b.add(.Post, "/v1/events", EVENTS)?
         b.add(.Post, "/v1/query", 2)?
         b.add(.Post, "/v1/timeline", 3)?
         b.add(.Get, "/v1/sessions/{id}", 4)?
-        b.add(.Put, "/v1/recordings/{id}/{chunk}", 5)?
+        b.add(.Put, "/v1/recordings/{id}/{chunk}", UPLOAD)?
         b.add(.Get, "/v1/recordings/{id}/{chunk}", 6)?
         b.add(.Delete, "/v1/recordings/{id}", 7)?
         b.add(.Post, "/v1/compact", 8)?
         b.add(.Get, "/v1/compaction", 9)?
+        b.add(.Post, "/v1/logs", OTLP)?
+        b.add(.Post, "/v1/logs/batch", LOG_BATCH)?
+        b.add(.Post, "/v1/logs/query", LOG_QUERY)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if req.header("authorization") != .Some("Bearer $token") {
-            return http.Response.error_json(401, "unauthorized", "Bearer token required")
+        let route = req.route_id
+        let header = req.header("authorization")
+        let admin = matches(header, token)
+        if !admin {
+            let writer = if write_token is .Some(value) { matches(header, value) } else { false }
+            if !writer { return problem(route, 401, "unauthorized", "Bearer token required") }
+            if !can_write(route) { return problem(route, 403, "forbidden", "Admin token required") }
         }
         if http.unmatched_response(req) is .Some(answer) { return answer }
         try {
-            respond(store, view_cache, scope, req, recordings)?
+            respond(store, view_cache, scope, req, recordings, admin)?
         } catch {
-            Error.Invalid => http.Response.error_json(400, "invalid", "Invalid request")
-            Error.Conflict => http.Response.error_json(409, "conflict", "Conflicting ID, cursor or chunk")
-            Error.Missing => http.Response.error_json(404, "missing", "Resource not found")
-            Error.Limit => http.Response.error_json(413, "limit", "Request or scan budget exceeded")
-            Error.Disabled => http.Response.error_json(403, "disabled", "Recording is disabled or erased")
-            Error.Behind => http.Response.error_json(503, "behind", "Requested sequence is unavailable")
-            Error.Corrupt => http.Response.error_json(500, "corrupt", "Inconsistent stored data")
-            kv.Error.CommitUnknown => http.Response.error_json(503, "unknown", "Retry with unchanged IDs after recovery")
-            kv.Error.Corrupt => http.Response.error_json(500, "corrupt", "Storage integrity check failed")
+            microlytics.core.Error.Invalid => problem(route, 400, "invalid", "Invalid request")
+            microlytics.core.Error.Conflict => problem(route, 409, "conflict", "Conflicting ID, key, cursor or chunk")
+            microlytics.core.Error.Missing => problem(route, 404, "missing", "Resource not found")
+            microlytics.core.Error.Limit => problem(route, 413, "limit", "Request or scan budget exceeded")
+            microlytics.core.Error.Disabled => problem(route, 403, "disabled", "Recording is disabled or erased")
+            microlytics.core.Error.Behind => problem(route, 503, "behind", "Requested sequence is unavailable")
+            microlytics.core.Error.Corrupt => problem(route, 500, "corrupt", "Inconsistent stored data")
+            kv.Error.CommitUnknown => problem(route, 503, "unknown", "Retry with unchanged IDs after recovery")
+            kv.Error.Corrupt => problem(route, 500, "corrupt", "Storage integrity check failed")
             _ => {
                 std.sys.Stdio.eprintln("microlytics: storage unavailable")
-                http.Response.error_json(503, "storage", "Storage unavailable")
+                problem(route, 503, "storage", "Storage unavailable")
             }
         }
     }

@@ -1,4 +1,6 @@
-namespace microlytics.core
+namespace microlytics.remote
+
+priv fn prefix(s: microlytics.core.Scope) -> str { microlytics.core.prefix(s) }
 
 priv fn test_bucket() -> Bucket {
     Bucket { host: "checkpoint.invalid", bucket: "tests", aws_region: "us-east-1",
@@ -12,7 +14,7 @@ priv fn checkpoint_row(mut page: std.bytes.Bytes, key: str, value: [u8]) {
     page.push_bytes(value)
 }
 
-priv fn checkpoint_sequence(s: Scope) -> Vec<u8> {
+priv fn checkpoint_sequence(s: microlytics.core.Scope) -> Vec<u8> {
     let value = std.bytes.Bytes.new()
     value.push_u64_le(1)
     let page = std.bytes.Bytes.new()
@@ -20,8 +22,8 @@ priv fn checkpoint_sequence(s: Scope) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move page)
 }
 
-priv fn checkpoint_head(s: Scope, pages: [Vec<u8>]) -> str {
-    let manifest = Manifest { scope: s, sequence: 1 }
+priv fn checkpoint_head(s: microlytics.core.Scope, pages: [Vec<u8>]) -> str {
+    let manifest = Manifest { scope: s, sequence: 1, log_sequence: 0 }
     for page in pages {
         manifest.blocks.push(digest(page))
         manifest.bytes += page.len()
@@ -29,7 +31,7 @@ priv fn checkpoint_head(s: Scope, pages: [Vec<u8>]) -> str {
     std.json.encode(manifest)
 }
 
-priv fn checkpoint_head_route(s: Scope, body: str)
+priv fn checkpoint_head_route(s: microlytics.core.Scope, body: str)
     needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
     let headers = http.ClientHeaders.new()
     headers.set("etag", "\"generation\"")?
@@ -50,7 +52,7 @@ test "checkpoint restore missing or damaged later page leaves no data or marker"
         defer std.r#test.TempDir.close(move dir)?
         let db = kv.KvDb.open(dir.path())?
         defer kv.KvDb.close(move db)?
-        let s = Scope { project: 41, environment: 2 }
+        let s = microlytics.core.Scope { project: 41, environment: 2 }
         let first = checkpoint_sequence(s)
         let page = std.bytes.Bytes.new()
         checkpoint_row(mut page, "${prefix(s)}e/1", "payload")
@@ -79,8 +81,8 @@ test "checkpoint restore rejects cross scope manifest and binary row atomically"
         defer std.r#test.TempDir.close(move dir)?
         let db = kv.KvDb.open(dir.path())?
         defer kv.KvDb.close(move db)?
-        let s = Scope { project: 42, environment: 2 }
-        let other = Scope { project: 42, environment: 3 }
+        let s = microlytics.core.Scope { project: 42, environment: 2 }
+        let other = microlytics.core.Scope { project: 42, environment: 3 }
         let first = checkpoint_sequence(s)
         let page = std.bytes.Bytes.new()
         checkpoint_row(mut page, "${prefix(other)}e/1", "injected")
@@ -107,7 +109,7 @@ test "checkpoint failed upload or conditional publication never records success 
         defer std.r#test.TempDir.close(move dir)?
         let db = kv.KvDb.open(dir.path())?
         defer kv.KvDb.close(move db)?
-        let s = Scope { project: 43, environment: 2 }
+        let s = microlytics.core.Scope { project: 43, environment: 2 }
         let value = std.bytes.Bytes.new()
         value.push_u64_le(1)
         let writes = kv.WriteBatch.new()
@@ -133,7 +135,8 @@ test "checkpoint failed upload or conditional publication never records success 
                         catch { Remote.Transport => true, _ => ? }
                 }
                 assert db.get(catalog(test_bucket(), s))?.is_none()
-                assert counter(mut db, "${prefix(s)}sequence")? == 1
+                let .Some(stored) = db.get("${prefix(s)}sequence")? else { fail microlytics.core.Error.Missing }
+                assert same(stored, value.view_of())
                 let requests = http.ClientStubCtrl.requests()
                 let published = false
                 for req in requests {
@@ -163,7 +166,7 @@ test "checkpoint identical remote manifest repairs lost local marker without upl
         defer std.r#test.TempDir.close(move dir)?
         let db = kv.KvDb.open(dir.path())?
         defer kv.KvDb.close(move db)?
-        let s = Scope { project: 44, environment: 2 }
+        let s = microlytics.core.Scope { project: 44, environment: 2 }
         let value = std.bytes.Bytes.new()
         value.push_u64_le(1)
         let writes = kv.WriteBatch.new()
@@ -183,21 +186,21 @@ test "checkpoint identical remote manifest repairs lost local marker without upl
     }
 }
 
-test "checkpoint binary decoder rejects truncated lengths wrong sequence and duplicate sequence" {
-    let s = Scope { project: 45, environment: 2 }
+test "checkpoint binary decoder rejects truncated lengths and duplicate sequence" {
+    let s = microlytics.core.Scope { project: 45, environment: 2 }
     let page = checkpoint_sequence(s)
     for length in 1..page.len() {
         let writes = kv.WriteBatch.new()
-        assert try { unpack(mut writes, page[0..length], prefix(s), 1)?; false }
+        let counters = CheckpointCounters {}
+        assert try { unpack(mut writes, page[0..length], prefix(s), mut counters)?; false }
             catch { Remote.Damaged => true, _ => ? }
     }
     let writes = kv.WriteBatch.new()
-    assert try { unpack(mut writes, page, prefix(s), 2)?; false }
-        catch { Remote.Damaged => true, _ => ? }
+    let counters = CheckpointCounters {}
     let duplicate = std.bytes.Bytes.new()
     duplicate.push_bytes(page)
     duplicate.push_bytes(page)
-    assert try { unpack(mut writes, duplicate.view_of(), prefix(s), 1)?; false }
+    assert try { unpack(mut writes, duplicate.view_of(), prefix(s), mut counters)?; false }
         catch { Remote.Damaged => true, _ => ? }
 }
 
@@ -207,14 +210,14 @@ test "checkpoint restore rejects missing duplicate or mismatched sequence and by
         defer std.r#test.TempDir.close(move dir)?
         let db = kv.KvDb.open(dir.path())?
         defer kv.KvDb.close(move db)?
-        let s = Scope { project: 46, environment: 2 }
+        let s = microlytics.core.Scope { project: 46, environment: 2 }
         for mode in 0..5 {
             provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
                 let page = std.bytes.Bytes.new()
                 checkpoint_row(mut page, "${prefix(s)}e/1", "payload")
                 if mode != 0 { page.push_bytes(checkpoint_sequence(s)) }
                 let manifest = Manifest { scope: s, sequence: if mode == 2 { 2 } else { 1 },
-                    bytes: page.len(), blocks: [digest(page.view_of())] }
+                    log_sequence: 0, bytes: page.len(), blocks: [digest(page.view_of())] }
                 if mode == 1 {
                     manifest.blocks.push(digest(page.view_of()))
                     manifest.bytes *= 2
@@ -233,13 +236,126 @@ test "checkpoint restore rejects missing duplicate or mismatched sequence and by
     }
 }
 
+test "checkpoint restores keyed logs with and without events" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint-logs")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open("${dir.path()}/source")?
+        defer kv.KvDb.close(move db)?
+        let copy = kv.KvDb.open("${dir.path()}/copy")?
+        defer kv.KvDb.close(move copy)?
+        for events in 0..2 {
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                let s = microlytics.core.Scope { project: 50, environment: events + 1 }
+                let batch = microlytics.core.LogBatch { logs: [
+                    microlytics.core.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") },
+                ] }
+                microlytics.core.ingest_logs(mut db, s, batch, .Some("first"), 11)?
+                microlytics.core.ingest_logs(mut db, s, batch, .Some("second"), 12)?
+                if events == 1 {
+                    let row = microlytics.core.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
+                    microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 13)?
+                }
+                http.ClientStubCtrl.on_get("/tests/${prefix(s)}latest", 404, "")
+                http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
+                let saved = checkpoint(mut db, s, test_bucket())?
+                assert saved.sequence == events && saved.log_sequence == 2
+                http.ClientStubCtrl.clear_routes()
+                for req in http.ClientStubCtrl.requests() {
+                    if req.body is .Bytes(data) {
+                        if req.url.ends_with("/latest") {
+                            checkpoint_head_route(s, std.text.from_utf8_slice(data)?)?
+                        } else {
+                            http.ClientStubCtrl.on_bytes(.Get,
+                                .Exact { path: "/tests/${prefix(s)}blocks/${digest(data)}" }, 200, data.clone())
+                        }
+                    }
+                }
+                let restored = restore(mut copy, s, test_bucket())?
+                assert restored.sequence == events && restored.log_sequence == 2
+                assert restored.generation == saved.generation
+                let retry = microlytics.core.ingest_logs(mut copy, s, batch, .Some("first"), 14)?
+                assert retry.sequence == 1 && retry.accepted == 0 && retry.duplicates == 1
+                let result = microlytics.core.query_logs(mut copy, s, microlytics.core.LogQuery { start_ms: 0, end_ms: 20 })?
+                assert result.matched == 2 && result.logs.len() == 2 && result.logs[0].body == .Str("ok")
+                assert microlytics.core.query(mut copy, s, microlytics.core.Query { start_ms: 0, end_ms: 20 })?.events == events
+                assert microlytics.core.ingest_logs(mut copy, s, batch, .Some("third"), 15)?.sequence == 3
+            }
+        }
+    }
+}
+
+test "checkpoint rejects orphaned rows and log sequence rollback before upload" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint-log-stale")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 51, environment: 1 }
+        let rows = kv.WriteBatch.new()
+        rows.put("${prefix(s)}l/data", "log")
+        db.write_batch(rows)?
+        assert try { checkpoint(mut db, s, test_bucket())?; false }
+            catch { microlytics.core.Error.Corrupt => true, _ => ? }
+        let old = Manifest { scope: s, sequence: 0, log_sequence: 2, blocks: [digest("page")], bytes: 4 }
+        let head = std.json.encode(old)
+        checkpoint_head_route(s, head)?
+        let value = std.bytes.Bytes.new()
+        value.push_u64_le(1)
+        let writes = kv.WriteBatch.new()
+        writes.put("${prefix(s)}l/sequence", value.view_of())
+        writes.put(catalog(test_bucket(), s), digest(head))
+        db.write_batch(writes)?
+        assert try { checkpoint(mut db, s, test_bucket())?; false }
+            catch { Remote.Stale => true, _ => ? }
+        for req in http.ClientStubCtrl.requests() { assert req.method != .Put }
+    }
+}
+
+test "checkpoint restore validates independent counters before committing either family" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint-log-damage")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 49, environment: 2 }
+        for mode in 0..7 {
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                let page = std.bytes.Bytes.new()
+                checkpoint_row(mut page, "${prefix(s)}l/data", "log")
+                if mode != 4 { checkpoint_row(mut page, "${prefix(s)}e/1", "event") }
+                if mode != 4 && mode != 6 { page.push_bytes(checkpoint_sequence(s)) }
+                let value = std.bytes.Bytes.new()
+                if mode != 3 { value.push_u64_le(if mode == 2 { 0 } else { 2 }) }
+                if mode != 0 && mode != 5 {
+                    checkpoint_row(mut page, "${prefix(s)}l/sequence", value.view_of())
+                }
+                let key = digest(page.view_of())
+                let m = Manifest { scope: s, sequence: if mode == 4 || mode == 6 { 0 } else { 1 },
+                    log_sequence: if mode == 1 { 1 } else if mode == 5 { 0 } else { 2 },
+                    bytes: page.len(), blocks: [key.clone()] }
+                if mode == 4 {
+                    m.blocks.push(key.clone())
+                    m.bytes *= 2
+                }
+                checkpoint_head_route(s, std.json.encode(m))?
+                http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/tests/${prefix(s)}blocks/$key" },
+                    200, std.bytes.Bytes.into_vec(move page))
+                assert try { restore(mut db, s, test_bucket())?; false }
+                    catch { Remote.Damaged => true, _ => ? }
+                checkpoint_empty(db)?
+            }
+        }
+    }
+}
+
 test "checkpoint existing generation conditional conflict preserves prior marker" {
     provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("checkpoint-cas")?
         defer std.r#test.TempDir.close(move dir)?
         let db = kv.KvDb.open(dir.path())?
         defer kv.KvDb.close(move db)?
-        let s = Scope { project: 47, environment: 2 }
+        let s = microlytics.core.Scope { project: 47, environment: 2 }
         let page = checkpoint_sequence(s)
         let head = checkpoint_head(s, [page.clone()])
         let value = std.bytes.Bytes.new()

@@ -1,16 +1,18 @@
-namespace microlytics.core
+namespace microlytics.remote
 
 // The local database is exclusively owned throughout this offline operation.
 // Keep the manifest small enough for one conditional PUT. Limit the first
 // restore implementation to one bounded, atomic KV transaction.
 priv const MAX_CHECKPOINT: u64 = 134217728
-priv const MAX_BLOCK: u64 = 6291456
+
+priv fn same(a: [u8], b: [u8]) -> bool { a == b }
 
 @derive(std.Json)
 priv struct Manifest {
     version: u64 = 1
-    scope: Scope
+    scope: microlytics.core.Scope
     sequence: u64
+    log_sequence: u64
     bytes: u64 = 0
     blocks: Vec<str> = []
 }
@@ -18,21 +20,22 @@ priv struct Manifest {
 @derive(std.Json)
 pub struct Checkpoint {
     pub sequence: u64
+    pub log_sequence: u64
     pub bytes: u64
     pub blocks: u64
     pub uploaded: u64
     pub generation: str
 }
 
-priv fn catalog(b: Bucket, s: Scope) -> str {
-    "checkpoints/${b.host}/${b.bucket}/${prefix(s)}"
+priv fn catalog(b: Bucket, s: microlytics.core.Scope) -> str {
+    "checkpoints/${b.host}/${b.bucket}/${microlytics.core.prefix(s)}"
 }
 
-priv fn parse_manifest(data: [u8], scope: Scope) -> Manifest fails { Remote } {
+priv fn parse_manifest(data: [u8], scope: microlytics.core.Scope) -> Manifest fails { Remote } {
     let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .Damaged }
     let .Ok(m) = try std.json.decode<Manifest>(text) else { fail .Damaged }
     if m.version != 1 || m.scope != scope || m.bytes > MAX_CHECKPOINT || m.blocks.is_empty() ||
-        m.blocks.len() > 1024 || m.sequence == 0 { fail .Damaged }
+        m.blocks.len() > 1024 || (m.sequence == 0 && m.log_sequence == 0) { fail .Damaged }
     for key in m.blocks {
         if key.len() != 64 { fail .Damaged }
         for c in key.chars() {
@@ -42,22 +45,57 @@ priv fn parse_manifest(data: [u8], scope: Scope) -> Manifest fails { Remote } {
     move m
 }
 
+priv struct CheckpointCounters {
+    sequence: u64 = 0
+    log_sequence: u64 = 0
+    events: bool = false
+    logs: bool = false
+}
+
+priv fn observe_counter(mut c: CheckpointCounters, suffix: [u8], value: [u8]) -> bool {
+    if suffix.len() >= 2 && same(suffix[0..2], "l/") {
+        c.logs = true
+        if same(suffix, "l/sequence") {
+            if c.log_sequence != 0 || value.len() != 8 { return false }
+            c.log_sequence = std.bytes.load_u64_le(value, 0)
+            return c.log_sequence != 0
+        }
+    } else {
+        c.events = true
+        if same(suffix, "sequence") {
+            if c.sequence != 0 || value.len() != 8 { return false }
+            c.sequence = std.bytes.load_u64_le(value, 0)
+            return c.sequence != 0
+        }
+    }
+    true
+}
+
+priv fn missing_counter(c: CheckpointCounters) -> bool {
+    (c.events && c.sequence == 0) || (c.logs && c.log_sequence == 0)
+}
+
 // Start a fresh block at each key family boundary. In particular, updating
 // replay metadata should not force another upload of all event properties.
-priv fn blocks(db: kv.KvDb, root: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { kv.Error, Remote } {
+priv fn blocks(db: kv.KvDb, root: str, mut counters: CheckpointCounters) -> Vec<Vec<u8>>
+    needs { std.sys.Fs } fails { kv.Error, Remote, microlytics.core.Error } {
     let pages: Vec<Vec<u8>> = []
     let page = std.bytes.Bytes.new()
     let family: u8 = 0
     let total: u64 = 0
     let oversized = false
+    let invalid = false
     db.scan_prefix_each_while(root) { key, value =>
         let length = 8 + key.len() + value.len()
         total += length
-        if length > MAX_BLOCK || total > MAX_CHECKPOINT || key.len() <= root.len() {
+        if length > microlytics.core.MAX_OBJECT_BYTES || total > MAX_CHECKPOINT || key.len() <= root.len() {
             oversized = true
             false
+        } else if !observe_counter(mut counters, key[root.len()..key.len()], value) {
+            invalid = true
+            false
         } else {
-            if page.len() > 0 && (family != key[root.len()] || page.len() + length > MAX_BLOCK) {
+            if page.len() > 0 && (family != key[root.len()] || page.len() + length > microlytics.core.MAX_OBJECT_BYTES) {
                 let finished = std.mem.replace(mut page, std.bytes.Bytes.new())
                 pages.push(std.bytes.Bytes.into_vec(move finished))
             }
@@ -70,6 +108,7 @@ priv fn blocks(db: kv.KvDb, root: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fail
         }
     }?
     if oversized { fail .TooLarge }
+    if invalid || missing_counter(counters) { fail microlytics.core.Error.Corrupt }
     if page.len() > 0 { pages.push(std.bytes.Bytes.into_vec(move page)) }
     move pages
 }
@@ -87,23 +126,25 @@ priv fn publish_block(b: Bucket, path: str, move page: Vec<u8>, key: str)
     }
 }
 
-pub fn checkpoint(mut db: kv.KvDb, s: Scope, b: Bucket) -> Checkpoint
-    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Remote, kv.Error, Error } {
-    let root = prefix(s)
-    let sequence = counter(mut db, "${root}sequence")?
-    if sequence == 0 { fail .Empty }
+pub fn checkpoint(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Checkpoint
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Remote, kv.Error, microlytics.core.Error } {
+    let root = microlytics.core.prefix(s)
+    let counters = CheckpointCounters {}
+    let pages = blocks(db, root, mut counters)?
+    if pages.is_empty() { fail .Empty }
+    let sequence = counters.sequence
+    let log_sequence = counters.log_sequence
     let head = "${root}latest"
     let remote = request(b, head, .None, .None)?
     let previous = db.get(catalog(b, s))?
-    let old = Manifest { scope: s, sequence: 0 }
+    let old = Manifest { scope: s, sequence: 0, log_sequence: 0 }
     let condition = "*"
     if remote.status == 200 {
         old = parse_manifest(remote.body, s)?
         let .Some(tag) = remote.headers.get("etag") else { fail .Rejected }
         condition = tag
     }
-    let pages = blocks(db, root)?
-    let m = Manifest { scope: s, sequence }
+    let m = Manifest { scope: s, sequence, log_sequence }
     for page in pages {
         m.blocks.push(digest(page))
         m.bytes += page.len()
@@ -116,7 +157,7 @@ pub fn checkpoint(mut db: kv.KvDb, s: Scope, b: Bucket) -> Checkpoint
     let unchanged = remote.status == 200 && remote.body == body
     if remote.status == 200 && !unchanged {
         let .Some(prior) = previous else { fail .Stale }
-        if !same(prior, digest(remote.body)) || old.sequence > sequence { fail .Stale }
+        if !same(prior, digest(remote.body)) || old.sequence > sequence || old.log_sequence > log_sequence { fail .Stale }
     } else if remote.status == 404 && previous.is_some() { fail .Stale }
     let uploaded: u64 = 0
     while !pages.is_empty() {
@@ -139,12 +180,11 @@ pub fn checkpoint(mut db: kv.KvDb, s: Scope, b: Bucket) -> Checkpoint
     let writes = kv.WriteBatch.new()
     writes.put(marker, generation)
     db.write_batch(writes)?
-    Checkpoint { sequence, bytes: m.bytes, blocks: m.blocks.len(), uploaded, generation }
+    Checkpoint { sequence, log_sequence, bytes: m.bytes, blocks: m.blocks.len(), uploaded, generation }
 }
 
-priv fn unpack(mut writes: kv.WriteBatch, data: [u8], root: str, seq: u64) -> bool fails { Remote } {
+priv fn unpack(mut writes: kv.WriteBatch, data: [u8], root: str, mut counters: CheckpointCounters) fails { Remote } {
     let at: u64 = 0
-    let found = false
     while at < data.len() {
         if data.len() - at < 8 { fail .Damaged }
         let k = std.bytes.load_u32_le(data, at).to_u64()
@@ -154,19 +194,15 @@ priv fn unpack(mut writes: kv.WriteBatch, data: [u8], root: str, seq: u64) -> bo
         let key = data[at..at + k]
         if !same(key[0..root.len()], root) { fail .Damaged }
         let value = data[at + k..at + k + v]
-        if same(key, "${root}sequence") {
-            if found || v != 8 || std.bytes.load_u64_le(value, 0) != seq { fail .Damaged }
-            found = true
-        }
+        if !observe_counter(mut counters, key[root.len()..k], value) { fail .Damaged }
         writes.put(key, value)
         at += k + v
     }
-    found
 }
 
-pub fn restore(mut db: kv.KvDb, s: Scope, b: Bucket) -> Checkpoint
+pub fn restore(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Checkpoint
     needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Remote, kv.Error } {
-    let root = prefix(s)
+    let root = microlytics.core.prefix(s)
     let existing = db.scan_prefix_each_while(root) { _k, _v => false }?
     if existing.rows != 0 { fail .Occupied }
     let head = request(b, "${root}latest", .None, .None)?
@@ -175,21 +211,20 @@ pub fn restore(mut db: kv.KvDb, s: Scope, b: Bucket) -> Checkpoint
     let generation = digest(head.body)
     let writes = kv.WriteBatch.new()
     let bytes: u64 = 0
-    let found = false
+    let counters = CheckpointCounters {}
     for key in manifest.blocks {
         let page = request(b, "${root}blocks/$key", .None, .None)?
         bytes += page.body.len()
-        if page.status != 200 || page.body.is_empty() || page.body.len() > MAX_BLOCK ||
+        if page.status != 200 || page.body.is_empty() || page.body.len() > microlytics.core.MAX_OBJECT_BYTES ||
             bytes > manifest.bytes || digest(page.body) != key { fail .Damaged }
-        if unpack(mut writes, page.body, root, manifest.sequence)? {
-            if found { fail .Damaged }
-            found = true
-        }
+        unpack(mut writes, page.body, root, mut counters)?
     }
-    if !found || bytes != manifest.bytes { fail .Damaged }
+    if missing_counter(counters) || counters.sequence != manifest.sequence ||
+        counters.log_sequence != manifest.log_sequence || bytes != manifest.bytes { fail .Damaged }
     let latest = request(b, "${root}latest", .None, .None)?
     if latest.status != 200 || digest(latest.body) != generation { fail .Stale }
     writes.put(catalog(b, s), generation)
     db.write_batch(writes)?
-    Checkpoint { sequence: manifest.sequence, bytes, blocks: manifest.blocks.len(), uploaded: 0, generation }
+    Checkpoint { sequence: manifest.sequence, log_sequence: manifest.log_sequence,
+        bytes, blocks: manifest.blocks.len(), uploaded: 0, generation }
 }

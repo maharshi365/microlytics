@@ -14,7 +14,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
             std.sys.Stdio.write_out("${std.json.encode(stats)}\n")?
             return 0
         }
-        let .Ok(bucket) = try microlytics.core.bucket_config() else {
+        let .Ok(bucket) = try microlytics.remote.bucket_config() else {
             std.sys.Stdio.eprintln("Set MICROLYTICS_BUCKET, AWS_REGION, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY")
             return 2
         }
@@ -23,20 +23,20 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
             let result = try {
                 if args[0] == "checkpoint" {
                     microlytics.core.compact(mut db, scope, std.u64.MAX)?
-                    microlytics.core.checkpoint(mut db, scope, bucket)?
+                    microlytics.remote.checkpoint(mut db, scope, bucket)?
                 } else {
-                    microlytics.core.restore(mut db, scope, bucket)?
+                    microlytics.remote.restore(mut db, scope, bucket)?
                 }
             } catch {
-                microlytics.core.Remote.Stale => return problem("Checkpoint conflict: local history is stale")
-                microlytics.core.Remote.Damaged => return problem("Invalid checkpoint or missing block")
-                microlytics.core.Remote.Config => return problem("Invalid S3 configuration")
-                microlytics.core.Remote.Transport => return problem("S3 transport error; publication may need retry")
-                microlytics.core.Remote.Denied => return problem("S3 access denied")
-                microlytics.core.Remote.Rejected => return problem("Unexpected S3 response")
-                microlytics.core.Remote.Empty => return problem("No source data")
-                microlytics.core.Remote.Occupied => return problem("Restore requires an empty scope")
-                microlytics.core.Remote.TooLarge => return problem("Checkpoint exceeds 128 MiB")
+                microlytics.remote.Remote.Stale => return problem("Checkpoint conflict: local history is stale")
+                microlytics.remote.Remote.Damaged => return problem("Invalid checkpoint or missing block")
+                microlytics.remote.Remote.Config => return problem("Invalid S3 configuration")
+                microlytics.remote.Remote.Transport => return problem("S3 transport error; publication may need retry")
+                microlytics.remote.Remote.Denied => return problem("S3 access denied")
+                microlytics.remote.Remote.Rejected => return problem("Unexpected S3 response")
+                microlytics.remote.Remote.Empty => return problem("No source data")
+                microlytics.remote.Remote.Occupied => return problem("Restore requires an empty scope")
+                microlytics.remote.Remote.TooLarge => return problem("Checkpoint exceeds 128 MiB")
                 _ => ?
             }
             std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
@@ -56,6 +56,13 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
         std.sys.Stdio.eprintln("invalid scope, port or MICROLYTICS_TOKEN (minimum 24 bytes)")
         return 2
     }
+    let write_token = std.sys.Env.var("MICROLYTICS_WRITE_TOKEN")
+    if write_token is .Some(value) {
+        if value.len() < 24 || value.trim() != value || value == token {
+            std.sys.Stdio.eprintln("MICROLYTICS_WRITE_TOKEN must differ from MICROLYTICS_TOKEN and contain at least 24 bytes without surrounding whitespace")
+            return 2
+        }
+    }
     let recordings = std.sys.Env.var("MICROLYTICS_RECORDINGS") == .Some("1")
     let configured_ms: Option<u64> = try microlytics.maintenance.interval(std.sys.Env.var("MICROLYTICS_COMPACT_MS"))
     let .Some(compact_ms) = configured_ms else {
@@ -69,7 +76,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
     defer drop_cache(move cache)
     let schedule = microlytics.maintenance.Schedule.new(compact_ms, std.sys.Clock.now() / 1000000)
     let maintenance_failed = false
-    provide { microlytics.core.Api(store, cache, scope, move token, recordings) } {
+    provide { microlytics.api.Api(store, cache, scope, move token, move write_token, recordings) } {
         if compact_ms == 0 {
             http.serve(port.to_u16())?
         } else {
