@@ -46,6 +46,106 @@ priv fn checkpoint_empty(db: kv.KvDb)
     assert db.scan_prefix_each_while("") { _k, _v => true }?.rows == 0
 }
 
+priv fn serve_reader(snapshot: Capture) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    http.ClientStubCtrl.clear_routes()
+    let s = snapshot.manifest.scope
+    checkpoint_head_route(s, std.json.encode(snapshot.manifest))?
+    for page in snapshot.pages {
+        http.ClientStubCtrl.on_bytes(.Get,
+            .Exact { path: "/tests/${prefix(s)}blocks/${digest(page)}" }, 200, page.clone())
+    }
+}
+
+test "reader reopens unchanged with one GET and refuses missing source or damaged marker" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("reader-head")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = microlytics.core.Scope { project: 55, environment: 1 }
+        let b = test_bucket()
+        let page = checkpoint_sequence(s)
+        let head = checkpoint_head(s, [page.clone()])
+        checkpoint_head_route(s, head)?
+        http.ClientStubCtrl.on_bytes(.Get,
+            .Exact { path: "/tests/${prefix(s)}blocks/${digest(page)}" }, 200, page.clone())
+        {
+            let db = kv.KvDb.open(dir.path())?
+            defer kv.KvDb.close(move db)?
+            assert refresh_reader(mut db, s, b)?.generation == digest(head)
+            assert db.get(catalog(b, s))?.is_none()
+        }
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        http.ClientStubCtrl.clear_routes()
+        checkpoint_head_route(s, head)?
+        let before = http.ClientStubCtrl.requests().len()
+        let saved = refresh_reader(mut db, s, b)?
+        assert saved.sequence == 1 && saved.bytes == page.len() && saved.generation == digest(head)
+        assert http.ClientStubCtrl.requests().len() == before + 1
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/tests/${prefix(s)}latest", 404, "")
+        assert try { refresh_reader(mut db, s, b)?; false } catch { Remote.Empty => true, _ => ? }
+        assert db.get("${prefix(s)}sequence")?.is_some()
+        http.ClientStubCtrl.clear_routes()
+        checkpoint_head_route(s, head)?
+        let writes = kv.WriteBatch.new()
+        writes.put("reader/${catalog(b, s)}", std.json.encode(ReaderMarker { receipt: saved, checksum: "bad" }))
+        db.write_batch(writes)?
+        assert try { refresh_reader(mut db, s, b)?; false } catch { Remote.Damaged => true, _ => ? }
+        for req in http.ClientStubCtrl.requests() { assert req.method == .Get }
+    }
+}
+
+test "reader refuses writer and rollback and atomically removes erased chunks after retry" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("reader-erase")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open("${dir.path()}/source")?
+        defer kv.KvDb.close(move db)?
+        let copy = kv.KvDb.open("${dir.path()}/reader")?
+        defer kv.KvDb.close(move copy)?
+        let s = microlytics.core.Scope { project: 56, environment: 1 }
+        let b = test_bucket()
+        let row = microlytics.core.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
+        microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 13)?
+        microlytics.core.append_chunk(mut db, s, 9, 0, "recording")?
+        assert try { refresh_reader(mut db, s, b)?; false } catch { Remote.Occupied => true, _ => ? }
+        let events = capture(mut db, s, b)?
+        let batch = microlytics.core.LogBatch { logs: [
+            microlytics.core.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") },
+        ] }
+        microlytics.core.ingest_logs(mut db, s, batch, .Some("one"), 14)?
+        let original = capture(mut db, s, b)?
+        serve_reader(original)?
+        let first = refresh_reader(mut copy, s, b)?
+        assert first.sequence == 1 && first.log_sequence == 1 && first.recording_revision == 1
+        let other = test_bucket()
+        other.bucket = "other"
+        assert try { refresh_reader(mut copy, s, other)?; false } catch { Remote.Occupied => true, _ => ? }
+        let older = original.manifest.clone()
+        older.sequence = 0
+        http.ClientStubCtrl.clear_routes()
+        checkpoint_head_route(s, std.json.encode(older))?
+        assert try { refresh_reader(mut copy, s, b)?; false } catch { Remote.Stale => true, _ => ? }
+        serve_reader(events)?
+        assert try { refresh_reader(mut copy, s, b)?; false } catch { Remote.Stale => true, _ => ? }
+        microlytics.core.erase_recording(mut db, s, 9)?
+        let erased = capture(mut db, s, b)?
+        http.ClientStubCtrl.clear_routes()
+        checkpoint_head_route(s, std.json.encode(erased.manifest))?
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 404 }))
+        assert try { refresh_reader(mut copy, s, b)?; false } catch { Remote.Damaged => true, _ => ? }
+        assert microlytics.core.chunk(mut copy, s, 9, 0)? == std.bytes.of_str("recording")
+        serve_reader(erased)?
+        assert refresh_reader(mut copy, s, b)?.recording_revision == 2
+        assert copy.get("${prefix(s)}r/9/0")?.is_none()
+        serve_reader(original)?
+        assert try { refresh_reader(mut copy, s, b)?; false } catch { Remote.Stale => true, _ => ? }
+        assert copy.get("${prefix(s)}r/9/0")?.is_none()
+        assert microlytics.core.recording_revision(mut copy, s)? == 2
+        for req in http.ClientStubCtrl.requests() { assert req.method == .Get }
+    }
+}
+
 test "checkpoint restore missing or damaged later page leaves no data or marker" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("checkpoint-damage")?

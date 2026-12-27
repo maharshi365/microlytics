@@ -284,6 +284,16 @@ pub fn restore(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Checkpo
     let manifest = parse_manifest(head.body, s)?
     let generation = digest(head.body)
     let writes = kv.WriteBatch.new()
+    let receipt = download(mut writes, b, manifest, generation)?
+    writes.put(catalog(b, s), generation)
+    writes.delete("${catalog(b, s)}pending")
+    db.write_batch(writes)?
+    move receipt
+}
+
+priv fn download(mut writes: kv.WriteBatch, b: Bucket, manifest: Manifest, generation: str) -> Checkpoint
+    needs { http.Client, std.sys.Clock } fails { Remote } {
+    let root = microlytics.core.prefix(manifest.scope)
     let bytes: u64 = 0
     let counters = CheckpointCounters {}
     for key in manifest.blocks {
@@ -297,9 +307,68 @@ pub fn restore(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Checkpo
         counters.log_sequence != manifest.log_sequence || bytes != manifest.bytes { fail .Damaged }
     let latest = request(b, "${root}latest", .None, .None)?
     if latest.status != 200 || digest(latest.body) != generation { fail .Stale }
-    writes.put(catalog(b, s), generation)
-    writes.delete("${catalog(b, s)}pending")
-    db.write_batch(writes)?
     Checkpoint { sequence: manifest.sequence, log_sequence: manifest.log_sequence,
-        recording_revision: counters.recording_revision, bytes, blocks: manifest.blocks.len(), uploaded: 0, generation }
+        recording_revision: counters.recording_revision, bytes, blocks: manifest.blocks.len(), uploaded: 0, generation: generation.clone() }
+}
+
+@derive(std.Json)
+priv struct ReaderMarker {
+    receipt: Checkpoint
+    checksum: str
+}
+
+priv fn reader_checksum(key: str, receipt: Checkpoint) -> str {
+    digest("$key:${std.json.encode(receipt)}")
+}
+
+priv fn reader_counter(mut db: kv.KvDb, key: str) -> u64 needs { std.sys.Fs } fails { kv.Error, Remote } {
+    let .Some(data) = db.get(key)? else { return 0 }
+    if data.len() != 8 { fail .Damaged }
+    std.bytes.load_u64_le(data, 0)
+}
+
+pub fn refresh_reader(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Checkpoint
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Remote, kv.Error } {
+    let root = microlytics.core.prefix(s)
+    let writer = catalog(b, s)
+    let key = "reader/$writer"
+    if db.get(writer)?.is_some() || db.get("${writer}pending")?.is_some() { fail .Occupied }
+    let saved = db.get(key)?
+    if saved.is_none() {
+        let existing = db.scan_prefix_each_while(root) { _k, _v => false }?
+        if existing.rows != 0 { fail .Occupied }
+    }
+    let head = request(b, "${root}latest", .None, .None)?
+    if head.status == 404 { fail .Empty }
+    let manifest = parse_manifest(head.body, s)?
+    let generation = digest(head.body)
+    let writes = kv.WriteBatch.new()
+    let revision: u64 = 0
+    if saved is .Some(data) {
+        let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .Damaged }
+        let .Ok(marker) = try std.json.decode<ReaderMarker>(text) else { fail .Damaged }
+        let old = marker.receipt
+        if marker.checksum != reader_checksum(key, old) || old.generation.len() != 64 ||
+            (old.sequence == 0 && old.log_sequence == 0) ||
+            reader_counter(mut db, "${root}sequence")? != old.sequence ||
+            reader_counter(mut db, "${root}l/sequence")? != old.log_sequence ||
+            reader_counter(mut db, "${root}recording_revision")? != old.recording_revision { fail .Damaged }
+        if generation == old.generation {
+            if old.sequence != manifest.sequence || old.log_sequence != manifest.log_sequence ||
+                old.bytes != manifest.bytes || old.blocks != manifest.blocks.len() { fail .Damaged }
+            return old
+        }
+        if manifest.sequence < old.sequence || manifest.log_sequence < old.log_sequence { fail .Stale }
+        revision = old.recording_revision
+        let _ = db.scan_prefix_each_while(root) { row, _value =>
+            writes.delete(row)
+            true
+        }?
+    }
+    let receipt = download(mut writes, b, manifest, generation)?
+    if receipt.recording_revision < revision { fail .Stale }
+    let marker = ReaderMarker { receipt: receipt.clone(), checksum: reader_checksum(key, receipt) }
+    writes.put(key, std.json.encode(marker))
+    db.write_batch(writes)?
+    move receipt
 }
