@@ -1,7 +1,11 @@
 namespace microlytics.api
 
+priv const SCOPE: u32 = 0
 priv const EVENTS: u32 = 1
 priv const UPLOAD: u32 = 5
+priv const ERASE: u32 = 7
+priv const COMPACT: u32 = 8
+priv const COMPACTION: u32 = 9
 priv const OTLP: u32 = 10
 priv const LOG_BATCH: u32 = 11
 priv const LOG_QUERY: u32 = 12
@@ -48,12 +52,13 @@ priv struct RemoteStatus {
 @derive(std.Json)
 priv struct ServiceStatus {
     pub deployment_id: str
+    pub role: str
     pub local: microlytics.core.LocalStatus
     pub remote: RemoteStatus
 }
 
 priv fn service_status(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope,
-    backup: std.sync.Mutex<microlytics.maintenance.BackupStatus>, deployment_id: str) -> ServiceStatus
+    backup: std.sync.Mutex<microlytics.maintenance.BackupStatus>, deployment_id: str, writer_only: bool) -> ServiceStatus
     needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
     let remote = backup.with { mut state =>
         RemoteStatus {
@@ -68,7 +73,8 @@ priv fn service_status(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.S
         !remote.generation.is_empty() && remote.last_success_ms > 0 &&
         remote.sequence == local.sequence && remote.log_sequence == local.log_sequence &&
         remote.recording_revision == local.recording_revision
-    ServiceStatus { deployment_id: deployment_id.clone(), local, remote }
+    let role = if writer_only { "writer" } else { "combined" }
+    ServiceStatus { deployment_id: deployment_id.clone(), role, local, remote }
 }
 
 @derive(std.Json)
@@ -95,6 +101,11 @@ priv fn ack() -> http.Response {
 
 priv fn can_write(route: u32) -> bool {
     route == EVENTS || route == UPLOAD || route == OTLP || route == LOG_BATCH
+}
+
+priv fn writer_route(route: u32) -> bool {
+    can_write(route) || route == STATUS || route == SCOPE || route == COMPACTION ||
+        route == COMPACT || route == ERASE
 }
 
 priv fn matches(header: Option<str>, token: str) -> bool {
@@ -198,7 +209,7 @@ priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<micro
     needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, microlytics.core.Error } {
     let route = req.route_id
     if route == EVENTS || route == OTLP || route == LOG_BATCH { return receive(store, scope, req)? }
-    if route == 0 { return http.Response.json(200, scope) }
+    if route == SCOPE { return http.Response.json(200, scope) }
     if route == 2 {
         let .Ok(q) = try req.json<microlytics.core.Query>() else { fail .Invalid }
         let counts = view_cache.with { mut reader => run_query(store, mut reader, scope, q)? }
@@ -223,11 +234,11 @@ priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<micro
         return http.Response.json(200, result)
     }
     store.with { mut db =>
-        if route == 8 { return http.Response.json(200, microlytics.core.compact(mut db, scope, 1)?) }
-        if route == 9 { return http.Response.json(200, microlytics.core.progress(mut db, scope)?) }
+        if route == COMPACT { return http.Response.json(200, microlytics.core.compact(mut db, scope, 1)?) }
+        if route == COMPACTION { return http.Response.json(200, microlytics.core.progress(mut db, scope)?) }
         let id = param(req, 0)?
         if route == 4 { return http.Response.json(200, microlytics.core.session(mut db, scope, id)?) }
-        if route == 7 { return http.Response.json(200, microlytics.core.erase_recording(mut db, scope, id)?) }
+        if route == ERASE { return http.Response.json(200, microlytics.core.erase_recording(mut db, scope, id)?) }
         if !recordings { fail microlytics.core.Error.Disabled }
         let index = param(req, 1)?
         if route == UPLOAD {
@@ -241,11 +252,11 @@ priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<micro
 
 pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mutex<microlytics.core.ReadView>,
     scope: microlytics.core.Scope, move token: str, move write_token: Option<str>, recordings: bool,
-    backup: view std.sync.Mutex<microlytics.maintenance.BackupStatus>, move deployment_id: str):
+    backup: view std.sync.Mutex<microlytics.maintenance.BackupStatus>, move deployment_id: str, writer_only: bool):
     http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/healthz", HEALTH)?
-        b.add(.Get, "/v1/scope", 0)?
+        b.add(.Get, "/v1/scope", SCOPE)?
         b.add(.Get, "/v1/status", STATUS)?
         b.add(.Post, "/v1/events", EVENTS)?
         b.add(.Post, "/v1/query", 2)?
@@ -254,9 +265,9 @@ pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mut
         b.add(.Get, "/v1/sessions/{id}", 4)?
         b.add(.Put, "/v1/recordings/{id}/{chunk}", UPLOAD)?
         b.add(.Get, "/v1/recordings/{id}/{chunk}", 6)?
-        b.add(.Delete, "/v1/recordings/{id}", 7)?
-        b.add(.Post, "/v1/compact", 8)?
-        b.add(.Get, "/v1/compaction", 9)?
+        b.add(.Delete, "/v1/recordings/{id}", ERASE)?
+        b.add(.Post, "/v1/compact", COMPACT)?
+        b.add(.Get, "/v1/compaction", COMPACTION)?
         b.add(.Post, "/v1/logs", OTLP)?
         b.add(.Post, "/v1/logs/batch", LOG_BATCH)?
         b.add(.Post, "/v1/logs/query", LOG_QUERY)?
@@ -274,10 +285,13 @@ pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mut
         }
         if http.unmatched_response(req) is .Some(answer) { return answer }
         if route == HEALTH { return health(store, scope) }
+        if writer_only && !writer_route(route) {
+            return problem(route, 403, "forbidden", "Analytics reads are disabled on the writer")
+        }
         try {
             check_store(store)?
             let response = if route == STATUS {
-                http.Response.json(200, service_status(store, scope, backup, deployment_id)?)
+                http.Response.json(200, service_status(store, scope, backup, deployment_id, writer_only)?)
             } else {
                 respond(store, view_cache, scope, req, recordings, admin)?
             }

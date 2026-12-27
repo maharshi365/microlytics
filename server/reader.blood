@@ -1,0 +1,131 @@
+namespace microlytics
+
+priv const READER_HEALTH: u32 = 1
+priv const READER_SCOPE: u32 = 2
+priv const READER_STATUS: u32 = 3
+priv const READER_QUERY: u32 = 4
+priv const READER_SQL: u32 = 5
+priv const READER_LOGS: u32 = 6
+
+@derive(Copy, std.Json)
+priv struct ReaderHealth { pub ok: bool }
+
+@derive(std.Json)
+priv struct ReaderStatus {
+    pub role: str
+    pub checkpoint: microlytics.remote.Checkpoint
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReaderSql { pub sql: str }
+
+priv fn reader_minimum(req: http.Request, name: str) -> u64 fails { microlytics.core.Error } {
+    let lines = req.head.headers
+    let .Ok(span) = try http.header_in(req.rx.view_of(), lines, name) else { return 0 }
+    let start = span.off + span.len
+    let rest = std.bytes.Span { off: start, len: lines.off + lines.len - start }
+    if (try http.header_in(req.rx.view_of(), rest, name)).is_ok() { fail .Invalid }
+    let .Some(value) = req.header(name) else { fail .Invalid }
+    if value.is_empty() { fail .Invalid }
+    for c in value.chars() {
+        if c < '0' || c > '9' { fail .Invalid }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(value)
+    let .Some(n) = parsed else { fail .Invalid }
+    n
+}
+
+priv fn reader_query(mut db: kv.KvDb, s: microlytics.core.Scope, req: http.Request) -> http.Response
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    if req.route_id == READER_QUERY {
+        let .Ok(q) = try req.json<microlytics.core.Query>() else { fail .Invalid }
+        return http.Response.json(200, microlytics.core.query(mut db, s, q)?)
+    }
+    if req.route_id == READER_LOGS {
+        let .Ok(q) = try req.json<microlytics.core.LogQuery>() else { fail .Invalid }
+        return http.Response.json(200, microlytics.core.query_logs(mut db, s, q)?)
+    }
+    let .Ok(input) = try req.json<ReaderSql>() else { fail .Invalid }
+    let q = microlytics.core.plan_actor_sql(input.sql)?
+    let result = microlytics.core.actor_counts(mut db, s, q)?
+    if result.groups.len() > 500000 { fail .Limit }
+    http.Response.json(200, result)
+}
+
+priv fn reader_response(mut db: kv.KvDb, s: microlytics.core.Scope, b: microlytics.remote.Bucket,
+    req: http.Request) -> http.Response needs { std.sys.Fs, http.Client, std.sys.Clock }
+    fails { kv.Error, microlytics.core.Error } {
+    let sequence = reader_minimum(req, "x-microlytics-min-sequence")?
+    let logs = reader_minimum(req, "x-microlytics-min-log-sequence")?
+    let checkpoint: Option<microlytics.remote.Checkpoint> = try microlytics.remote.refresh_reader(mut db, s, b)
+    let .Some(cp) = move checkpoint else {
+        return http.Response.error_json(503, "refresh", "Checkpoint unavailable")
+    }
+    if db.is_poisoned() { fail kv.Error.Poisoned }
+    if cp.sequence < sequence || cp.log_sequence < logs { fail microlytics.core.Error.Behind }
+    if req.route_id == READER_STATUS {
+        return http.Response.json(200, ReaderStatus { role: "reader", checkpoint: move cp })
+    }
+    let response = reader_query(mut db, s, req)?
+    response.headers.push("X-Microlytics-Generation: ${cp.generation}\r\n")
+    response.headers.push("X-Microlytics-Sequence: ${cp.sequence}\r\n")
+    response.headers.push("X-Microlytics-Log-Sequence: ${cp.log_sequence}\r\n")
+    move response
+}
+
+priv layer ReaderApp(store: view std.sync.Mutex<kv.KvDb>, s: microlytics.core.Scope,
+    move token: str, move bucket: microlytics.remote.Bucket):
+    http.App needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", READER_HEALTH)?
+        b.add(.Get, "/v1/scope", READER_SCOPE)?
+        b.add(.Get, "/v1/status", READER_STATUS)?
+        b.add(.Post, "/v1/query", READER_QUERY)?
+        b.add(.Post, "/v1/sql", READER_SQL)?
+        b.add(.Post, "/v1/logs/query", READER_LOGS)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id == READER_HEALTH && req.head.method is .Get {
+            return http.Response.json(200, ReaderHealth { ok: true })
+        }
+        let auth = req.header("authorization").unwrap_or("")
+        if token.is_empty() || !auth.starts_with("Bearer ") || !std.crypto.ct_eq(auth[7..auth.len()], token) {
+            return http.Response.error_json(401, "unauthorized", "Bearer token required")
+        }
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id == READER_SCOPE { return http.Response.json(200, s) }
+        if req.route_id == READER_HEALTH { return http.Response.json(200, ReaderHealth { ok: true }) }
+        try {
+            store.with { mut db => reader_response(mut db, s, bucket, req)? }
+        } catch {
+            microlytics.core.Error.Invalid => http.Response.error_json(400, "invalid", "Invalid request")
+            microlytics.core.Error.Conflict => http.Response.error_json(409, "conflict", "Conflicting cursor")
+            microlytics.core.Error.Limit => http.Response.error_json(413, "limit", "Request or scan budget exceeded")
+            microlytics.core.Error.Behind => http.Response.error_json(503, "behind", "Requested sequence is unavailable")
+            _ => {
+                std.sys.Stdio.eprintln("microlytics: reader storage unavailable")
+                http.Response.error_json(503, "storage", "Storage unavailable")
+            }
+        }
+    }
+}
+
+pub fn serve_reader(s: microlytics.core.Scope, port: u16, addr: u32, token: str, b: microlytics.remote.Bucket) -> u8
+    needs { std.sys.Host } fails { std.sys.IoError, kv.Error, http.RouteConflict, microlytics.core.Error } {
+    if token.is_empty() { fail microlytics.core.Error.Invalid }
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer std.sys.Signals.close(move signals)?
+    let dir = std.r#test.TempDir.with_prefix("microlytics-reader")?
+    defer std.r#test.TempDir.close(move dir)?
+    let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
+    defer close(move store)?
+    let listener = listen_with_retry(port, addr)?
+    defer std.sys.Net.close(move listener)?
+    let config = http.ClientFetchConfig { allow_http: b.lab, allow_private_ips: b.lab }
+    provide { http.DnsLookup, http.ClientFetch(config), ReaderApp(store, s, token.clone(), b.clone()) } {
+        http.serve_on_signals(listener, signals, http.ServeOptions {}) { _now => .Continue }?
+    }
+    0
+}

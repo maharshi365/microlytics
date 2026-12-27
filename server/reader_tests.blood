@@ -1,0 +1,112 @@
+namespace microlytics
+
+priv fn reader_bucket() -> microlytics.remote.Bucket {
+    microlytics.remote.Bucket { host: "checkpoint.invalid", bucket: "tests", aws_region: "us-east-1",
+        access: "test", secret: "test-only", lab: false }
+}
+
+test "reader authorizes before refresh and exposes only the read routes" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("reader-routes")?
+        defer std.r#test.TempDir.close(move dir)?
+        let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
+        defer close(move store)?
+        let s = microlytics.core.Scope { project: 3, environment: 1 }
+        let b = reader_bucket()
+        let auth = "Authorization: Bearer reader\r\n"
+        provide { ReaderApp(store, s, "reader", move b) } {
+            let health = http.call(.Get, "/healthz")
+            assert health.status == 200 && health.body is .Text(body) && body == "{\"ok\":true}"
+            assert http.call(.Head, "/healthz").status == 401
+            assert http.call(.Get, "/v1/scope").status == 401
+            let scope = http.call(.Get, "/v1/scope", auth)
+            assert scope.status == 200 && scope.body is .Text(text) && text == std.json.encode(s)
+            for credential in ["", "Authorization: Bearer admin", "Authorization: Bearer writer", "Authorization: reader"] {
+                assert http.call(.Get, "/v1/status", credential).status == 401
+                for path in ["/v1/query", "/v1/sql", "/v1/logs/query"] {
+                    assert http.call(.Post, path, credential, "{}").status == 401
+                }
+            }
+            for path in ["/v1/events", "/v1/logs", "/v1/logs/batch", "/v1/compact", "/v1/timeline"] {
+                assert http.call(.Post, path, auth).status == 404
+                assert http.call(.Post, path, "Authorization: Bearer admin").status == 401
+            }
+            assert http.call(.Get, "/v1/sessions/1", auth).status == 404
+            assert http.call(.Get, "/v1/recordings/1/0", auth).status == 404
+            assert http.call(.Put, "/v1/recordings/1/0", auth).status == 404
+            assert http.call(.Delete, "/v1/recordings/1", auth).status == 404
+            for name in ["X-Microlytics-Min-Sequence", "X-Microlytics-Min-Log-Sequence"] {
+                for value in ["", "-1", "+1", "1.2", "18446744073709551616", "0\r\n$name: 3"] {
+                    assert http.call(.Get, "/v1/status", "$auth$name: $value").status == 400
+                }
+            }
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}
+
+test "reader binds every result to the refreshed checkpoint and refuses stale or unavailable snapshots" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("reader-data")?
+        defer std.r#test.TempDir.close(move dir)?
+        let source = kv.KvDb.open("${dir.path()}/source")?
+        defer kv.KvDb.close(move source)?
+        let store = std.sync.Mutex.new(kv.KvDb.open("${dir.path()}/reader")?)
+        defer close(move store)?
+        let s = microlytics.core.Scope { project: 3, environment: 1 }
+        let b = reader_bucket()
+        let row = microlytics.core.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
+        microlytics.core.ingest(mut source, s, microlytics.core.Batch { events: [move row] }, 13)?
+        let log = microlytics.core.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") }
+        microlytics.core.ingest_logs(mut source, s, microlytics.core.LogBatch { logs: [move log] }, .None, 14)?
+        let root = "/tests/${microlytics.core.prefix(s)}"
+        http.ClientStubCtrl.on_get("${root}latest", 404, "")
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
+        let cp = microlytics.remote.checkpoint(mut source, s, b)?
+        http.ClientStubCtrl.clear_routes()
+        for req in http.ClientStubCtrl.requests() {
+            if req.body is .Bytes(data) {
+                let key = if req.url.ends_with("/latest") { "latest" } else {
+                    "blocks/${std.enc.hex_str(std.crypto.sha256(data))}"
+                }
+                http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "$root$key" }, 200, data.clone())
+            }
+        }
+        http.ClientStubCtrl.clear_requests()
+        let auth = "Authorization: Bearer reader\r\nContent-Type: application/json\r\n"
+        let range = "{\"start_ms\":0,\"end_ms\":20}"
+        let sql = "{\"sql\":\"SELECT actor, count(*) FROM events WHERE actor IN (7) GROUP BY actor\"}"
+        provide { ReaderApp(store, s, "reader", move b) } {
+            let status = http.call(.Get, "/v1/status", auth)
+            assert status.status == 200
+            let .Text(body) = status.body else { fail microlytics.core.Error.Invalid }
+            let state = std.json.decode<ReaderStatus>(body)?
+            assert state.role == "reader" && state.checkpoint.generation == cp.generation
+            assert state.checkpoint.sequence == 1 && state.checkpoint.log_sequence == 1
+            let minimum = "${auth}X-Microlytics-Min-Sequence: 1\r\nX-Microlytics-Min-Log-Sequence: 1"
+            for path in ["/v1/query", "/v1/logs/query", "/v1/sql"] {
+                let input: view str = if path == "/v1/sql" { sql } else { range }
+                let answer = http.call(.Post, path, minimum, input)
+                assert answer.status == 200
+                assert answer.headers.contains("X-Microlytics-Generation: ${cp.generation}\r\n")
+                assert answer.headers.contains("X-Microlytics-Sequence: 1\r\n")
+                assert answer.headers.contains("X-Microlytics-Log-Sequence: 1\r\n")
+                let .Text(result) = answer.body else { fail microlytics.core.Error.Invalid }
+                if path == "/v1/query" { assert std.json.decode<microlytics.core.Counts>(result)?.events == 1 }
+                if path == "/v1/logs/query" { assert std.json.decode<microlytics.core.LogResult>(result)?.matched == 1 }
+                if path == "/v1/sql" { assert std.json.decode<microlytics.core.ActorResult>(result)?.groups[0].actor == 7 }
+                assert http.call(.Post, path, "${auth}X-Microlytics-Min-Sequence: 2", input).status == 503
+                assert http.call(.Post, path, "${auth}X-Microlytics-Min-Log-Sequence: 2", input).status == 503
+                assert http.call(.Post, path, auth, "{").status == 400
+            }
+            assert http.call(.Post, "/v1/sql", auth, "{\"sql\":\"DELETE FROM events\"}").status == 400
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("${root}latest", 403, "denied")
+            assert http.call(.Get, "/v1/status", auth).status == 503
+            assert http.call(.Post, "/v1/query", auth, range).status == 503
+            assert http.call(.Post, "/v1/logs/query", auth, range).status == 503
+            assert http.call(.Post, "/v1/sql", auth, sql).status == 503
+            for req in http.ClientStubCtrl.requests() { assert req.method == .Get }
+        }
+    }
+}

@@ -97,28 +97,23 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
         std.sys.Stdio.eprintln("invalid MICROLYTICS_BIND (expected 127.0.0.1 or 0.0.0.0)")
         return 2
     }
-    let recordings = std.sys.Env.var("MICROLYTICS_RECORDINGS") == .Some("1")
-    let configured_ms: Option<u64> = try microlytics.maintenance.interval(std.sys.Env.var("MICROLYTICS_COMPACT_MS"))
-    let .Some(compact_ms) = configured_ms else {
-        std.sys.Stdio.eprintln("invalid MICROLYTICS_COMPACT_MS (expected milliseconds; 0 disables)")
-        return 2
-    }
-    let interval: Option<u64> = try microlytics.maintenance.checkpoint_interval(std.sys.Env.var("MICROLYTICS_CHECKPOINT_MS"))
-    let .Some(checkpoint_ms) = interval else {
-        std.sys.Stdio.eprintln("invalid MICROLYTICS_CHECKPOINT_MS (expected milliseconds; 0 disables)")
-        return 2
-    }
-    let configured_bucket: Option<microlytics.remote.Bucket> = if checkpoint_ms == 0 { .None } else {
+    let .Some(config) = role_config(args[1], write_token) else { return 2 }
+    let scope = microlytics.core.Scope { project, environment }
+    let compact_ms = config.compact_ms
+    let checkpoint_ms = config.checkpoint_ms
+    let writer_only = config.role is .Writer
+    let configured_bucket: Option<microlytics.remote.Bucket> = if checkpoint_ms != 0 || config.role is .Reader {
         let .Ok(bucket) = try microlytics.remote.bucket_config() else {
-            std.sys.Stdio.eprintln("MICROLYTICS_CHECKPOINT_MS requires valid S3 bucket configuration")
+            std.sys.Stdio.eprintln("reading or publishing checkpoints requires valid S3 bucket configuration")
             return 2
         }
+        if config.role is .Reader { return serve_reader(scope, port.to_u16(), addr, token, bucket)? }
         .Some(move bucket)
-    }
+    } else { .None }
+    let recordings = std.sys.Env.var("MICROLYTICS_RECORDINGS") == .Some("1")
     // Linux worker threads must inherit the blocked signal mask.
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer std.sys.Signals.close(move signals)?
-    let scope = microlytics.core.Scope { project, environment }
     let store = std.sync.Mutex.new(kv.KvDb.open(args[1])?)
     defer close(move store)?
     let _ = store.with { mut db => microlytics.core.status(mut db, scope)? }
@@ -128,7 +123,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
     defer microlytics.maintenance.drop_backup(move backup)
     let listener = listen_with_retry(port.to_u16(), addr)?
     defer std.sys.Net.close(move listener)?
-    provide { microlytics.api.Api(store, cache, scope, move token, move write_token, recordings, backup, std.sys.Env.var("RAILWAY_DEPLOYMENT_ID") ?? "") } {
+    provide { microlytics.api.Api(store, cache, scope, move token, move write_token, recordings, backup, std.sys.Env.var("MICROLYTICS_DEPLOYMENT_ID") ?? "", writer_only) } {
         let .Some(bucket) = configured_bucket else {
             return serve(store, scope, listener, signals, compact_ms)?
         }
@@ -139,6 +134,97 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
                 serve(store, scope, listener, signals, compact_ms)?
             }
         }
+    }
+}
+
+@derive(Copy)
+priv enum ServeRole { Combined, Writer, Reader }
+
+@derive(Copy)
+priv struct RoleConfig {
+    priv role: ServeRole
+    priv compact_ms: u64
+    priv checkpoint_ms: u64
+}
+
+priv fn role_config(path: str, write_token: Option<str>) -> Option<RoleConfig> needs { std.sys.Env, std.sys.Stdio } {
+    let role: ServeRole = match std.sys.Env.var("MICROLYTICS_ROLE").unwrap_or("combined") {
+        "combined" => .Combined,
+        "writer" => .Writer,
+        "reader" => .Reader,
+        _ => {
+            std.sys.Stdio.eprintln("invalid MICROLYTICS_ROLE (expected combined, writer or reader)")
+            return .None
+        }
+    }
+    let compact = std.sys.Env.var("MICROLYTICS_COMPACT_MS")
+    let checkpoint = std.sys.Env.var("MICROLYTICS_CHECKPOINT_MS")
+    let configured_ms: Option<u64> = if role is .Reader && compact.is_none() {
+        .Some(0)
+    } else { try microlytics.maintenance.interval(compact) }
+    let .Some(compact_ms) = configured_ms else {
+        std.sys.Stdio.eprintln("invalid MICROLYTICS_COMPACT_MS (expected milliseconds; 0 disables)")
+        return .None
+    }
+    let interval: Option<u64> = if role is .Writer && checkpoint.is_none() {
+        .Some(60000)
+    } else { try microlytics.maintenance.checkpoint_interval(checkpoint) }
+    let .Some(checkpoint_ms) = interval else {
+        std.sys.Stdio.eprintln("invalid MICROLYTICS_CHECKPOINT_MS (expected milliseconds; 0 disables)")
+        return .None
+    }
+    if role is .Writer && checkpoint_ms == 0 {
+        std.sys.Stdio.eprintln("writer requires MICROLYTICS_CHECKPOINT_MS greater than zero")
+        return .None
+    }
+    if role is .Reader && (path != "-" || write_token.is_some() || compact_ms != 0 || checkpoint_ms != 0) {
+        std.sys.Stdio.eprintln("reader requires DATA_DIR '-', no MICROLYTICS_WRITE_TOKEN and disabled compaction and checkpoint intervals")
+        return .None
+    }
+    .Some(RoleConfig { role, compact_ms, checkpoint_ms })
+}
+
+test "serve defaults to combined and rejects unknown roles" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let .Some(config) = role_config("data", .None) else { assert false; return }
+        assert config.role is .Combined
+        assert config.compact_ms == 1000 && config.checkpoint_ms == 0
+        std.sys.Env.Test.set("MICROLYTICS_ROLE", "combined")
+        assert role_config("data", .None).is_some()
+        std.sys.Env.Test.set("MICROLYTICS_ROLE", "unknown")
+        assert role_config("data", .None).is_none()
+    }
+}
+
+test "writer defaults to minute checkpoints and cannot disable them" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("MICROLYTICS_ROLE", "writer")
+        let .Some(config) = role_config("data", .None) else { assert false; return }
+        assert config.role is .Writer
+        assert config.checkpoint_ms == 60000
+        std.sys.Env.Test.set("MICROLYTICS_CHECKPOINT_MS", "2500")
+        let .Some(custom) = role_config("data", .None) else { assert false; return }
+        assert custom.checkpoint_ms == 2500
+        std.sys.Env.Test.set("MICROLYTICS_CHECKPOINT_MS", "0")
+        assert role_config("data", .None).is_none()
+    }
+}
+
+test "reader requires ephemeral storage, one token and no local maintenance" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("MICROLYTICS_ROLE", "reader")
+        let .Some(config) = role_config("-", .None) else { assert false; return }
+        assert config.role is .Reader
+        assert config.compact_ms == 0 && config.checkpoint_ms == 0
+        assert role_config("data", .None).is_none()
+        assert role_config("-", .Some("bbbbbbbbbbbbbbbbbbbbbbbb")).is_none()
+        std.sys.Env.Test.set("MICROLYTICS_COMPACT_MS", "1")
+        assert role_config("-", .None).is_none()
+        std.sys.Env.Test.set("MICROLYTICS_COMPACT_MS", "0")
+        std.sys.Env.Test.set("MICROLYTICS_CHECKPOINT_MS", "1")
+        assert role_config("-", .None).is_none()
+        std.sys.Env.Test.set("MICROLYTICS_CHECKPOINT_MS", "0")
+        assert role_config("-", .None).is_some()
     }
 }
 
