@@ -11,6 +11,7 @@ priv fn dispatch(mut db: kv.KvDb, s: Scope, req: http.Request, recordings: bool)
     needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, Error } {
     if req.route_id == 0 { return http.Response.json(200, s) }
     if req.route_id == 8 { return http.Response.json(200, compact(mut db, s, 1)?) }
+    if req.route_id == 9 { return http.Response.json(200, progress(mut db, s)?) }
     if req.route_id == 1 {
         let .Ok(batch) = try req.json<Batch>() else { fail .Invalid }
         let now = std.sys.Clock.wall().ns
@@ -64,6 +65,7 @@ pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mut
         b.add(.Get, "/v1/recordings/{id}/{chunk}", 6)?
         b.add(.Delete, "/v1/recordings/{id}", 7)?
         b.add(.Post, "/v1/compact", 8)?
+        b.add(.Get, "/v1/compaction", 9)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

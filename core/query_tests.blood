@@ -1,0 +1,237 @@
+namespace microlytics.core
+
+priv fn query_fixture() -> ReadView {
+    let reader = reader_for(Scope { project: 1, environment: 0 })
+    let events = [
+        Event { id: 1, actor: 1, session: 11, occurred_ms: 10, name: "view" },
+        Event { id: 2, actor: 2, session: 22, occurred_ms: 20, name: "click" },
+        Event { id: 3, actor: 1, session: 12, occurred_ms: 30, name: "click" },
+        Event { id: 4, actor: 3, session: 33, occurred_ms: 40, name: "view" },
+    ]
+    reader.parts.push(std.bytes.Bytes.into_vec(pack(events, [0, 1, 2, 3])))
+    reader
+}
+
+test "full scan visits missing names and out of window parts and enforces budget" {
+    let reader = query_fixture()
+    let q = Query { start_ms: 0, end_ms: 50, full_scan: true }
+    let counts = read(reader, q)?
+    assert counts.events == 4 && counts.scanned == 4 && counts.skipped == 0
+    q.name = .Some("missing")
+    let missing = read(reader, q)?
+    assert missing.events == 0 && missing.scanned == 4 && missing.skipped == 0
+    q.name = .None
+    q.start_ms = 50
+    q.end_ms = 60
+    let outside = read(reader, q)?
+    assert outside.events == 0 && outside.scanned == 4 && outside.skipped == 0
+    q.max_rows = 3
+    assert try { read(reader, q)?; false } catch { Error.Limit => true, _ => ? }
+    q.name = .Some("missing")
+    assert try { read(reader, q)?; false } catch { Error.Limit => true, _ => ? }
+    q.start_ms = 0
+    q.end_ms = 50
+    q.name = .None
+    assert try { read(reader, q)?; false } catch { Error.Limit => true, _ => ? }
+    q.full_scan = false
+    assert read(reader, q)?.events == 4
+}
+
+test "query projection counters measure pruning and late materialization" {
+    let reader = query_fixture()
+    let supplied = reader.parts[0].len()
+    let q = Query { start_ms: 0, end_ms: 50 }
+    let metadata = read(reader, q)?
+    assert metadata.events == 4 && metadata.scanned == 0 && metadata.prewhere_rows == 0
+    assert metadata.bytes_supplied == supplied && metadata.bytes_examined == 26
+    q.distinct = true
+    let identities = read(reader, q)?
+    assert identities.events == 4 && identities.users == .Some(3) && identities.sessions == .Some(4)
+    assert identities.scanned == 4 && identities.prewhere_rows == 4
+    assert identities.bytes_examined == metadata.bytes_examined + 64
+    q.distinct = false
+    q.name = .Some("click")
+    let named = read(reader, q)?
+    assert named.events == 2 && named.scanned == 4 && named.prewhere_rows == 2
+    assert named.bytes_examined == 43 && named.bytes_supplied == supplied
+    q.actor = .Some(1)
+    let actor = read(reader, q)?
+    assert actor.events == 1 && actor.prewhere_rows == 2
+    assert actor.bytes_examined == named.bytes_examined + 16
+    q.session = .Some(12)
+    let session = read(reader, q)?
+    assert session.events == 1 && session.bytes_examined == actor.bytes_examined + 8
+    q.distinct = true
+    let distinct = read(reader, q)?
+    assert distinct.events == 1 && distinct.users == .Some(1) && distinct.sessions == .Some(1)
+    assert distinct.bytes_examined == session.bytes_examined
+    q.actor = .None
+    q.session = .None
+    let all_distinct = read(reader, q)?
+    assert all_distinct.users == .Some(2) && all_distinct.sessions == .Some(2)
+    assert all_distinct.bytes_examined == named.bytes_examined + 32
+    q.distinct = false
+    q.bucket_ms = 25
+    let buckets = read(reader, q)?
+    assert buckets.buckets == [1, 1]
+    assert buckets.bytes_examined == named.bytes_examined + 16
+    q.actor = .Some(1)
+    let late_bucket = read(reader, q)?
+    assert late_bucket.buckets == [0, 1]
+    assert late_bucket.bytes_examined == actor.bytes_examined + 8
+    q.actor = .None
+    q.bucket_ms = 0
+    q.full_scan = true
+    let full = read(reader, q)?
+    assert full.events == named.events && full.scanned == 4
+    assert full.bytes_examined == named.bytes_examined + 16
+    q.name = .Some("missing")
+    let missing = read(reader, q)?
+    assert missing.scanned == 4 && missing.prewhere_rows == 0 && missing.bytes_examined == 43
+    q.full_scan = false
+    let pruned = read(reader, q)?
+    assert pruned.scanned == 0 && pruned.skipped == 1 && pruned.bytes_examined == 35
+    q.start_ms = 50
+    q.end_ms = 60
+    let outside = read(reader, q)?
+    assert outside.bytes_supplied == supplied && outside.bytes_examined == 24 && outside.skipped == 1
+}
+
+test "name and time filters defer distinct columns until a row survives" {
+    let reader = query_fixture()
+    let q = Query { start_ms: 20, end_ms: 30, name: .Some("click"), distinct: true }
+    let counts = read(reader, q)?
+    assert counts.events == 1 && counts.prewhere_rows == 1
+    assert counts.users == .Some(1) && counts.sessions == .Some(1)
+    assert counts.bytes_examined == 35 + 8 + 16 + 16
+    q.session = .Some(99)
+    let rejected = read(reader, q)?
+    assert rejected.events == 0 && rejected.prewhere_rows == 1
+    assert rejected.users == .Some(0) && rejected.sessions == .Some(0)
+    assert rejected.bytes_examined == counts.bytes_examined - 8
+}
+
+test "seeded prewhere counts match raw rows and full scans" (seed: u64) {
+    let reader = reader_for(Scope { project: 1, environment: 0 })
+    let raw: Vec<Event> = []
+    for part in 0..4 {
+        let indexes: Vec<u64> = []
+        for row in 0..29 {
+            let id = part * 29 + row
+            let e = Event { id: id + 1, actor: id % 5 + 1, session: id % 13 + 1,
+                occurred_ms: (id * 37 + seed % 113) % 113, name: "click" }
+            if id % 3 == 0 { e.name = "view" }
+            indexes.push(id)
+            raw.push(move e)
+        }
+        reader.parts.push(std.bytes.Bytes.into_vec(pack(raw, indexes)))
+    }
+    for mask in 0..32 {
+        let cut = (seed % 5 + mask) % 5
+        let q = Query { start_ms: 13, end_ms: 101, at_sequence: .Some(cut) }
+        if mask & 1 != 0 { q.name = .Some("view") }
+        if mask & 2 != 0 { q.actor = .Some(2) }
+        if mask & 4 != 0 { q.session = .Some(7) }
+        if mask & 8 != 0 { q.distinct = true }
+        if mask & 16 != 0 { q.bucket_ms = 17 }
+        if mask == 31 { q.name = .Some("absent") }
+        let events: u64 = 0
+        let users = Set.new<u64>()
+        let sessions = Set.new<u64>()
+        let buckets: Vec<u64> = []
+        if q.bucket_ms > 0 { buckets = Vec.filled<u64>(6, 0) }
+        for i in 0..cut * 29 {
+            let e = raw[i]
+            if e.occurred_ms < q.start_ms || e.occurred_ms >= q.end_ms { continue }
+            if q.name is .Some(name) { if name != e.name { continue } }
+            if q.actor is .Some(actor) { if actor != e.actor { continue } }
+            if q.session is .Some(session) { if session != e.session { continue } }
+            events += 1
+            if q.distinct { users.insert(e.actor); sessions.insert(e.session) }
+            if q.bucket_ms > 0 { buckets[(e.occurred_ms - q.start_ms) / q.bucket_ms] += 1 }
+        }
+        let got = read(reader, q)?
+        q.full_scan = true
+        let full = read(reader, q)?
+        assert got.events == events && full.events == events
+        assert got.buckets == buckets && full.buckets == buckets
+        assert full.scanned == cut * 29 && full.skipped == 0
+        assert got.bytes_examined <= full.bytes_examined
+        assert got.kv_payload_bytes == 0 && full.kv_index_bytes == 0
+        if q.distinct {
+            assert got.users == .Some(users.len()) && full.users == got.users
+            assert got.sessions == .Some(sessions.len()) && full.sessions == got.sessions
+        } else {
+            assert got.users.is_none() && full.users.is_none()
+            assert got.sessions.is_none() && full.sessions.is_none()
+        }
+    }
+}
+
+test "persisted bounds prune blocks safely with partial cuts and honest byte costs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("query-bounds")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let scope = Scope { project: 1, environment: 0 }
+        for i in 1..=65 {
+            let at = if i == 65 { 10 } else { 100 + i }
+            ingest(mut db, scope, Batch { events: [event(i, at)] }, 0)?
+        }
+        compact(mut db, scope, 1)?
+        let root = prefix(scope)
+        let .Some(block) = db.get("${root}c/64")? else { fail Error.Corrupt }
+        let .Some(pending) = db.get("${root}p/65")? else { fail Error.Corrupt }
+        let bounds = std.bytes.Bytes.new()
+        bounds.push_u64_le(101)
+        bounds.push_u64_le(164)
+        let writes = kv.WriteBatch.new()
+        writes.put("${root}z/64", bounds.view_of())
+        db.write_batch(writes)?
+        let q = Query { start_ms: 0, end_ms: 50 }
+        let pruned = query(mut db, scope, q)?
+        assert pruned.events == 1 && pruned.parts == 65 && pruned.skipped == 64
+        assert pruned.blocks_skipped == 1 && pruned.blocks_loaded == 0
+        assert pruned.kv_payload_bytes == pending.len() && pruned.kv_index_bytes == 16
+        assert pruned.bytes_supplied == pending.len()
+        q.at_sequence = .Some(17)
+        let partial = query(mut db, scope, q)?
+        assert partial.sequence == 17 && partial.parts == 17 && partial.skipped == 17
+        assert partial.events == 0 && partial.kv_payload_bytes == 0 && partial.blocks_skipped == 1
+        q.start_ms = 100
+        q.end_ms = 200
+        let loaded = query(mut db, scope, q)?
+        assert loaded.events == 17 && loaded.blocks_loaded == 1 && loaded.blocks_skipped == 0
+        assert loaded.kv_payload_bytes == block.len()
+        assert loaded.bytes_supplied == part_at(block, 0)?.len() * 17
+        let remove = kv.WriteBatch.new()
+        remove.delete("${root}z/64")
+        db.write_batch(remove)?
+        q.start_ms = 0
+        q.end_ms = 50
+        let absent = query(mut db, scope, q)?
+        assert absent.events == 0 && absent.blocks_loaded == 1 && absent.blocks_skipped == 0
+        assert absent.kv_payload_bytes == block.len() && absent.kv_index_bytes == 0
+        let invalid = kv.WriteBatch.new()
+        invalid.put("${root}z/64", "bad")
+        db.write_batch(invalid)?
+        assert try { query(mut db, scope, q)?; false } catch { Error.Corrupt => true, _ => ? }
+        q.full_scan = true
+        let full = query(mut db, scope, q)?
+        assert full.events == 0 && full.scanned == 17 && full.blocks_loaded == 1
+        assert full.kv_payload_bytes == block.len() && full.kv_index_bytes == 0
+        q.at_sequence = .None
+        let all = query(mut db, scope, q)?
+        assert all.events == 1 && all.scanned == 65
+        assert all.kv_payload_bytes == block.len() + pending.len()
+        let backwards = std.bytes.Bytes.new()
+        backwards.push_u64_le(164)
+        backwards.push_u64_le(101)
+        let corrupt = kv.WriteBatch.new()
+        corrupt.put("${root}z/64", backwards.view_of())
+        db.write_batch(corrupt)?
+        q.full_scan = false
+        assert try { query(mut db, scope, q)?; false } catch { Error.Corrupt => true, _ => ? }
+    }
+}

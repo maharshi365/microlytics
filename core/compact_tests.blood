@@ -1,5 +1,258 @@
 namespace microlytics.core
 
+priv fn compaction_inputs(mut db: kv.KvDb, s: Scope, parts: Vec<Vec<u8>>)
+    needs { std.sys.Fs } fails { kv.Error } {
+    let writes = kv.WriteBatch.new()
+    let seq = std.bytes.Bytes.new()
+    seq.push_u64_le(parts.len())
+    writes.put("${prefix(s)}sequence", seq.view_of())
+    for i in 0..parts.len() { writes.put("${prefix(s)}p/${i + 1}", parts[i]) }
+    db.write_batch(writes)?
+}
+
+priv fn compaction_part(rows: u64, name: str) -> Vec<u8> {
+    let events: Vec<Event> = []
+    let indexes: Vec<u64> = []
+    for i in 0..rows {
+        let e = event(i + 1, i + 1)
+        e.name = name.clone()
+        events.push(move e)
+        indexes.push(i)
+    }
+    std.bytes.Bytes.into_vec(pack(events, indexes))
+}
+
+test "compaction progress measures nonuniform rows and logical bytes with an incomplete tail" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("compact-progress")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 31, environment: 0 }
+        let empty = progress(mut db, s)?
+        assert empty.sequence == 0 && empty.batch_percent == 0.0
+        assert empty.row_percent == 0.0 && empty.byte_percent == 0.0
+        let small = compaction_part(1, "a")
+        let large = compaction_part(5, "longer-name")
+        let parts: Vec<Vec<u8>> = []
+        for i in 0..64 { parts.push(small.clone()) }
+        for i in 0..66 { parts.push(large.clone()) }
+        compaction_inputs(mut db, s, parts)?
+        let idle = compact(mut db, s, 0)?
+        assert idle.sequence == 130 && idle.through == 0 && idle.blocks == 0
+        assert idle.bytes == 0 && idle.max_block_bytes == 0
+        let before = progress(mut db, s)?
+        assert before.sealed_rows == 0 && before.pending_rows == 394
+        assert before.eligible_blocks == 2 && before.pending_batches == 130
+        let first = compact(mut db, s, 1)?
+        assert first.sequence == 130 && first.through == 64 && first.blocks == 1
+        assert first.bytes == 256 + 64 * small.len() && first.max_block_bytes == first.bytes
+        let p = progress(mut db, s)?
+        assert p.sealed_batches == 64 && p.pending_batches == 66 && p.eligible_blocks == 1
+        assert p.sealed_rows == 64 && p.pending_rows == 330
+        assert p.sealed_payload_bytes == 64 * small.len()
+        assert p.pending_payload_bytes == 66 * large.len()
+        assert p.largest_block_bytes == first.bytes
+        assert p.batch_percent == 100.0 * 64.0 / 130.0
+        assert p.row_percent == 100.0 * 64.0 / 394.0
+        assert p.byte_percent == 100.0 * p.sealed_payload_bytes.to_f64() /
+            (p.sealed_payload_bytes + p.pending_payload_bytes).to_f64()
+        assert p.row_percent < p.batch_percent && p.byte_percent < p.batch_percent
+        let second = compact(mut db, s, 10)?
+        assert second.through == 128 && second.blocks == 1
+        assert second.bytes == 256 + 64 * large.len() && second.max_block_bytes == second.bytes
+        let tail = progress(mut db, s)?
+        assert tail.sealed_rows == 384 && tail.pending_rows == 10 && tail.eligible_blocks == 0
+        assert tail.largest_block_bytes == second.bytes
+        assert db.contains("${prefix(s)}p/129")? && db.contains("${prefix(s)}p/130")?
+        assert compact(mut db, s, 10)?.blocks == 0
+    }
+}
+
+test "maximum projection fits the advertised batch and sealed block bounds" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("compact-max")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 32, environment: 0 }
+        let events: Vec<Event> = []
+        let indexes: Vec<u64> = []
+        for i in 0..500 {
+            let e = event(i + 1, i + 1)
+            e.name = "$i"
+            while e.name.len() < 128 { e.name.push("x") }
+            events.push(move e)
+            indexes.push(i)
+        }
+        let part = std.bytes.Bytes.into_vec(pack(events, indexes))
+        assert part.len() == 24 + 500 * (129 + 26) && part.len() == MAX_BATCH_BYTES
+        let parts: Vec<Vec<u8>> = []
+        for i in 0..64 { parts.push(part.clone()) }
+        compaction_inputs(mut db, s, parts)?
+        let stats = compact(mut db, s, 1)?
+        let p = progress(mut db, s)?
+        assert stats.bytes == 64 * (part.len() + 4) && stats.max_block_bytes == p.max_block_bytes
+        assert p.largest_block_bytes == p.max_block_bytes && p.max_block_bytes < p.max_object_bytes
+        assert p.sealed_rows == 32000 && p.sealed_rows == p.max_block_rows
+        assert p.pending_rows == 0 && p.sealed_payload_bytes == 64 * part.len()
+        assert p.batch_percent == 100.0 && p.row_percent == 100.0 && p.byte_percent == 100.0
+        assert query(mut db, s, Query { start_ms: 0, end_ms: 501 })?.events == 32000
+    }
+}
+
+test "missing input aborts a block without deleting earlier inputs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("compact-abort")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 33, environment: 0 }
+        let part = compaction_part(1, "a")
+        let parts: Vec<Vec<u8>> = []
+        for i in 0..64 { parts.push(part.clone()) }
+        compaction_inputs(mut db, s, parts)?
+        let writes = kv.WriteBatch.new()
+        writes.delete("${prefix(s)}p/64")
+        db.write_batch(writes)?
+        assert try { compact(mut db, s, 1)?; false } catch { Error.Corrupt => true, _ => ? }
+        assert counter(mut db, "${prefix(s)}sealed")? == 0
+        assert !db.contains("${prefix(s)}c/64")?
+        assert !db.contains("${prefix(s)}z/64")?
+        for i in 1..64 {
+            let .Some(data) = db.get("${prefix(s)}p/$i")? else { assert false; return }
+            assert data == part
+        }
+        let repair = kv.WriteBatch.new()
+        repair.put("${prefix(s)}p/64", part)
+        db.write_batch(repair)?
+        assert compact(mut db, s, 1)?.through == 64
+    }
+}
+
+test "sealed time index covers unsorted events and late batches without changing payloads" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("compact-times")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 35, environment: 0 }
+        for i in 0..64 {
+            let times: Vec<u64> = if i == 17 { [100000, 1500, 1400] }
+                else if i == 63 { [500, 0, 400] } else { [1000 + i, 900 + i, 950 + i] }
+            let events: Vec<Event> = []
+            for j in 0..3 { events.push(event(i * 3 + j + 1, times[j])) }
+            ingest(mut db, s, Batch { events }, i)?
+        }
+        let .Some(original) = db.get("${prefix(s)}p/64")? else { assert false; return }
+        assert !db.contains("${prefix(s)}z/64")?
+        assert compact(mut db, s, 1)?.through == 64
+        let .Some(bounds) = db.get("${prefix(s)}z/64")? else { assert false; return }
+        assert bounds.len() == 16
+        assert std.bytes.load_u64_le(bounds, 0) == 0 && std.bytes.load_u64_le(bounds, 8) == 100000
+        let .Some(block) = db.get("${prefix(s)}c/64")? else { assert false; return }
+        assert part_at(block, 63)? == original.view_of()
+        assert query(mut db, s, Query { start_ms: 0, end_ms: 1 })?.events == 1
+        assert query(mut db, s, Query { start_ms: 100000, end_ms: 100001 })?.events == 1
+        assert query(mut db, s, Query { start_ms: 0, end_ms: 100001, full_scan: true })?.events == 192
+    }
+}
+
+test "sealed part offsets reject short headers reversed spans and incomplete ends" {
+    let part = compaction_part(1, "a")
+    let block = std.bytes.Bytes.new()
+    for i in 0..64 { block.push_u32_le((256 + (i + 1) * part.len()).to_u32()) }
+    for i in 0..64 { block.push_bytes(part) }
+    assert part_at(block.view_of(), 0)? == part.view_of()
+    assert part_at(block.view_of(), 63)? == part.view_of()
+    assert try { part_at(part, 0)?; false } catch { Error.Corrupt => true, _ => ? }
+    assert try { part_at(block.view_of(), 64)?; false } catch { Error.Corrupt => true, _ => ? }
+    block.put_u32_le(0, 255)
+    assert try { part_at(block.view_of(), 0)?; false } catch { Error.Corrupt => true, _ => ? }
+    assert try { part_at(block.view_of(), 1)?; false } catch { Error.Corrupt => true, _ => ? }
+    block.put_u32_le(0, (256 + part.len() + 1).to_u32())
+    block.put_u32_le(4, (256 + part.len()).to_u32())
+    assert try { part_at(block.view_of(), 1)?; false } catch { Error.Corrupt => true, _ => ? }
+    block.put_u32_le(252, (block.len() - 1).to_u32())
+    assert try { part_at(block.view_of(), 63)?; false } catch { Error.Corrupt => true, _ => ? }
+    block.put_u32_le(252, (block.len() + 1).to_u32())
+    assert try { part_at(block.view_of(), 63)?; false } catch { Error.Corrupt => true, _ => ? }
+}
+
+test "progress and compaction reject malformed projection row counts and oversize batches" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("compact-corrupt")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 34, environment: 0 }
+        let part = compaction_part(1, "a")
+        let parts: Vec<Vec<u8>> = []
+        for i in 0..64 { parts.push(part.clone()) }
+        compaction_inputs(mut db, s, parts)?
+        let invalid_rows: Vec<u64> = [0, 501]
+        for rows in invalid_rows {
+            let bad = std.bytes.Bytes.new()
+            bad.push_bytes(part)
+            bad.put_u32_le(16, rows.to_u32())
+            let writes = kv.WriteBatch.new()
+            writes.put("${prefix(s)}p/64", bad.view_of())
+            db.write_batch(writes)?
+            assert try { progress(mut db, s)?; false } catch { Error.Corrupt => true, _ => ? }
+            assert try { compact(mut db, s, 1)?; false } catch { Error.Corrupt => true, _ => ? }
+            assert counter(mut db, "${prefix(s)}sealed")? == 0 && db.contains("${prefix(s)}p/1")?
+        }
+        let writes = kv.WriteBatch.new()
+        writes.put("${prefix(s)}p/64", Vec.filled<u8>(MAX_BATCH_BYTES + 1, 0))
+        db.write_batch(writes)?
+        assert try { progress(mut db, s)?; false } catch { Error.Corrupt => true, _ => ? }
+        assert try { compact(mut db, s, 1)?; false } catch { Error.Corrupt => true, _ => ? }
+    }
+}
+
+test "progress rejects invalid sealed counters scan limits and corrupt block directories" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("compact-limits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 36, environment: 0 }
+        let part = compaction_part(1, "a")
+        let parts: Vec<Vec<u8>> = []
+        for i in 0..64 { parts.push(part.clone()) }
+        compaction_inputs(mut db, s, parts)?
+        let invalid_cuts: Vec<u64> = [1, 128]
+        for cut in invalid_cuts {
+            let value = std.bytes.Bytes.new()
+            value.push_u64_le(cut)
+            let writes = kv.WriteBatch.new()
+            writes.put("${prefix(s)}sealed", value.view_of())
+            db.write_batch(writes)?
+            assert try { progress(mut db, s)?; false } catch { Error.Corrupt => true, _ => ? }
+            assert try { compact(mut db, s, 1)?; false } catch { Error.Corrupt => true, _ => ? }
+        }
+        let reset = kv.WriteBatch.new()
+        reset.delete("${prefix(s)}sealed")
+        db.write_batch(reset)?
+        compact(mut db, s, 1)?
+        let .Some(block) = db.get("${prefix(s)}c/64")? else { assert false; return }
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(block)
+        bad.put_u32_le(252, (bad.len() - 1).to_u32())
+        let damage = kv.WriteBatch.new()
+        damage.put("${prefix(s)}c/64", bad.view_of())
+        db.write_batch(damage)?
+        assert try { progress(mut db, s)?; false } catch { Error.Corrupt => true, _ => ? }
+        let sequence = std.bytes.Bytes.new()
+        sequence.push_u64_le(100001)
+        let too_many = kv.WriteBatch.new()
+        too_many.put("${prefix(s)}sequence", sequence.view_of())
+        too_many.delete("${prefix(s)}sealed")
+        db.write_batch(too_many)?
+        assert try { progress(mut db, s)?; false } catch { Error.Limit => true, _ => ? }
+    }
+}
+
 test "sealing preserves historical cuts, retries and a partially refreshed reader" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("sealed")?

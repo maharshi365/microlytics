@@ -3,6 +3,9 @@ namespace microlytics.core
 // The last complete block and the deleted inputs change in one WAL frame.
 // Sequence numbers remain logical positions, independent of physical layout.
 priv const WIDTH: u64 = 64
+priv const MAX_BATCH_BYTES: u64 = 77524
+priv const MAX_LOCAL_BLOCK: u64 = WIDTH * (MAX_BATCH_BYTES + 4)
+priv const MAX_LOCAL_ROWS: u64 = WIDTH * 500
 
 @derive(Copy, std.Json)
 pub struct Compaction {
@@ -10,10 +13,13 @@ pub struct Compaction {
     pub through: u64
     pub blocks: u64
     pub bytes: u64
+    pub max_block_bytes: u64 = 0
+    pub elapsed_ns: u64 = 0
 }
 
 pub fn compact(mut db: kv.KvDb, scope: Scope, limit: u64) -> Compaction
     needs { std.sys.Fs } fails { kv.Error, Error } {
+    let start = std.perf.now_ns()
     let root = prefix(scope)
     let current = counter(mut db, "${root}sequence")?
     let cut = counter(mut db, "${root}sealed")?
@@ -22,11 +28,15 @@ pub fn compact(mut db: kv.KvDb, scope: Scope, limit: u64) -> Compaction
     while current - stats.through >= WIDTH && stats.blocks < limit {
         let writes = kv.WriteBatch.new()
         let block = std.bytes.Bytes.new()
+        let first = std.u64.MAX
+        let last: u64 = 0
         for i in 0..WIDTH { block.push_u32_le(0) }
         for i in 0..WIDTH {
             let key = "${root}p/${stats.through + i + 1}"
             let .Some(data) = db.get(key)? else { fail Error.Corrupt }
-            if data.len() < 24 || data.len() > 80000 { fail Error.Corrupt }
+            projection_rows(data)?
+            first = std.num.min(first, std.bytes.load_u64_le(data, 0))
+            last = std.num.max(last, std.bytes.load_u64_le(data, 8))
             block.push_bytes(data)
             block.put_u32_le(i * 4, block.len().to_u32())
             writes.delete(key)
@@ -34,13 +44,94 @@ pub fn compact(mut db: kv.KvDb, scope: Scope, limit: u64) -> Compaction
         stats.through += WIDTH
         stats.blocks += 1
         stats.bytes += block.len()
+        if block.len() > MAX_LOCAL_BLOCK { fail .Limit }
+        stats.max_block_bytes = std.num.max(stats.max_block_bytes, block.len())
         let end = std.bytes.Bytes.new()
         end.push_u64_le(stats.through)
         writes.put("${root}c/${stats.through}", block.view_of())
+        let bounds = std.bytes.Bytes.new()
+        bounds.push_u64_le(first)
+        bounds.push_u64_le(last)
+        writes.put("${root}z/${stats.through}", bounds.view_of())
         writes.put("${root}sealed", end.view_of())
         db.write_batch(writes)?
     }
+    stats.elapsed_ns = std.perf.now_ns() - start
     stats
+}
+
+@derive(std.Json)
+pub struct Progress {
+    pub sequence: u64
+    pub sealed_batches: u64
+    pub pending_batches: u64
+    pub eligible_blocks: u64
+    pub sealed_rows: u64 = 0
+    pub pending_rows: u64 = 0
+    pub sealed_payload_bytes: u64 = 0
+    pub pending_payload_bytes: u64 = 0
+    pub largest_block_bytes: u64 = 0
+    pub batch_percent: f64 = 0.0
+    pub row_percent: f64 = 0.0
+    pub byte_percent: f64 = 0.0
+    pub max_block_bytes: u64 = MAX_LOCAL_BLOCK
+    pub max_block_rows: u64 = MAX_LOCAL_ROWS
+    pub max_object_bytes: u64 = MAX_BLOCK
+}
+
+priv fn percent(done: u64, all: u64) -> f64 {
+    if all == 0 { 0.0 } else { 100.0 * done.to_f64() / all.to_f64() }
+}
+
+priv fn projection_rows(data: [u8]) -> u64 fails { Error } {
+    if data.len() < 24 || data.len() > MAX_BATCH_BYTES { fail .Corrupt }
+    let rows = std.bytes.load_u32_le(data, 16).to_u64()
+    let names = std.bytes.load_u32_le(data, 20).to_u64()
+    if rows == 0 || rows > 500 || names == 0 || names > rows ||
+        std.bytes.load_u64_le(data, 0) > std.bytes.load_u64_le(data, 8) { fail .Corrupt }
+    let pos: u64 = 24
+    for i in 0..names {
+        if pos >= data.len() { fail .Corrupt }
+        let len = data[pos].to_u64()
+        if len == 0 || len > 128 || pos + 1 + len > data.len() { fail .Corrupt }
+        pos += 1 + len
+    }
+    if data.len() != pos + rows * 26 { fail .Corrupt }
+    rows
+}
+
+// Explicit diagnostic scan. Compare logical bytes so the offset directory
+// cannot inflate progress. Never run this on the ingest path.
+pub fn progress(mut db: kv.KvDb, scope: Scope) -> Progress
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let root = prefix(scope)
+    let sequence = counter(mut db, "${root}sequence")?
+    let sealed = counter(mut db, "${root}sealed")?
+    if sealed > sequence || sealed % WIDTH != 0 { fail Error.Corrupt }
+    let pending = sequence - sealed
+    if sealed / WIDTH + pending > 100000 { fail .Limit }
+    let p = Progress { sequence, sealed_batches: sealed, pending_batches: pending, eligible_blocks: pending / WIDTH }
+    let i: u64 = 0
+    while i < sequence {
+        let block = load_block(mut db, root, i, sealed)?
+        if i < sealed {
+            p.largest_block_bytes = std.num.max(p.largest_block_bytes, block.len())
+            for j in 0..WIDTH {
+                let part = part_at(block, j)?
+                p.sealed_rows += projection_rows(part)?
+                p.sealed_payload_bytes += part.len()
+            }
+            i += WIDTH
+        } else {
+            p.pending_rows += projection_rows(block)?
+            p.pending_payload_bytes += block.len()
+            i += 1
+        }
+    }
+    p.batch_percent = percent(sealed, sequence)
+    p.row_percent = percent(p.sealed_rows, p.sealed_rows + p.pending_rows)
+    p.byte_percent = percent(p.sealed_payload_bytes, p.sealed_payload_bytes + p.pending_payload_bytes)
+    p
 }
 
 priv fn part_offset(block: [u8], i: u64) -> u64 {
@@ -48,10 +139,10 @@ priv fn part_offset(block: [u8], i: u64) -> u64 {
 }
 
 priv fn part_at(block: [u8], i: u64) -> [u8] from { block } fails { Error } {
-    if block.len() < WIDTH * 4 || i >= WIDTH { fail .Corrupt }
+    if block.len() < WIDTH * 4 || block.len() > MAX_LOCAL_BLOCK || i >= WIDTH { fail .Corrupt }
     let start = part_offset(block, i)
     let end = std.bytes.load_u32_le(block, i * 4).to_u64()
-    if start < WIDTH * 4 || end > block.len() || end < start + 24 ||
+    if start < WIDTH * 4 || end > block.len() || end < start + 24 || end - start > MAX_BATCH_BYTES ||
         (i == WIDTH - 1 && end != block.len()) { fail .Corrupt }
     block[start..end]
 }
