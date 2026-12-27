@@ -1,0 +1,11 @@
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+requiredMountPath = "/data"
+healthcheckPath = "/healthz"
+restartPolicyType = "ON_FAILURE"
+numReplicas = 1
+drainingSeconds = 30
+overlapSeconds = 0
