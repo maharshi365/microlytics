@@ -28,6 +28,7 @@ pub struct LogQuery {
     pub session: Option<u64> = .None
     pub trace_id: Option<str> = .None
     pub limit: u64 = 20
+    pub full_scan: bool = false
 }
 
 @derive(std.Json)
@@ -37,8 +38,10 @@ pub struct LogResult {
     pub logs: Vec<LogRecord>
     pub batches_skipped: u64 = 0
     pub rows_scanned: u64 = 0
+    pub index_bytes: u64 = 0
     pub projection_bytes: u64 = 0
     pub sample_bytes: u64 = 0
+    pub samples_truncated: bool = false
 }
 
 priv fn log_id(text: str, width: u64) -> Vec<u8> fails { Error } {
@@ -107,6 +110,7 @@ pub fn ingest_logs(mut db: kv.KvDb, s: Scope, batch: LogBatch, key: Option<str>,
     let index = std.bytes.Bytes.new()
     index.push_u64_le(lo)
     index.push_u64_le(hi)
+    writes.put("${root}z/$sequence", index.view_of())
     index.push_u16_le(n.to_u16())
     index.push_bytes(rows.view_of())
     writes.put("${root}p/$sequence", index.view_of())
@@ -127,11 +131,7 @@ priv fn scan_logs(mut db: kv.KvDb, root: str, seq: u64, data: [u8], q: LogQuery,
     let lo = std.bytes.load_u64_le(data, 0)
     let hi = std.bytes.load_u64_le(data, 8)
     let n = std.bytes.load_u16_le(data, 16).to_u64()
-    if lo > hi || n == 0 || n > 500 { fail Error.Corrupt }
-    if lo >= q.end_ms || hi < q.start_ms {
-        result.batches_skipped += 1
-        return
-    }
+    if lo > hi || hi == std.u64.MAX || n == 0 || n > 500 { fail Error.Corrupt }
     if result.rows_scanned + n > 10000000 { fail .Limit }
     result.rows_scanned += n
     let pos: u64 = 18
@@ -163,8 +163,12 @@ priv fn scan_logs(mut db: kv.KvDb, root: str, seq: u64, data: [u8], q: LogQuery,
             if !same(data[service..pos], name) { continue }
         }
         result.matched += 1
-        if result.logs.len() >= q.limit { continue }
+        if result.logs.len() >= q.limit || result.samples_truncated { continue }
         let .Some(raw) = db.get("${root}r/$seq/$i")? else { fail Error.Corrupt }
+        if raw.len() > 4194304 - result.sample_bytes {
+            result.samples_truncated = true
+            continue
+        }
         result.sample_bytes += raw.len()
         let .Ok(text) = try std.text.from_utf8_slice(raw) else { fail Error.Corrupt }
         let .Ok(record) = try std.json.decode<LogRecord>(text) else { fail Error.Corrupt }
@@ -180,9 +184,24 @@ pub fn query_logs(mut db: kv.KvDb, s: Scope, q: LogQuery) -> LogResult
     let trace: Vec<u8> = if q.trace_id is .Some(id) { log_id(id, 32)? } else { [] }
     let root = "${prefix(s)}l/"
     let sequence = counter(mut db, "${root}sequence")?
+    if sequence > 100000 { fail .Limit }
+    let use_bounds = !q.full_scan && (q.start_ms != 0 || q.end_ms != std.u64.MAX)
     let result = LogResult { sequence, logs: [] }
     for i in 0..sequence {
         let seq = i + 1
+        if use_bounds {
+            if db.get("${root}z/$seq")? is .Some(bounds) {
+                if bounds.len() != 16 { fail Error.Corrupt }
+                result.index_bytes += bounds.len()
+                let lo = std.bytes.load_u64_le(bounds, 0)
+                let hi = std.bytes.load_u64_le(bounds, 8)
+                if lo > hi || hi == std.u64.MAX { fail Error.Corrupt }
+                if lo >= q.end_ms || hi < q.start_ms {
+                    result.batches_skipped += 1
+                    continue
+                }
+            }
+        }
         let .Some(data) = db.get("${root}p/$seq")? else { fail Error.Corrupt }
         result.projection_bytes += data.len()
         scan_logs(mut db, root, seq, data, q, trace, mut result)?

@@ -62,6 +62,7 @@ test "invalid log batches leave no rows sequence or retry key" {
         let big = LogBatch { logs: [LogRecord { occurred_ms: 0, body: .Str(move text) }] }
         assert try { ingest_logs(mut db, s, big, .None, 2)?; false } catch { Error.Limit => true, _ => ? }
         assert db.get("${prefix(s)}l/r/1/0")?.is_none()
+        assert db.get("${prefix(s)}l/z/1")?.is_none()
         assert query_logs(mut db, s, LogQuery { start_ms: 0, end_ms: 2 })?.sequence == 0
         assert ingest_logs(mut db, s, LogBatch { logs: [log_row(0)] }, .Some("key"), 3)?.accepted == 1
     }
@@ -92,6 +93,11 @@ test "log projection counts exact half-open matches without reading unsampled bo
         let result = query_logs(mut db, s, q)?
         assert result.matched == 2 && result.logs.len() == 1 && result.logs[0].occurred_ms == 10
         assert result.batches_skipped == 1 && result.rows_scanned == 8 && result.sample_bytes > 0
+        q.full_scan = true
+        let full = query_logs(mut db, s, q)?
+        assert full.matched == result.matched && std.json.encode(full.logs) == std.json.encode(result.logs)
+        assert full.rows_scanned == 9 && full.index_bytes == 0 && full.batches_skipped == 0
+        q.full_scan = false
         q.limit = 0
         let count = query_logs(mut db, s, q)?
         assert count.matched == 2 && count.logs.is_empty() && count.sample_bytes == 0
@@ -102,5 +108,94 @@ test "log projection counts exact half-open matches without reading unsampled bo
         q.limit = 0
         q.trace_id = .Some("")
         assert try { query_logs(mut db, s, q)?; false } catch { Error.Invalid => true, _ => ? }
+    }
+}
+
+test "log bounds prune disordered batches before loading projections and match full scans" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-bounds")?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 0 }
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(90), log_row(20)] }, .None, 100)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(25), log_row(10), log_row(22)] }, .None, 101)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(9), log_row(3)] }, .None, 102)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(19), log_row(1)] }, .None, 103)?
+        let q = LogQuery { start_ms: 10, end_ms: 20 }
+        let fast = query_logs(mut db, s, q)?
+        assert fast.index_bytes == 64 && fast.batches_skipped == 2 && fast.rows_scanned == 5
+        assert fast.matched == 2 && fast.logs[0].occurred_ms == 10 && fast.logs[1].occurred_ms == 19
+        let root = "${prefix(s)}l/"
+        let .Some(second) = db.get("${root}p/2")? else { fail Error.Corrupt }
+        let .Some(fourth) = db.get("${root}p/4")? else { fail Error.Corrupt }
+        assert fast.projection_bytes == second.len() + fourth.len()
+        q.full_scan = true
+        let full = query_logs(mut db, s, q)?
+        assert full.matched == fast.matched && std.json.encode(full.logs) == std.json.encode(fast.logs)
+        assert full.index_bytes == 0 && full.batches_skipped == 0 && full.rows_scanned == 9
+        assert full.projection_bytes > fast.projection_bytes
+        q.full_scan = false
+        let remove = kv.WriteBatch.new()
+        remove.delete("${root}z/1")
+        remove.delete("${root}z/4")
+        db.write_batch(remove)?
+        let fallback = query_logs(mut db, s, q)?
+        assert fallback.index_bytes == 32 && fallback.rows_scanned == 7 && fallback.batches_skipped == 1
+        assert fallback.projection_bytes > fast.projection_bytes && fallback.matched == full.matched
+        assert std.json.encode(fallback.logs) == std.json.encode(full.logs)
+        let drop = kv.WriteBatch.new()
+        drop.delete("${root}p/3")
+        db.write_batch(drop)?
+        assert query_logs(mut db, s, q)?.matched == 2
+        q.full_scan = true
+        assert try { query_logs(mut db, s, q)?; false } catch { Error.Corrupt => true, _ => ? }
+    }
+}
+
+test "log bounds reject malformed values only when the query uses the index" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("bad-log-bounds")?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 0 }
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(10)] }, .None, 11)?
+        let q = LogQuery { start_ms: 0, end_ms: 11 }
+        let write = kv.WriteBatch.new()
+        write.put("${prefix(s)}l/z/1", "short")
+        db.write_batch(write)?
+        assert try { query_logs(mut db, s, q)?; false } catch { Error.Corrupt => true, _ => ? }
+        let reverse = std.bytes.Bytes.new()
+        reverse.push_u64_le(15)
+        reverse.push_u64_le(10)
+        let bad = kv.WriteBatch.new()
+        bad.put("${prefix(s)}l/z/1", reverse.view_of())
+        db.write_batch(bad)?
+        assert try { query_logs(mut db, s, q)?; false } catch { Error.Corrupt => true, _ => ? }
+        q.full_scan = true
+        assert query_logs(mut db, s, q)?.matched == 1
+        let all = query_logs(mut db, s, LogQuery { start_ms: 0, end_ms: std.u64.MAX })?
+        assert all.index_bytes == 0 && all.matched == 1
+        let value = std.bytes.Bytes.new()
+        value.push_u64_le(100001)
+        let huge = kv.WriteBatch.new()
+        huge.put("${prefix(s)}l/sequence", value.view_of())
+        db.write_batch(huge)?
+        assert try { query_logs(mut db, s, q)?; false } catch { Error.Limit => true, _ => ? }
+    }
+}
+
+test "log sample byte limit preserves exact counts across batches" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-sample-limit")?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 0 }
+        let text = "a"
+        for i in 0..15 { text.push(text.clone()) }
+        let row = LogRecord { occurred_ms: 1, body: .Str(move text) }
+        let size = std.json.encode(row).len()
+        let batch = LogBatch { logs: Vec.filled<LogRecord>(65, row) }
+        ingest_logs(mut db, s, batch, .None, 2)?
+        ingest_logs(mut db, s, batch, .None, 3)?
+        let result = query_logs(mut db, s, LogQuery { start_ms: 0, end_ms: 2, limit: 130 })?
+        assert result.matched == 130 && result.samples_truncated
+        assert result.logs.len() == 4194304 / size && result.sample_bytes == result.logs.len() * size
     }
 }
