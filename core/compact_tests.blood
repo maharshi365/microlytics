@@ -1,0 +1,33 @@
+namespace microlytics.core
+
+test "sealing preserves historical cuts, retries and a partially refreshed reader" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sealed")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = Scope { project: 3, environment: 0 }
+        {
+            let db = kv.KvDb.open(dir.path())?
+            defer kv.KvDb.close(move db)?
+            let cache = reader_for(s)
+            for i in 1..=131 {
+                let batch = Batch { events: [event(i, 132 - i)] }
+                ingest(mut db, s, batch, i)?
+                if i == 17 { assert refresh(mut db, mut cache)? }
+            }
+            assert compact(mut db, s, 1)?.through == 64
+            assert compact(mut db, s, 10)?.through == 128
+            assert compact(mut db, s, 10)?.blocks == 0
+            assert !db.contains("${prefix(s)}p/64")? && db.contains("${prefix(s)}p/129")?
+            assert refresh(mut db, mut cache)?
+            let cuts: Vec<u64> = [0, 1, 17, 63, 64, 65, 127, 128, 129, 131]
+            for cut in cuts {
+                let q = Query { start_ms: 0, end_ms: 200, at_sequence: .Some(cut) }
+                assert query(mut db, s, q)?.events == cut && read(cache, q)?.events == cut
+            }
+        }
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        assert ingest(mut db, s, Batch { events: [event(1, 131)] }, 999)?.accepted == 0
+        assert query(mut db, s, Query { start_ms: 0, end_ms: 7 })?.events == 6
+    }
+}

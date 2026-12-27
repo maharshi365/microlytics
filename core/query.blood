@@ -42,7 +42,6 @@ priv fn consume(mut state: Accumulator, q: Query, data: [u8]) fails { Error } {
     let names = std.bytes.load_u32_le(data, 20).to_u64()
     if n == 0 || n > 500 || names == 0 || names > n || lo > hi { fail .Corrupt }
     state.counts.parts += 1
-    if state.counts.parts > 100000 { fail .Limit }
     if lo >= q.end_ms || hi < q.start_ms {
         state.counts.skipped += 1
         return
@@ -98,7 +97,7 @@ priv fn prepare(q: Query, available: u64) -> Accumulator fails { Error } {
     let sequence = q.at_sequence ?? available
     if sequence < q.min_sequence { if q.at_sequence.is_some() { fail .Invalid } else { fail .Behind } }
     if sequence > available { fail .Behind }
-    if sequence > 100000 { fail .Limit }
+    if sequence > 6400000 { fail .Limit }
     let state = Accumulator { counts: Counts { sequence } }
     if q.bucket_ms != 0 {
         let n = (q.end_ms - q.start_ms - 1) / q.bucket_ms + 1
@@ -122,7 +121,19 @@ pub fn query(mut db: kv.KvDb, scope: Scope, q: Query) -> Counts
     let root = prefix(scope)
     let current = counter(mut db, "${root}sequence")?
     let state = prepare(q, current)?
-    if state.counts.sequence == current {
+    let sealed = counter(mut db, "${root}sealed")?
+    if sealed > current || sealed % WIDTH != 0 { fail Error.Corrupt }
+    let cut = state.counts.sequence
+    if std.num.min(cut, sealed) / WIDTH + (cut - std.num.min(cut, sealed)) > 100000 { fail .Limit }
+    let index: u64 = 0
+    while index < sealed && index < cut {
+        let block = load_block(mut db, root, index, sealed)?
+        for i in 0..std.num.min(WIDTH, cut - index) {
+            consume(mut state, q, part_at(block, i)?)?
+        }
+        index += WIDTH
+    }
+    if cut == current {
         let fault: Option<Error> = .None
         db.scan_prefix_each_while("${root}p/") { _key, data =>
             if (try consume(mut state, q, data)) is .Err(err) {
@@ -132,7 +143,7 @@ pub fn query(mut db: kv.KvDb, scope: Scope, q: Query) -> Counts
         }?
         if fault is .Some(err) { fail err }
     } else {
-        for i in 0..state.counts.sequence {
+        for i in std.num.min(cut, sealed)..cut {
             let .Some(data) = db.get("${root}p/${i + 1}")? else { fail Error.Corrupt }
             consume(mut state, q, data)?
         }
@@ -158,8 +169,11 @@ pub fn refresh(mut db: kv.KvDb, mut reader: ReadView) -> bool
     let current = counter(mut db, "${root}sequence")?
     if current < reader.parts.len() { fail Error.Corrupt }
     if current > 100000 { return false }
+    let sealed = counter(mut db, "${root}sealed")?
+    if sealed > current || sealed % WIDTH != 0 { fail Error.Corrupt }
     while reader.parts.len() < current {
-        let .Some(data) = db.get("${root}p/${reader.parts.len() + 1}")? else { fail Error.Corrupt }
+        let index = reader.parts.len()
+        let data = load_block(mut db, root, index, sealed)?
         if reader.bytes + data.len() > 33554432 {
             reader.parts = []
             reader.bytes = 0
@@ -167,7 +181,13 @@ pub fn refresh(mut db: kv.KvDb, mut reader: ReadView) -> bool
             return false
         }
         reader.bytes += data.len()
-        reader.parts.push(move data)
+        if index < sealed {
+            for i in (index % WIDTH)..WIDTH {
+                let part = part_at(data, i)?
+                let offset = part_offset(data, i)
+                reader.parts.push(data.slice(offset, offset + part.len()))
+            }
+        } else { reader.parts.push(move data) }
     }
     true
 }
