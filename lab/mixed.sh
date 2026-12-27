@@ -55,7 +55,6 @@ sender "$port" "$seed" "$sessions"
 kill -9 "$server"
 wait "$server" 2>/dev/null || :
 server=
-port=8081
 start
 sender "$port" "$seed" "$sessions" verify
 sender "$port" "$seed" "$sessions"

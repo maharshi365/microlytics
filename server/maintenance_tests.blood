@@ -1,13 +1,24 @@
 namespace microlytics.maintenance
 
-test "local compaction interval is opt in and at least 100 ms" {
-    assert interval(.None)? == 0
+test "local compaction defaults to one second and clamps to at least 100 ms" {
+    assert interval(.None)? == 1000
     assert interval(.Some("0"))? == 0
     assert interval(.Some("1"))? == 100
     assert interval(.Some("100"))? == 100
     assert interval(.Some("2500"))? == 2500
     let invalid: Option<u64> = try interval(.Some("invalid"))
     let overflow: Option<u64> = try interval(.Some("18446744073709551616"))
+    assert invalid.is_none()
+    assert overflow.is_none()
+}
+
+test "checkpoint interval is opt in and safe to convert to nanoseconds" {
+    assert checkpoint_interval(.None)? == 0
+    assert checkpoint_interval(.Some("0"))? == 0
+    assert checkpoint_interval(.Some("1"))? == 1000
+    assert checkpoint_interval(.Some("2500"))? == 2500
+    let invalid: Option<u64> = try checkpoint_interval(.Some("invalid"))
+    let overflow: Option<u64> = try checkpoint_interval(.Some("18446744073710"))
     assert invalid.is_none()
     assert overflow.is_none()
 }

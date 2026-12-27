@@ -69,32 +69,55 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
         std.sys.Stdio.eprintln("invalid MICROLYTICS_COMPACT_MS (expected milliseconds; 0 disables)")
         return 2
     }
+    let interval: Option<u64> = try microlytics.maintenance.checkpoint_interval(std.sys.Env.var("MICROLYTICS_CHECKPOINT_MS"))
+    let .Some(checkpoint_ms) = interval else {
+        std.sys.Stdio.eprintln("invalid MICROLYTICS_CHECKPOINT_MS (expected milliseconds; 0 disables)")
+        return 2
+    }
     let scope = microlytics.core.Scope { project, environment }
     let store = std.sync.Mutex.new(kv.KvDb.open(args[1])?)
     defer close(move store)?
     let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
     defer drop_cache(move cache)
-    let schedule = microlytics.maintenance.Schedule.new(compact_ms, std.sys.Clock.now() / 1000000)
-    let maintenance_failed = false
-    provide { microlytics.api.Api(store, cache, scope, move token, move write_token, recordings) } {
-        if compact_ms == 0 {
-            http.serve(port.to_u16())?
-        } else {
-            http.serve_with(port.to_u16(), http.ServeOptions { tick_ms: .Some(compact_ms) }) { now_ms =>
-                if !schedule.due(now_ms) { return .Continue }
-                let _ = try {
-                    store.try_with { mut db => microlytics.core.compact(mut db, scope, 1)? }
-                } catch {
-                    _ => {
-                        std.sys.Stdio.eprintln("microlytics: periodic local compaction failed; stopping server")
-                        maintenance_failed = true
-                        return .Stop
-                    }
-                }
-                .Continue
-            }?
+    let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus { enabled: checkpoint_ms != 0 })
+    defer microlytics.maintenance.drop_backup(move backup)
+    let listener = listen_with_retry(port.to_u16())?
+    defer std.sys.Net.close(move listener)?
+    provide { microlytics.api.Api(store, cache, scope, move token, move write_token, recordings, backup) } {
+        if checkpoint_ms == 0 { return serve(store, scope, listener, compact_ms)? }
+        let .Ok(bucket) = try microlytics.remote.bucket_config() else {
+            backup.with { mut state => state.last_error = "Config" }
+            return serve(store, scope, listener, compact_ms)?
+        }
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let worker = fork { microlytics.maintenance.run_backup(store, scope, bucket, backup, checkpoint_ms) }
+                defer std.tasks.Task.cancel(move worker)
+                serve(store, scope, listener, compact_ms)?
+            }
         }
     }
+}
+
+priv fn serve(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, listener: std.os.Fd,
+    compact_ms: u64) -> u8
+    needs { http.App, std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
+    let tick_ms: Option<u64> = if compact_ms == 0 { .None } else { .Some(compact_ms) }
+    let schedule = microlytics.maintenance.Schedule.new(compact_ms, std.sys.Clock.now() / 1000000)
+    let maintenance_failed = false
+    http.serve_on(listener, http.ServeOptions { tick_ms }) { now_ms =>
+        if !schedule.due(now_ms) { return .Continue }
+        let _ = try {
+            store.try_with { mut db => microlytics.core.compact(mut db, scope, 1)? }
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("microlytics: periodic local compaction failed; stopping server")
+                maintenance_failed = true
+                return .Stop
+            }
+        }
+        .Continue
+    }?
     if maintenance_failed { 1 } else { 0 }
 }
 

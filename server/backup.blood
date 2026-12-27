@@ -1,0 +1,65 @@
+namespace microlytics.maintenance
+
+pub fn drop_backup(move backup: std.sync.Mutex<BackupStatus>) {
+    let _ = std.sync.Mutex.into_inner(move backup)
+}
+
+priv fn publish_changed(store: std.sync.Mutex<kv.KvDb>, s: microlytics.core.Scope,
+    b: microlytics.remote.Bucket, previous: BackupStatus) -> Option<microlytics.remote.Checkpoint>
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+    fails { kv.Error, microlytics.core.Error, microlytics.remote.Remote } {
+    let captured: Option<microlytics.remote.Capture> = store.with { mut db =>
+        let local = microlytics.core.status(mut db, s)?
+        if previous.last_error.is_empty() && local.sequence == previous.sequence &&
+            local.log_sequence == previous.log_sequence && local.recording_revision == previous.recording_revision {
+            return .None
+        }
+        .Some(microlytics.remote.capture(mut db, s, b)?)
+    }
+    let .Some(snapshot) = move captured else { return .None }
+    let receipt = microlytics.remote.publish(move snapshot, b)?
+    store.with { mut db => microlytics.remote.acknowledge(mut db, s, b, receipt)? }
+    .Some(move receipt)
+}
+
+priv fn attempt(store: std.sync.Mutex<kv.KvDb>, s: microlytics.core.Scope,
+    b: microlytics.remote.Bucket, backup: std.sync.Mutex<BackupStatus>)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let previous = backup.with { mut state => state.clone() }
+    let result: Result<Option<microlytics.remote.Checkpoint>, str> = try {
+        .Ok(publish_changed(store, s, b, previous)?)
+    } catch {
+        microlytics.remote.Remote.TooLarge => .Err("TooLarge")
+        microlytics.remote.Remote.Stale => .Err("Stale")
+        microlytics.remote.Remote.Transport => .Err("Transport")
+        microlytics.remote.Remote.Denied => .Err("Denied")
+        microlytics.remote.Remote.Config => .Err("Config")
+        microlytics.remote.Remote.Damaged => .Err("Damaged")
+        microlytics.remote.Remote.Rejected => .Err("Rejected")
+        _ => .Err("Local")
+    }
+    if result is .Err(message) {
+        backup.with { mut state => state.last_error = message.clone() }
+    }
+    if result is .Ok(.Some(receipt)) {
+        let now = std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1000000
+        backup.with { mut state =>
+            state = BackupStatus { enabled: true, sequence: receipt.sequence, log_sequence: receipt.log_sequence,
+                recording_revision: receipt.recording_revision, bytes: receipt.bytes,
+                generation: receipt.generation.clone(), last_success_ms: now }
+        }
+    }
+}
+
+pub fn run_backup(store: std.sync.Mutex<kv.KvDb>, s: microlytics.core.Scope, bucket: microlytics.remote.Bucket,
+    backup: std.sync.Mutex<BackupStatus>, ms: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, std.tasks.Tasks } {
+    let config = http.ClientFetchConfig { allow_http: bucket.lab, allow_private_ips: bucket.lab }
+    provide { http.DnsLookup, http.ClientFetch(config) } {
+        loop {
+            std.tasks.sleep(std.time.millis(ms.to_i64())) catch { std.tasks.Cancelled {} => return }
+            attempt(store, s, bucket, backup)
+        }
+    }
+}

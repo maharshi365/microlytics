@@ -1,0 +1,66 @@
+namespace microlytics
+
+priv layer BusyListener(until: u64, code: i32): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        if std.sys.Clock.now() < until { fail std.sys.io_of(code, addr.text()) }
+        std.sys.Net.listen(addr, options)?
+    }
+    ..
+}
+
+test "listener recovers when the previous bind clears" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Stdio.Capture, BusyListener(20000000, std.os.EADDRINUSE) } {
+        let listener = listen_with_retry(0)?
+        defer std.sys.Net.close(move listener)?
+        assert std.sys.Net.local_port(listener)? != 0
+        assert std.sys.Clock.now() == 20000000
+    }
+}
+
+priv fn expect_bind_error(code: i32, elapsed: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let listener = try { listen_with_retry(8080)? } catch {
+        std.sys.IoError { kind, path } => {
+            assert kind == std.sys.io_of(code, "").kind
+            assert path == "127.0.0.1:8080"
+            assert std.sys.Clock.now() == elapsed
+            return
+        }
+    }
+    std.sys.Net.close(move listener)?
+    assert false
+}
+
+test "listener gives up on a persistent address conflict after 250 ms" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Stdio.Capture, BusyListener(std.u64.MAX, std.os.EADDRINUSE) } {
+        expect_bind_error(std.os.EADDRINUSE, 250000000)?
+    }
+}
+
+test "listener returns permission errors without sleeping" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Stdio.Capture, BusyListener(std.u64.MAX, std.os.EACCES) } {
+        expect_bind_error(std.os.EACCES, 0)?
+    }
+}
+
+test "listener cannot share a live loopback port" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let owner = http.listen(0)?
+        defer std.sys.Net.close(move owner)?
+        let port = std.sys.Net.local_port(owner)?
+        let duplicate = try { listen_with_retry(port)? } catch {
+            std.sys.IoError { kind, .. } => {
+                // Windows exclusive binds can report access denied.
+                if kind == .Denied {
+                    assert std.sys.Clock.now() == 0
+                } else {
+                    assert kind == std.sys.io_of(std.os.EADDRINUSE, "").kind
+                    assert std.sys.Clock.now() == 250000000
+                }
+                return
+            }
+        }
+        std.sys.Net.close(move duplicate)?
+        assert false
+    }
+}

@@ -5,6 +5,46 @@ priv const UPLOAD: u32 = 5
 priv const OTLP: u32 = 10
 priv const LOG_BATCH: u32 = 11
 priv const LOG_QUERY: u32 = 12
+priv const STATUS: u32 = 13
+
+@derive(std.Json)
+priv struct RemoteStatus {
+    pub enabled: bool
+    pub sequence: u64
+    pub log_sequence: u64
+    pub recording_revision: u64
+    pub bytes: u64
+    pub max_bytes: u64
+    pub generation: str
+    pub last_success_ms: u64
+    pub last_error: str
+    pub backed_up: bool
+}
+
+@derive(std.Json)
+priv struct ServiceStatus {
+    pub local: microlytics.core.LocalStatus
+    pub remote: RemoteStatus
+}
+
+priv fn service_status(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope,
+    backup: std.sync.Mutex<microlytics.maintenance.BackupStatus>) -> ServiceStatus
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    let remote = backup.with { mut state =>
+        RemoteStatus {
+            enabled: state.enabled, sequence: state.sequence, log_sequence: state.log_sequence,
+            recording_revision: state.recording_revision, generation: state.generation.clone(),
+            bytes: state.bytes, max_bytes: state.max_bytes,
+            last_success_ms: state.last_success_ms, last_error: state.last_error.clone(), backed_up: false
+        }
+    }
+    let local = store.with { mut db => microlytics.core.status(mut db, scope)? }
+    remote.backed_up = remote.enabled && remote.last_error.is_empty() &&
+        !remote.generation.is_empty() && remote.last_success_ms > 0 &&
+        remote.sequence == local.sequence && remote.log_sequence == local.log_sequence &&
+        remote.recording_revision == local.recording_revision
+    ServiceStatus { local, remote }
+}
 
 @derive(std.Json)
 priv struct Status { pub code: u64, pub message: str }
@@ -154,10 +194,12 @@ priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<micro
 }
 
 pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mutex<microlytics.core.ReadView>,
-    scope: microlytics.core.Scope, move token: str, move write_token: Option<str>, recordings: bool):
+    scope: microlytics.core.Scope, move token: str, move write_token: Option<str>, recordings: bool,
+    backup: view std.sync.Mutex<microlytics.maintenance.BackupStatus>):
     http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/v1/scope", 0)?
+        b.add(.Get, "/v1/status", STATUS)?
         b.add(.Post, "/v1/events", EVENTS)?
         b.add(.Post, "/v1/query", 2)?
         b.add(.Post, "/v1/timeline", 3)?
@@ -183,6 +225,7 @@ pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mut
         }
         if http.unmatched_response(req) is .Some(answer) { return answer }
         try {
+            if route == STATUS { return http.Response.json(200, service_status(store, scope, backup)?) }
             respond(store, view_cache, scope, req, recordings, admin)?
         } catch {
             microlytics.core.Error.Invalid => problem(route, 400, "invalid", "Invalid request")

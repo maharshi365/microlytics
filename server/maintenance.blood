@@ -1,9 +1,29 @@
 namespace microlytics.maintenance
 
 pub fn interval(value: Option<str>) -> u64 fails { std.Malformed, std.Overflow } {
-    let .Some(text) = value else { return 0 }
+    let .Some(text) = value else { return 1000 }
     let ms = std.num.parse_u64(text)?
     if ms == 0 { 0 } else { std.num.max(ms, 100) }
+}
+
+pub fn checkpoint_interval(value: Option<str>) -> u64 fails { std.Malformed, std.Overflow } {
+    let .Some(text) = value else { return 0 }
+    let ms = std.num.parse_u64(text)?
+    if ms > std.i64.MAX.to_u64() / 1000000 { fail std.Overflow {} }
+    if ms == 0 { 0 } else { std.num.max(ms, 1000) }
+}
+
+@derive(std.Json)
+pub struct BackupStatus {
+    pub enabled: bool = false
+    pub sequence: u64 = 0
+    pub log_sequence: u64 = 0
+    pub recording_revision: u64 = 0
+    pub bytes: u64 = 0
+    pub max_bytes: u64 = microlytics.remote.MAX_CHECKPOINT
+    pub generation: str = ""
+    pub last_success_ms: u64 = 0
+    pub last_error: str = ""
 }
 
 @derive(Copy)

@@ -1,0 +1,48 @@
+namespace microlytics.maintenance
+
+test "live checkpoint retries failures, skips unchanged data and detects recording-only changes" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("live-backup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
+        defer kv.KvDb.close(std.sync.Mutex.into_inner(move store))?
+        let backup = std.sync.Mutex.new(BackupStatus { enabled: true })
+        defer drop_backup(move backup)
+        let s = microlytics.core.Scope { project: 3, environment: 1 }
+        let b = microlytics.remote.Bucket { host: "checkpoint.invalid", bucket: "tests", aws_region: "us-east-1",
+            access: "test", secret: "test-only", lab: false }
+        let head = "/tests/${microlytics.core.prefix(s)}latest"
+        attempt(store, s, b, backup)
+        assert http.ClientStubCtrl.request_count() == 0
+        store.with { mut db =>
+            let row = microlytics.core.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
+            microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 13)?
+        }
+        http.ClientStubCtrl.on_get(head, 403, b.secret)
+        attempt(store, s, b, backup)
+        let failed = backup.with { mut state => state.clone() }
+        assert failed.last_error == "Denied"
+        assert failed.generation.is_empty() && failed.last_success_ms == 0 && failed.sequence == 0
+        store.with { mut db =>
+            let log = microlytics.core.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") }
+            microlytics.core.ingest_logs(mut db, s, microlytics.core.LogBatch { logs: [move log] }, .None, 14)?
+            microlytics.core.append_chunk(mut db, s, 9, 0, "recording")?
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(head, 404, "")
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
+        attempt(store, s, b, backup)
+        let saved = backup.with { mut state => state.clone() }
+        assert saved.last_error.is_empty() && saved.last_success_ms > 0 && !saved.generation.is_empty()
+        assert saved.bytes > 0 && saved.bytes <= saved.max_bytes
+        assert saved.sequence == 1 && saved.log_sequence == 1 && saved.recording_revision == 1
+        http.ClientStubCtrl.clear_requests()
+        attempt(store, s, b, backup)
+        assert http.ClientStubCtrl.request_count() == 0
+        store.with { mut db => microlytics.core.erase_recording(mut db, s, 9)? }
+        attempt(store, s, b, backup)
+        let stale = backup.with { mut state => state.clone() }
+        assert stale.last_error == "Stale" && stale.recording_revision == 1
+        assert stale.last_success_ms == saved.last_success_ms && stale.bytes == saved.bytes
+    }
+}
