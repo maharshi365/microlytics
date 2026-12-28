@@ -36,6 +36,7 @@ priv fn timeline_seed(mut db: kv.KvDb, root: str, state: Session, page: Page, mu
     if !dense_start(first) { fail Error.Corrupt }
     let received_ms = std.bytes.load_u64_le(link, 8)
     let .Some(data) = db.get("${root}d/$first")? else { fail Error.Corrupt }
+    if !data.is_empty() && data[0] == 2 { data = expand_dense(data)? }
     let matched = false
     for offset in 0..500 {
         let id = first + offset
@@ -96,8 +97,7 @@ pub fn timeline(mut db: kv.KvDb, s: Scope, page: Page) -> Timeline
             dense_event(seed, row.id)?
         } else {
             let .Some(data) = db.get("${root}e/${row.id}")? else { fail Error.Corrupt }
-            let .Ok(text) = try std.text.from_utf8_slice(data) else { fail Error.Corrupt }
-            let .Ok(e) = try std.json.decode<Event>(text) else { fail Error.Corrupt }
+            let e = decode_event_record(data)?
             if e.session != page.session || e.actor != state.actor || e.id != row.id ||
                 e.occurred_ms != row.occurred_ms { fail Error.Corrupt }
             move e
@@ -123,8 +123,13 @@ priv fn commit_recording(mut db: kv.KvDb, s: Scope, id: u64, state: Session, mut
     if revision == std.u64.MAX { fail .Limit }
     let next = std.bytes.Bytes.new()
     next.push_u64_le(revision + 1)
-    writes.put("${prefix(s)}recording_revision", next.view_of())
-    writes.put("${prefix(s)}s/$id", std.json.encode(state))
+    let root = prefix(s)
+    writes.put("${root}recording_revision", next.view_of())
+    if binary_enabled(mut db, root)? {
+        writes.put("${root}s/$id", encode_session_record(state))
+    } else {
+        writes.put("${root}s/$id", std.json.encode(state))
+    }
     db.write_batch(writes)?
 }
 

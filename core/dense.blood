@@ -1,20 +1,100 @@
 namespace microlytics.core
 
+pub fn ingest_vectors(mut db: kv.KvDb, s: Scope, columns: EventColumns, now_ms: u64, dense: bool) -> Vec<Receipt>
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let n = columns.ids.len()
+    if s.project == 0 || n == 0 || columns.sessions.len() != n || columns.actors.len() != n ||
+        columns.occurred_ms.len() != n || columns.name.is_empty() || columns.name.len() > 128 { fail .Invalid }
+    if n > 10000 { fail .Limit }
+    for i in 0..n {
+        if columns.ids[i] == 0 || !dense_row_valid(columns.actors[i], columns.sessions[i], columns.occurred_ms[i]) {
+            fail .Invalid
+        }
+    }
+    let count = (n + 499) / 500
+    if dense && n % 500 == 0 {
+        let root = prefix(s)
+        let initial = counter(mut db, "${root}sequence")?
+        let tx = Ingestion { sequence: initial, binary: binary_enabled(mut db, root)?,
+            writes: kv.WriteBatch.with_capacity(count * 25000) }
+        let receipts = Vec.with_capacity<Receipt>(count)
+        if stage_vectors(mut db, mut tx, root, columns, now_ms, mut receipts)? {
+            commit_dense(mut db, mut tx, root, initial)?
+            return receipts
+        }
+    }
+    let batches = Vec.with_capacity<Batch>(count)
+    for block in 0..count {
+        let start = block * 500
+        let end = std.num.min(n, start + 500)
+        let events = Vec.with_capacity<Event>(end - start)
+        for i in start..end {
+            events.push(Event { id: columns.ids[i], actor: columns.actors[i], session: columns.sessions[i],
+                occurred_ms: columns.occurred_ms[i], name: columns.name.clone() })
+        }
+        batches.push(Batch { events: move events })
+    }
+    ingest_group(mut db, s, batches, Vec.filled(count, now_ms))?
+}
+
+priv fn stage_vectors(mut db: kv.KvDb, mut tx: Ingestion, root: str, c: EventColumns,
+    now_ms: u64, mut receipts: Vec<Receipt>) -> bool needs { std.sys.Fs } fails { kv.Error, Error } {
+    let stage = DenseStage {}
+    let data = std.bytes.Bytes.with_capacity(10 + c.name.len() + 500 * 24)
+    let projection = std.bytes.Bytes.with_capacity(25 + c.name.len() + 500 * 26)
+    let codes: [u8; 1000] = [0; 1000]
+    for block in 0..(c.ids.len() / 500) {
+        let start = block * 500
+        let end = start + 500
+        let first = c.ids[start]
+        if tx.sequence == std.u64.MAX || !dense_start(first) { return false }
+        for i in 0..500 {
+            if c.ids[start + i] != first + i { return false }
+        }
+        if !begin_dense(mut db, mut stage, root, first, now_ms, tx.pending.len())? { return false }
+        data.clear()
+        data.push_byte(1)
+        data.push_u64_le(first)
+        data.push_byte(c.name.len().to_u8())
+        data.push_str(c.name)
+        let lo = std.u64.MAX
+        let hi: u64 = 0
+        for i in start..end {
+            let actor = c.actors[i]
+            let session = c.sessions[i]
+            let time = c.occurred_ms[i]
+            if !stage_dense_session(mut db, mut tx, mut stage, root, session, actor, time)? { return false }
+            data.push_u64_le(actor)
+            data.push_u64_le(session)
+            data.push_u64_le(time)
+            lo = std.num.min(lo, time)
+            hi = std.num.max(hi, time)
+        }
+        projection.clear()
+        projection.push_u64_le(lo)
+        projection.push_u64_le(hi)
+        projection.push_u32_le(500)
+        projection.push_u32_le(1)
+        projection.push_byte(c.name.len().to_u8())
+        projection.push_str(c.name)
+        projection.push_bytes(codes)
+        for i in start..end { projection.push_u64_le(c.occurred_ms[i]) }
+        for i in start..end { projection.push_u64_le(c.actors[i]) }
+        for i in start..end { projection.push_u64_le(c.sessions[i]) }
+        receipts.push(put_dense(mut tx, root, first, now_ms, data.view_of(), projection.view_of())?)
+    }
+    true
+}
+
 pub fn ingest_columns(mut db: kv.KvDb, s: Scope, batches: [Batch], now_ms: u64) -> Vec<Receipt>
     needs { std.sys.Fs } fails { Error, kv.Error } {
     if s.project != 0 && !batches.is_empty() && batches.len() <= 20 {
         let root = prefix(s)
         let initial = counter(mut db, "${root}sequence")?
-        let tx = Ingestion { sequence: initial }
+        let tx = Ingestion { sequence: initial, binary: binary_enabled(mut db, root)? }
         let receipts = Vec.with_capacity<Receipt>(batches.len())
         if stage_columns(mut db, mut tx, root, batches, now_ms, mut receipts)? {
-            if initial == 0 || counter(mut db, "${root}dense_sequence")? == initial {
-                let value = std.bytes.Bytes.with_capacity(8)
-                value.push_u64_le(tx.sequence)
-                tx.writes.put("${root}dense_sequence", value.view_of())
-            }
-            finish_ingestion(mut tx, root)
-            db.write_batch_with(tx.writes, .Stable)?
+            commit_dense(mut db, mut tx, root, initial)?
             return receipts
         }
     }
@@ -23,42 +103,75 @@ pub fn ingest_columns(mut db: kv.KvDb, s: Scope, batches: [Batch], now_ms: u64) 
 
 priv fn stage_columns(mut db: kv.KvDb, mut tx: Ingestion, root: str, batches: [Batch],
     now_ms: u64, mut receipts: Vec<Receipt>) -> bool needs { std.sys.Fs } fails { kv.Error, Error } {
-    let blocks = Set.new<u64>()
+    let stage = DenseStage {}
     let indexes = Vec.with_capacity<u64>(500)
     for i in 0..500 { indexes.push(i) }
-    let key = std.bytes.Bytes.with_capacity(root.len() + 22)
-    let link = std.bytes.Bytes.with_capacity(16)
     for batch in batches {
         if batch.events.len() != 500 || tx.sequence == std.u64.MAX { return false }
         let .Ok(data) = try encode_dense(batch.events) else { return false }
         let first = batch.events[0].id
-        if !blocks.insert(first) || !dense_available(mut db, root, first)? { return false }
-        link.clear()
-        link.push_u64_le(first)
-        link.push_u64_le(now_ms)
-        // Pending sessions keep insertion order. Earlier slots belong to other blocks.
-        let start = tx.pending.len()
+        if !begin_dense(mut db, mut stage, root, first, now_ms, tx.pending.len())? { return false }
         for e in batch.events {
-            if tx.pending.index_of_opt(e.session) is .Some(i) {
-                if i < start { return false }
-                let states = tx.pending.values_view_mut()
-                if states[i].actor != e.actor { return false }
-                states[i].events += 1
-                states[i].first_ms = std.num.min(states[i].first_ms, e.occurred_ms)
-                states[i].last_ms = std.num.max(states[i].last_ms, e.occurred_ms)
-            } else {
-                index_key(mut key, root, "s/", e.session)
-                if db.get(key.view_of())?.is_some() { return false }
-                tx.pending.insert(e.session, Session { actor: e.actor, session: e.session,
-                    first_ms: e.occurred_ms, last_ms: e.occurred_ms, events: 1 })
-                index_key(mut key, root, "j/", e.session)
-                tx.writes.put(key.view_of(), link.view_of())
-            }
+            if !stage_dense_session(mut db, mut tx, mut stage, root, e.session, e.actor, e.occurred_ms)? { return false }
         }
-        tx.sequence += 1
-        tx.writes.put("${root}d/$first", data)
-        tx.writes.put("${root}p/${tx.sequence}", pack(batch.events, indexes).view_of())
-        receipts.push(Receipt { sequence: tx.sequence, accepted: 500, duplicates: 0, received_ms: now_ms })
+        receipts.push(put_dense(mut tx, root, first, now_ms, data, pack(batch.events, indexes).view_of())?)
     }
     true
+}
+
+priv struct DenseStage {
+    blocks: Set<u64> = Set.new()
+    key: std.bytes.Bytes = std.bytes.Bytes.new()
+    link: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    start: u64 = 0
+}
+
+priv fn begin_dense(mut db: kv.KvDb, mut stage: DenseStage, root: str, first: u64, now_ms: u64,
+    start: u64) -> bool needs { std.sys.Fs } fails { kv.Error, Error } {
+    if !stage.blocks.insert(first) || !dense_available(mut db, root, first)? { return false }
+    stage.link.clear()
+    stage.link.push_u64_le(first)
+    stage.link.push_u64_le(now_ms)
+    stage.start = start
+    true
+}
+
+priv fn stage_dense_session(mut db: kv.KvDb, mut tx: Ingestion, mut stage: DenseStage, root: str,
+    session: u64, actor: u64, time: u64) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    if tx.pending.index_of_opt(session) is .Some(i) {
+        // Pending sessions keep insertion order. Earlier slots belong to other blocks.
+        if i < stage.start { return false }
+        let states = tx.pending.values_view_mut()
+        if states[i].actor != actor { return false }
+        states[i].events += 1
+        states[i].first_ms = std.num.min(states[i].first_ms, time)
+        states[i].last_ms = std.num.max(states[i].last_ms, time)
+    } else {
+        index_key(mut stage.key, root, "s/", session)
+        if db.get(stage.key.view_of())?.is_some() { return false }
+        tx.pending.insert(session, Session { actor, session, first_ms: time, last_ms: time, events: 1 })
+        index_key(mut stage.key, root, "j/", session)
+        tx.writes.put(stage.key.view_of(), stage.link.view_of())
+    }
+    true
+}
+
+priv fn put_dense(mut tx: Ingestion, root: str, first: u64, now_ms: u64, data: [u8], projection: [u8]) -> Receipt
+    fails { Error } {
+    tx.sequence += 1
+    if tx.binary { tx.writes.put("${root}d/$first", compact_dense(data)?) }
+    else { tx.writes.put("${root}d/$first", data) }
+    tx.writes.put("${root}p/${tx.sequence}", projection)
+    Receipt { sequence: tx.sequence, accepted: 500, duplicates: 0, received_ms: now_ms }
+}
+
+priv fn commit_dense(mut db: kv.KvDb, mut tx: Ingestion, root: str, initial: u64)
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    if initial == 0 || counter(mut db, "${root}dense_sequence")? == initial {
+        let value = std.bytes.Bytes.with_capacity(8)
+        value.push_u64_le(tx.sequence)
+        tx.writes.put("${root}dense_sequence", value.view_of())
+    }
+    finish_ingestion(mut tx, root)
+    db.write_batch_with(tx.writes, .Stable)?
 }

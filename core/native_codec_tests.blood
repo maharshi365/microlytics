@@ -1,0 +1,123 @@
+namespace microlytics.core
+
+priv fn native_fixture() -> Vec<u8> {
+    // Python struct.pack with zlib.crc32.
+    [77, 76, 78, 49, 2, 0, 0, 0, 2, 1, 2, 4, 8, 195, 169,
+        0, 0, 0, 0, 0, 0, 0, 0, 255, 1,
+        10, 0, 0, 0, 0, 0, 0, 0, 1, 2, 255, 255,
+        20, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 2, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+        223, 28, 221, 200]
+}
+
+priv fn native_frame(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(body)
+    out.push_u32_le(std.hash.crc32(body))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "native decodes independent mixed width unsigned fixture" {
+    let cols = decode_native(native_fixture())?
+    assert cols.name == "é"
+    assert cols.ids == [255, 1]
+    assert cols.sessions == [523, 65545]
+    assert cols.actors == [4294967315, 22]
+    assert cols.occurred_ms == [9223372036854775811, 0]
+}
+
+test "event columns reject unknown JSON fields" {
+    let json = r#"{"ids":[1],"sessions":[2],"actors":[3],"occurred_ms":[0],"name":"x","extra":1}"#
+    assert (try std.json.decode<EventColumns>(json)).is_err()
+}
+
+test "native accepts maximum rows and name with consecutive and constant columns" {
+    let body = std.bytes.Bytes.new()
+    body.push_str("MLN1")
+    body.push_u32_le(10000)
+    body.push_byte(128)
+    body.push_byte(255)
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_byte(255)
+    let name = ""
+    for i in 0..64 { name.push("é") }
+    body.push_str(name)
+    body.push_u64_le(std.u64.MAX - 9999)
+    body.push_u64_le(1)
+    body.push_u64_le(std.u64.MAX)
+    body.push_u64_le(std.u64.MAX - 10000)
+    let cols = decode_native(native_frame(body.view_of()))?
+    assert cols.name == name
+    assert cols.ids.len() == 10000 && cols.sessions.len() == 10000
+    assert cols.actors.len() == 10000 && cols.occurred_ms.len() == 10000
+    for i in 0..10000 {
+        assert cols.ids[i] == std.u64.MAX - 9999 + i
+        assert cols.sessions[i] == 1 && cols.actors[i] == std.u64.MAX
+        assert cols.occurred_ms[i] == std.u64.MAX - 10000 + i
+    }
+    body.put_u64_le(141, std.u64.MAX - 9998)
+    assert (try decode_native(native_frame(body.view_of()))) is .Err(.Invalid)
+}
+
+test "native rejects corruption and every truncation even with a new checksum" {
+    let packet = native_fixture()
+    for i in 0..packet.len() {
+        packet[i] = packet[i] ^ 1
+        assert (try decode_native(packet)).is_err()
+        packet[i] = packet[i] ^ 1
+    }
+    let end = packet.len() - 4
+    packet[end] = packet[end] ^ 1
+    assert (try decode_native(packet)) is .Err(.Invalid)
+    packet[end] = packet[end] ^ 1
+    for i in 0..end {
+        assert (try decode_native(native_frame(packet[0..i]))) is .Err(.Invalid)
+    }
+    assert (try decode_native(native_frame(packet[0..end + 1]))) is .Err(.Invalid)
+}
+
+test "native validates header, utf8, modes and decoded values with valid checksums" {
+    let packet = native_fixture()
+    let body = packet.slice(0, packet.len() - 4)
+    let offsets: Vec<u64> = [0, 4, 8, 8, 9, 10, 11, 12, 14, 24, 60]
+    let replacements: Vec<u8> = [0, 0, 0, 129, 3, 5, 7, 254, 255, 0, 128]
+    for i in 0..offsets.len() {
+        let at = offsets[i]
+        body[at] = replacements[i]
+        assert (try decode_native(native_frame(body))) is .Err(.Invalid)
+        body[at] = packet[at]
+    }
+    for i in 69..77 { body[i] = 255 }
+    assert (try decode_native(native_frame(body))) is .Err(.Invalid)
+}
+
+test "native checks all constant identifiers and accepts timestamp zero" {
+    let body = std.bytes.Bytes.new()
+    body.push_str("MLN1")
+    body.push_u32_le(1)
+    body.push_byte(1)
+    body.push_u32_le(0)
+    body.push_str("x")
+    for i in 0..3 { body.push_u64_le(1) }
+    body.push_u64_le(0)
+    let cols = decode_native(native_frame(body.view_of()))?
+    assert cols.name == "x" && cols.occurred_ms == [0]
+    for i in 0..3 {
+        body.put_u64_le(14 + i * 8, 0)
+        assert (try decode_native(native_frame(body.view_of()))) is .Err(.Invalid)
+        body.put_u64_le(14 + i * 8, 1)
+    }
+    body.put_u64_le(38, std.u64.MAX)
+    assert (try decode_native(native_frame(body.view_of()))) is .Err(.Invalid)
+}
+
+test "native distinguishes size limits from malformed frames" {
+    let packet = native_fixture()
+    packet[4] = 17
+    packet[5] = 39
+    assert (try decode_native(native_frame(packet[0..packet.len() - 4]))) is .Err(.Limit)
+    let bytes = Vec.filled<u8>(1048577, 0)
+    assert (try decode_native(bytes[0..1048576])) is .Err(.Invalid)
+    assert (try decode_native(bytes)) is .Err(.Limit)
+}

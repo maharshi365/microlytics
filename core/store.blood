@@ -51,9 +51,24 @@ priv fn read_session(mut db: kv.KvDb, key: [u8], mut data: std.bytes.Bytes) -> O
     needs { std.sys.Fs } fails { kv.Error, Error } {
     data.clear()
     if !db.get_into(key, mut data)? { return .None }
-    if !std.bytes.is_valid_utf8(data.view_of()) { fail Error.Corrupt }
-    let .Ok(value) = try std.json.decode_bytes<Session>(data.view_of()) else { fail Error.Corrupt }
-    .Some(value)
+    .Some(decode_session_record(data.view_of())?)
+}
+
+// Writer-local policy. Restoring a checkpoint must not change how this process writes.
+priv fn binary_enabled(mut db: kv.KvDb, root: str) -> bool needs { std.sys.Fs } fails { kv.Error, Error } {
+    let .Some(value) = db.get("config/binary/$root")? else { return false }
+    if value.len() != 1 || value[0] != 1 { fail Error.Corrupt }
+    true
+}
+
+pub fn binary_writes(mut db: kv.KvDb, s: Scope, enabled: bool)
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let root = prefix(s)
+    if binary_enabled(mut db, root)? == enabled { return }
+    let writes = kv.WriteBatch.new()
+    if enabled { writes.put("config/binary/$root", [1]) }
+    else { writes.delete("config/binary/$root") }
+    db.write_batch_with(writes, .Stable)?
 }
 
 pub fn session(mut db: kv.KvDb, s: Scope, id: u64) -> Session
@@ -106,6 +121,7 @@ priv struct EventPosition { batch: u64, index: u64 }
 
 priv struct Ingestion {
     sequence: u64
+    binary: bool
     writes: kv.WriteBatch = kv.WriteBatch.new()
     pending: Map<u64, Session> = Map.new()
     seen: Map<u64, EventPosition> = Map.new()
@@ -120,7 +136,7 @@ pub fn ingest(mut db: kv.KvDb, s: Scope, batch: Batch, now_ms: u64) -> Receipt
     needs { std.sys.Fs } fails { kv.Error, Error } {
     validate_batch(s, batch)?
     let root = prefix(s)
-    let tx = Ingestion { sequence: counter(mut db, "${root}sequence")? }
+    let tx = Ingestion { sequence: counter(mut db, "${root}sequence")?, binary: binary_enabled(mut db, root)? }
     let receipt = stage_batch(mut db, mut tx, root, [], batch, now_ms)?
     if receipt.accepted > 0 {
         finish_ingestion(mut tx, root)
@@ -140,7 +156,7 @@ pub fn ingest_group(mut db: kv.KvDb, s: Scope, batches: [Batch], times: [u64]) -
     }
     let root = prefix(s)
     let current = counter(mut db, "${root}sequence")?
-    let tx = Ingestion { sequence: current, seen: Map.with_capacity(rows),
+    let tx = Ingestion { sequence: current, binary: binary_enabled(mut db, root)?, seen: Map.with_capacity(rows),
         pending: Map.with_capacity(rows), writes: kv.WriteBatch.with_capacity(rows * 224) }
     let receipts = Vec.with_capacity<Receipt>(batches.len())
     for i in 0..batches.len() {
@@ -216,6 +232,11 @@ priv fn stage_batch(mut db: kv.KvDb, mut tx: Ingestion, root: str, prior_batches
             index_key(mut key, root, "d/", first)
             dense.clear()
             if db.get_into(key.view_of(), mut dense)? && dense.is_empty() { fail Error.Corrupt }
+            if !dense.is_empty() && dense.view_of()[0] == 2 {
+                let expanded = expand_dense(dense.view_of())?
+                dense.clear()
+                dense.push_bytes(expanded)
+            }
         }
         if !dense.is_empty() {
             if dense_event(dense.view_of(), e.id)? != e { fail .Conflict }
@@ -224,7 +245,11 @@ priv fn stage_batch(mut db: kv.KvDb, mut tx: Ingestion, root: str, prior_batches
         index_key(mut key, root, "e/", e.id)
         old.clear()
         if db.get_into(key.view_of(), mut old)? {
-            if std.bytes.cmp(old.view_of(), encoded) != .Equal { fail .Conflict }
+            if old.is_empty() { fail Error.Corrupt }
+            if old.view_of()[0] == 255 {
+                let prior = decode_event_record(old.view_of())?
+                if std.bytes.cmp(std.json.encode(prior), encoded) != .Equal { fail .Conflict }
+            } else if std.bytes.cmp(old.view_of(), encoded) != .Equal { fail .Conflict }
             continue
         }
         let slot = tx.pending.index_of_opt(e.session)
@@ -244,7 +269,8 @@ priv fn stage_batch(mut db: kv.KvDb, mut tx: Ingestion, root: str, prior_batches
             let states = tx.pending.values_view_mut()
             states[j] = state
         } else { tx.pending.insert(e.session, state) }
-        tx.writes.put(key.view_of(), encoded)
+        if tx.binary { tx.writes.put(key.view_of(), encode_event_record(e)?) }
+        else { tx.writes.put(key.view_of(), encoded) }
         index_key(mut link, root, "t/", e.session)
         link.push_byte('/')
         link.push_u64_be(e.occurred_ms)
@@ -268,6 +294,10 @@ priv fn finish_ingestion(mut tx: Ingestion, root: str) {
     for i in 0..tx.pending.len() {
         let state = tx.pending.values_view()[i]
         index_key(mut key, root, "s/", tx.pending.keys_view()[i])
+        if tx.binary {
+            tx.writes.put(key.view_of(), encode_session_record(state))
+            continue
+        }
         let size: u64 = 0
         std.Json.to_json(state, mut data, mut size)
         if size <= data.len() { tx.writes.put(key.view_of(), data[0..size]) }

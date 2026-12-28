@@ -66,6 +66,7 @@ test "full restore retains dense identity and timeline links after compaction" {
         defer kv.KvDb.close(move copy)?
         let s = microlytics.core.Scope { project: 93, environment: 2 }
         let b = test_bucket()
+        microlytics.core.binary_writes(mut source, s, true)?
         for i in 0..64 {
             let events = Vec.with_capacity<microlytics.core.Event>(500)
             for j in 1..=500 {
@@ -79,7 +80,8 @@ test "full restore retains dense identity and timeline links after compaction" {
         assert microlytics.core.compact(mut source, s, 1)?.through == 64
         serve_reader(capture(mut source, s, b)?)?
         assert restore(mut copy, s, b)?.sequence == 64
-        assert copy.get("${prefix(s)}d/31501")?.is_some()
+        let block = copy.get("${prefix(s)}d/31501")?.unwrap_or([])
+        assert !block.is_empty() && block[0] == 2 && block.len() < 12000
         let page = microlytics.core.timeline(mut copy, s, microlytics.core.Page { session: 64, limit: 1 })?
         assert page.more && page.events[0].event.id == 32000 && page.events[0].microlytics.received_ms == 1063
         let replay = microlytics.core.Batch { events: [page.events[0].event.clone()] }

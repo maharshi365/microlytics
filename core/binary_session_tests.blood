@@ -1,0 +1,59 @@
+namespace microlytics.core
+
+test "session records mix JSON defaults and full width binary values" {
+    let json = r#"{"actor":3,"session":9,"first_ms":0,"last_ms":10}"#
+    let state = Session { actor: 513, session: std.u64.MAX, first_ms: 0,
+        last_ms: std.u64.MAX, events: 9223372036854775809, chunks: 4096, recording_bytes: 268435456 }
+    let data = encode_session_record(state)
+    assert data.len() == 60
+    assert data[0] == 255 && data[1] == 'S' && data[2] == 1
+    assert data[3] == 1 && data[4] == 2 && data[59] == 0
+    assert std.json.encode(decode_session_record(data)?) == std.json.encode(state)
+    let legacy = decode_session_record(json)?
+    assert legacy.actor == 3 && legacy.session == 9 && legacy.last_ms == 10
+    assert legacy.events == 0 && legacy.chunks == 0 && legacy.recording_bytes == 0 && !legacy.erased
+    legacy.erased = true
+    assert decode_session_record(encode_session_record(legacy))?.erased
+}
+
+test "session records reject truncation, trailing bytes, invalid headers and flags" {
+    let data = encode_session_record(Session { actor: 1, session: 2, first_ms: 3, last_ms: 4 })
+    for n in 0..data.len() {
+        assert (try decode_session_record(data.view_of()[0..n])) is .Err(.Corrupt)
+    }
+    let offsets: Vec<u64> = [0, 1, 2, 59]
+    for i in offsets {
+        let bad = data.clone()
+        bad[i] = 2
+        assert (try decode_session_record(bad)) is .Err(.Corrupt)
+    }
+    data.push(0)
+    assert (try decode_session_record(data)) is .Err(.Corrupt)
+    assert (try decode_session_record("{")) is .Err(.Corrupt)
+}
+
+test "recording changes follow the writer setting across mixed timeline events" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("binary-session")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 1 }
+        let key = "${prefix(s)}s/9"
+        ingest(mut db, s, Batch { events: [event(1, 10)] }, 20)?
+        let first = db.get("${prefix(s)}e/1")? ?? []
+        assert !first.is_empty() && first[0] == '{'
+        binary_writes(mut db, s, true)?
+        let appended = append_chunk(mut db, s, 9, 0, "abc")?
+        assert db.get(key)? == .Some(encode_session_record(appended))
+        ingest(mut db, s, Batch { events: [event(2, 15)] }, 21)?
+        let second = db.get("${prefix(s)}e/2")? ?? []
+        assert !second.is_empty() && second[0] == 255
+        binary_writes(mut db, s, false)?
+        let erased = erase_recording(mut db, s, 9)?
+        assert db.get(key)? == .Some(std.bytes.of_str(std.json.encode(erased)))
+        let page = timeline(mut db, s, Page { session: 9 })?
+        assert page.session.erased && page.session.events == 2
+        assert page.events.len() == 2 && page.events[0].event.id == 1 && page.events[1].event.id == 2
+    }
+}

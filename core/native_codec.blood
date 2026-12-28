@@ -1,0 +1,61 @@
+namespace microlytics.core
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EventColumns {
+    pub ids: Vec<u64>
+    pub sessions: Vec<u64>
+    pub actors: Vec<u64>
+    pub occurred_ms: Vec<u64>
+    pub name: str
+}
+
+priv fn native_column(data: [u8], mut pos: u64, rows: u64, mode: u8, forbidden: u64)
+    -> Vec<u64> fails { Error } {
+    let width = if mode == 255 { 0 } else { mode.to_u64() }
+    if width != 0 && width != 1 && width != 2 && width != 4 && width != 8 { fail .Invalid }
+    if pos + 8 + rows * width > data.len() { fail .Invalid }
+    let base = std.bytes.load_u64_le(data, pos)
+    pos += 8
+    if mode == 0 {
+        if base == forbidden { fail .Invalid }
+        return Vec.filled(rows, base)
+    }
+    let values = Vec.with_capacity<u64>(rows)
+    for i in 0..rows {
+        let delta = match mode {
+            255 => i
+            1 => data[pos].to_u64()
+            2 => std.bytes.load_u16_le(data, pos).to_u64()
+            4 => std.bytes.load_u32_le(data, pos).to_u64()
+            8 => std.bytes.load_u64_le(data, pos)
+            _ => fail .Invalid
+        }
+        if delta > std.u64.MAX - base || base + delta == forbidden { fail .Invalid }
+        values.push(base + delta)
+        pos += width
+    }
+    values
+}
+
+pub fn decode_native(data: [u8]) -> EventColumns fails { Error } {
+    if data.len() > 1048576 { fail .Limit }
+    if data.len() < 13 + 4 || std.bytes.load_u32_le(data, 0) != 0x314e4c4d { fail .Invalid }
+    let rows = std.bytes.load_u32_le(data, 4).to_u64()
+    if rows > 10000 { fail .Limit }
+    if rows == 0 || data.len() < 13 + 1 + 32 + 4 { fail .Invalid }
+    let len = data[8].to_u64()
+    let end = data.len() - 4
+    if len == 0 || len > 128 || 13 + len + 32 > end { fail .Invalid }
+    let body = data[0..end]
+    if std.hash.crc32(body) != std.bytes.load_u32_le(data, end) { fail .Invalid }
+    let pos = 13 + len
+    let .Ok(name) = try std.text.from_utf8_slice(body[13..pos]) else { fail .Invalid }
+    let ids = native_column(body, mut pos, rows, data[9], 0)?
+    let sessions = native_column(body, mut pos, rows, data[10], 0)?
+    let actors = native_column(body, mut pos, rows, data[11], 0)?
+    let occurred_ms = native_column(body, mut pos, rows, data[12], std.u64.MAX)?
+    if pos != end { fail .Invalid }
+    EventColumns { ids: move ids, sessions: move sessions, actors: move actors,
+        occurred_ms: move occurred_ms, name: move name }
+}

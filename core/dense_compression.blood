@@ -1,0 +1,81 @@
+namespace microlytics.core
+
+priv fn dense_header_size(data: [u8]) -> u64 fails { Error } {
+    if data.len() < 10 || (data[0] != 1 && data[0] != 2) { fail .Corrupt }
+    let len = data[9].to_u64()
+    if len == 0 || len > 128 || data.len() < 10 + len { fail .Corrupt }
+    if !dense_start(std.bytes.load_u64_le(data, 1)) { fail .Corrupt }
+    if (try std.bytes.validate_utf8(data[10..10 + len])).is_err() { fail .Corrupt }
+    let header = 10 + len
+    if data[0] == 1 {
+        if data.len() != header + 500 * 24 { fail .Corrupt }
+        for i in 0..500 {
+            let pos = header + i * 24
+            if !dense_row_valid(std.bytes.load_u64_le(data, pos),
+                std.bytes.load_u64_le(data, pos + 8), std.bytes.load_u64_le(data, pos + 16)) {
+                fail .Corrupt
+            }
+        }
+    }
+    header
+}
+
+priv fn copy_dense_bytes(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn compact_dense(data: [u8]) -> Vec<u8> fails { Error } {
+    let header = dense_header_size(data)?
+    if data[0] != 1 { fail .Corrupt }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(2)
+    out.push_bytes(data[1..header])
+    let values = Vec.with_capacity<u64>(500)
+    for field in 0..3 {
+        values.clear()
+        let low = std.u64.MAX
+        let high: u64 = 0
+        for i in 0..500 {
+            let value = std.bytes.load_u64_le(data, header + i * 24 + field * 8)
+            values.push(value)
+            if value < low { low = value }
+            if value > high { high = value }
+        }
+        let stream = encode_numbers(values, low, high)
+        if out.len() + 2 + stream.len() >= data.len() { return copy_dense_bytes(data) }
+        out.push_u16_le(stream.len().to_u16())
+        out.push_bytes(stream)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn dense_stream_end(data: [u8], pos: u64) -> u64 fails { Error } {
+    if pos + 2 > data.len() { fail .Corrupt }
+    let len = std.bytes.load_u16_le(data, pos).to_u64()
+    if len < 9 || len > 1 + 500 * 8 || pos + 2 + len > data.len() { fail .Corrupt }
+    pos + 2 + len
+}
+
+priv fn expand_dense(data: [u8]) -> Vec<u8> fails { Error } {
+    let header = dense_header_size(data)?
+    if data[0] == 1 { return copy_dense_bytes(data) }
+    let a = dense_stream_end(data, header)?
+    let s = dense_stream_end(data, a)?
+    let t = dense_stream_end(data, s)?
+    if t != data.len() { fail .Corrupt }
+    let actors = decode_numbers(data[header + 2..a], 500)?
+    let sessions = decode_numbers(data[a + 2..s], 500)?
+    let times = decode_numbers(data[s + 2..t], 500)?
+    let out = std.bytes.Bytes.with_capacity(header + 500 * 24)
+    out.push_byte(1)
+    out.push_bytes(data[1..header])
+    for i in 0..500 {
+        if !dense_row_valid(actors[i], sessions[i], times[i]) { fail .Corrupt }
+        out.push_u64_le(actors[i])
+        out.push_u64_le(sessions[i])
+        out.push_u64_le(times[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
