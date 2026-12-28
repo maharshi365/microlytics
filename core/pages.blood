@@ -1,6 +1,40 @@
 namespace microlytics.core
 
 priv const PAGE_BLOCK_ROWS: u64 = 500
+priv const MAX_ZSTD_RAW_BYTES: u64 = 64 * 1024 * 1024
+priv const MAX_CONSTANT_ROWS: u64 = 64 * 1024 * 1024
+priv const MAX_MATERIALIZED_BYTES: u64 = 256 * 1024 * 1024
+priv const MAX_DICT_ENTRIES: u64 = 4096
+priv const MAX_DATE_DAYS: u64 = 3652058
+priv const MAX_DATETIME_SECS: u64 = 315537897599
+
+priv const CODEC_EMPTY: u8 = 0
+priv const CODEC_CONSTANT: u8 = 1
+priv const CODEC_FOR: u8 = 2
+priv const CODEC_DELTA_FOR: u8 = 3
+priv const CODEC_BOOL_BITPACK: u8 = 4
+priv const CODEC_DICT_RAW: u8 = 5
+priv const CODEC_DICT_ZSTD: u8 = 6
+priv const CODEC_PACKED_ZSTD: u8 = 7
+priv const CODEC_PACKED_RAW: u8 = 8
+
+priv const DIGITS_2: str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+priv fn zigzag_encode(delta: i64) -> u64 {
+    // Zigzag without negating the minimum signed integer.
+    if delta < 0 { (-(delta + 1)).to_u64() * 2 + 1 } else { delta.to_u64() * 2 }
+}
+
+priv fn zigzag_decode(word: u64) -> i64 {
+    let magnitude = (word >> 1).to_i64()
+    if (word & 1) == 0 { magnitude } else { -magnitude - 1 }
+}
+
+priv fn within_constant_limit(rows: u64, elem_bytes: u64) -> bool {
+    if rows == 0 || rows > MAX_CONSTANT_ROWS { return false }
+    let step = std.num.max(elem_bytes, 16)
+    rows <= MAX_MATERIALIZED_BYTES / step
+}
 
 priv fn page_write_numbers(mut out: std.bytes.Bytes, values: [u64]) fails { Error } {
     let pos: u64 = 0
@@ -21,8 +55,10 @@ priv fn page_write_numbers(mut out: std.bytes.Bytes, values: [u64]) fails { Erro
 }
 
 priv fn page_read_numbers(data: [u8], rows: u64) -> Vec<u64> fails { Error } {
-    // Grow only from validated blocks. The row count comes from disk.
-    let values = Vec.new<u64>()
+    // Every encoded block is at least 2 (length) + 9 (storage header) bytes and holds at most
+    // PAGE_BLOCK_ROWS values, so rows exceeding that upper bound cannot decode cleanly.
+    if rows > (data.len() / 11) * PAGE_BLOCK_ROWS { fail .Corrupt }
+    let values = Vec.with_capacity<u64>(std.num.min(rows, 65536))
     let pos: u64 = 0
     while values.len() < rows {
         if data.len() - pos < 2 { fail .Corrupt }
@@ -32,16 +68,678 @@ priv fn page_read_numbers(data: [u8], rows: u64) -> Vec<u64> fails { Error } {
         let count = std.num.min(PAGE_BLOCK_ROWS, rows - values.len())
         let .Ok(block) = try microlytics.storage.decode_numbers(data[pos..pos + size], count)
             else { fail .Corrupt }
-        for value in block { values.push(value) }
+        values.append_copy(block)
         pos += size
     }
     if pos != data.len() { fail .Corrupt }
     values
 }
 
-// Version, type, little-endian row count, payload, CRC32C of all preceding bytes.
+priv fn page_write_delta_numbers(mut out: std.bytes.Bytes, values: [u64]) fails { Error } {
+    if values.is_empty() { return }
+    out.push_u64_le(values[0])
+    if values.len() == 1 { return }
+    let deltas = Vec.with_capacity<u64>(values.len() - 1)
+    let prev = values[0]
+    for i in 1..values.len() {
+        let cur = values[i]
+        let diff = cur.wrapping_sub(prev).cast_signed()
+        deltas.push(zigzag_encode(diff))
+        prev = cur
+    }
+    page_write_numbers(mut out, deltas)?
+}
+
+priv fn page_read_delta_numbers(data: [u8], rows: u64) -> Vec<u64> fails { Error } {
+    if rows == 0 || data.len() < 8 { fail .Corrupt }
+    let first = std.bytes.load_u64_le(data, 0)
+    let deltas = page_read_numbers(data[8..data.len()], rows - 1)?
+    let values = Vec.with_capacity<u64>(rows)
+    values.push(first)
+    let acc = first
+    for word in deltas {
+        acc = acc.wrapping_add(zigzag_decode(word).cast_unsigned())
+        values.push(acc)
+    }
+    values
+}
+
+priv fn all_u64_equal(values: [u64]) -> bool {
+    if values.len() <= 1 { return true }
+    let first = values[0]
+    for i in 1..values.len() {
+        if values[i] != first { return false }
+    }
+    true
+}
+
+priv fn all_i64_equal(values: [i64]) -> bool {
+    if values.len() <= 1 { return true }
+    let first = values[0]
+    for i in 1..values.len() {
+        if values[i] != first { return false }
+    }
+    true
+}
+
+priv fn all_bool_equal(values: [bool]) -> bool {
+    if values.len() <= 1 { return true }
+    let first = values[0]
+    for i in 1..values.len() {
+        if values[i] != first { return false }
+    }
+    true
+}
+
+priv fn all_str_equal(values: [str]) -> bool {
+    if values.len() <= 1 { return true }
+    let first = values[0]
+    for i in 1..values.len() {
+        if values[i] != first { return false }
+    }
+    true
+}
+
+priv fn all_binary_equal(values: [Vec<u8>]) -> bool {
+    if values.len() <= 1 { return true }
+    let first = values[0]
+    for i in 1..values.len() {
+        if values[i] != first { return false }
+    }
+    true
+}
+
+priv fn page_encode_u64_series(mut out: std.bytes.Bytes, values: [u64]) fails { Error } {
+    if values.is_empty() {
+        out.push_byte(CODEC_EMPTY)
+        return
+    }
+    if all_u64_equal(values) && within_constant_limit(values.len(), 8) {
+        out.push_byte(CODEC_CONSTANT)
+        out.push_u64_le(values[0])
+        return
+    }
+    let for_buf = std.bytes.Bytes.new()
+    page_write_numbers(mut for_buf, values)?
+    let delta_buf = std.bytes.Bytes.new()
+    page_write_delta_numbers(mut delta_buf, values)?
+    if delta_buf.len() < for_buf.len() {
+        out.push_byte(CODEC_DELTA_FOR)
+        out.push_bytes(delta_buf.view_of())
+    } else {
+        out.push_byte(CODEC_FOR)
+        out.push_bytes(for_buf.view_of())
+    }
+}
+
+priv fn page_decode_u64_series(codec: u8, payload: [u8], rows: u64) -> Vec<u64> fails { Error } {
+    match codec {
+        CODEC_CONSTANT => {
+            if !within_constant_limit(rows, 8) || payload.len() != 8 { fail .Corrupt }
+            Vec.filled<u64>(rows, std.bytes.load_u64_le(payload, 0))
+        }
+        CODEC_FOR => {
+            if rows == 0 { fail .Corrupt }
+            page_read_numbers(payload, rows)?
+        }
+        CODEC_DELTA_FOR => page_read_delta_numbers(payload, rows)?
+        _ => fail .Corrupt
+    }
+}
+
+priv fn page_encode_i64_series(mut out: std.bytes.Bytes, values: [i64]) fails { Error } {
+    if values.is_empty() {
+        out.push_byte(CODEC_EMPTY)
+        return
+    }
+    if all_i64_equal(values) && within_constant_limit(values.len(), 8) {
+        out.push_byte(CODEC_CONSTANT)
+        out.push_u64_le(zigzag_encode(values[0]))
+        return
+    }
+    let words = Vec.with_capacity<u64>(values.len())
+    for value in values { words.push(zigzag_encode(value)) }
+    let for_buf = std.bytes.Bytes.new()
+    page_write_numbers(mut for_buf, words)?
+
+    let delta_buf = std.bytes.Bytes.new()
+    let prev = values[0].cast_unsigned()
+    delta_buf.push_u64_le(prev)
+    let deltas = Vec.with_capacity<u64>(values.len() - 1)
+    for i in 1..values.len() {
+        let cur = values[i].cast_unsigned()
+        let diff = cur.wrapping_sub(prev).cast_signed()
+        deltas.push(zigzag_encode(diff))
+        prev = cur
+    }
+    page_write_numbers(mut delta_buf, deltas)?
+
+    if delta_buf.len() < for_buf.len() {
+        out.push_byte(CODEC_DELTA_FOR)
+        out.push_bytes(delta_buf.view_of())
+    } else {
+        out.push_byte(CODEC_FOR)
+        out.push_bytes(for_buf.view_of())
+    }
+}
+
+priv fn page_decode_i64_series(codec: u8, payload: [u8], rows: u64) -> Vec<i64> fails { Error } {
+    match codec {
+        CODEC_CONSTANT => {
+            if !within_constant_limit(rows, 8) || payload.len() != 8 { fail .Corrupt }
+            Vec.filled<i64>(rows, zigzag_decode(std.bytes.load_u64_le(payload, 0)))
+        }
+        CODEC_FOR => {
+            if rows == 0 { fail .Corrupt }
+            let words = page_read_numbers(payload, rows)?
+            let values = Vec.with_capacity<i64>(words.len())
+            for word in words { values.push(zigzag_decode(word)) }
+            values
+        }
+        CODEC_DELTA_FOR => {
+            let raw = page_read_delta_numbers(payload, rows)?
+            let values = Vec.with_capacity<i64>(raw.len())
+            for word in raw { values.push(word.cast_signed()) }
+            values
+        }
+        _ => fail .Corrupt
+    }
+}
+
+priv fn is_leap_year(year: u64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+priv fn days_in_month(month: u64, leap: bool) -> u64 {
+    match month {
+        2 => if leap { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+
+priv fn month_day_offset(month: u64) -> u64 {
+    match month {
+        1 => 0
+        2 => 31
+        3 => 59
+        4 => 90
+        5 => 120
+        6 => 151
+        7 => 181
+        8 => 212
+        9 => 243
+        10 => 273
+        11 => 304
+        _ => 334
+    }
+}
+
+priv fn parse_2digits(s: str, at: u64) -> u64 fails { Error } {
+    let d0 = s.byte(at)
+    let d1 = s.byte(at + 1)
+    if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' { fail .Invalid }
+    (d0 - '0').to_u64() * 10 + (d1 - '0').to_u64()
+}
+
+priv fn parse_date_part(s: str) -> u64 fails { Error } {
+    if s.byte(4) != '-' || s.byte(7) != '-' { fail .Invalid }
+    let year = parse_2digits(s, 0)? * 100 + parse_2digits(s, 2)?
+    let month = parse_2digits(s, 5)?
+    let day = parse_2digits(s, 8)?
+    let leap = is_leap_year(year)
+    if year == 0 || month == 0 || month > 12 || day == 0 || day > days_in_month(month, leap) {
+        fail .Invalid
+    }
+    let y = year - 1
+    let year_days = y * 365 + y / 4 - y / 100 + y / 400
+    let leap_extra: u64 = if leap && month > 2 { 1 } else { 0 }
+    year_days + month_day_offset(month) + leap_extra + (day - 1)
+}
+
+priv fn parse_date_days(s: str) -> u64 fails { Error } {
+    if s.len() != 10 { fail .Invalid }
+    parse_date_part(s)?
+}
+
+priv fn parse_datetime_secs(s: str) -> u64 fails { Error } {
+    if s.len() != 19 || s.byte(10) != ' ' || s.byte(13) != ':' || s.byte(16) != ':' {
+        fail .Invalid
+    }
+    let days = parse_date_part(s)?
+    let hh = parse_2digits(s, 11)?
+    let mm = parse_2digits(s, 14)?
+    let ss = parse_2digits(s, 17)?
+    if hh >= 24 || mm >= 60 || ss >= 60 { fail .Invalid }
+    days * 86400 + hh * 3600 + mm * 60 + ss
+}
+
+priv fn days_to_ymd(days: u64) -> (u64, u64, u64) {
+    let rem = days
+    let c400 = rem / 146097
+    rem = rem % 146097
+    let c100 = rem / 36524
+    if c100 == 4 { c100 = 3 }
+    rem = rem - c100 * 36524
+    let c4 = rem / 1461
+    rem = rem % 1461
+    let c1 = rem / 365
+    if c1 == 4 { c1 = 3 }
+    rem = rem - c1 * 365
+    let year = 1 + c400 * 400 + c100 * 100 + c4 * 4 + c1
+    if rem < 31 { return (year, 1, rem + 1) }
+    let feb: u64 = if is_leap_year(year) { 29 } else { 28 }
+    if rem < 31 + feb { return (year, 2, rem - 31 + 1) }
+    let d = rem - (31 + feb)
+    let mp = (5 * d + 2) / 153
+    let day = d - (153 * mp + 2) / 5 + 1
+    let month = mp + 3
+    (year, month, day)
+}
+
+priv fn push_2digits(mut s: str, n: u64) {
+    let i = n * 2
+    s.push(DIGITS_2[i..i + 2])
+}
+
+priv fn format_date_days(days: u64) -> str fails { Error } {
+    if days > MAX_DATE_DAYS { fail .Corrupt }
+    let (year, month, day) = days_to_ymd(days)
+    let s = std.text.with_capacity(10)
+    push_2digits(mut s, year / 100)
+    push_2digits(mut s, year % 100)
+    s.push("-")
+    push_2digits(mut s, month)
+    s.push("-")
+    push_2digits(mut s, day)
+    s
+}
+
+priv fn format_datetime_secs(secs: u64) -> str fails { Error } {
+    if secs > MAX_DATETIME_SECS { fail .Corrupt }
+    let days = secs / 86400
+    let tod = secs % 86400
+    let hh = tod / 3600
+    let mm = (tod % 3600) / 60
+    let ss = tod % 60
+    let (year, month, day) = days_to_ymd(days)
+    let s = std.text.with_capacity(19)
+    push_2digits(mut s, year / 100)
+    push_2digits(mut s, year % 100)
+    s.push("-")
+    push_2digits(mut s, month)
+    s.push("-")
+    push_2digits(mut s, day)
+    s.push(" ")
+    push_2digits(mut s, hh)
+    s.push(":")
+    push_2digits(mut s, mm)
+    s.push(":")
+    push_2digits(mut s, ss)
+    s
+}
+
+priv fn page_encode_dates(mut out: std.bytes.Bytes, values: [str]) fails { Error } {
+    let days = Vec.with_capacity<u64>(values.len())
+    for value in values { days.push(parse_date_days(value)?) }
+    page_encode_u64_series(mut out, days)?
+}
+
+priv fn page_decode_dates(codec: u8, payload: [u8], rows: u64) -> Vec<str> fails { Error } {
+    if codec == CODEC_CONSTANT {
+        if !within_constant_limit(rows, 10) || payload.len() != 8 { fail .Corrupt }
+        let formatted = format_date_days(std.bytes.load_u64_le(payload, 0))?
+        return Vec.filled<str>(rows, move formatted)
+    }
+    let days = page_decode_u64_series(codec, payload, rows)?
+    let out = Vec.with_capacity<str>(days.len())
+    for d in days { out.push(format_date_days(d)?) }
+    out
+}
+
+priv fn page_encode_datetimes(mut out: std.bytes.Bytes, values: [str]) fails { Error } {
+    let secs = Vec.with_capacity<u64>(values.len())
+    for value in values { secs.push(parse_datetime_secs(value)?) }
+    page_encode_u64_series(mut out, secs)?
+}
+
+priv fn page_decode_datetimes(codec: u8, payload: [u8], rows: u64) -> Vec<str> fails { Error } {
+    if codec == CODEC_CONSTANT {
+        if !within_constant_limit(rows, 19) || payload.len() != 8 { fail .Corrupt }
+        let formatted = format_datetime_secs(std.bytes.load_u64_le(payload, 0))?
+        return Vec.filled<str>(rows, move formatted)
+    }
+    let secs = page_decode_u64_series(codec, payload, rows)?
+    let out = Vec.with_capacity<str>(secs.len())
+    for s in secs { out.push(format_datetime_secs(s)?) }
+    out
+}
+
+priv fn page_encode_booleans(mut out: std.bytes.Bytes, values: [bool]) {
+    if values.is_empty() {
+        out.push_byte(CODEC_EMPTY)
+        return
+    }
+    if all_bool_equal(values) && within_constant_limit(values.len(), 1) {
+        out.push_byte(CODEC_CONSTANT)
+        out.push_byte(if values[0] { 1 } else { 0 })
+        return
+    }
+    out.push_byte(CODEC_BOOL_BITPACK)
+    let byte_len = values.len() / 8 + if (values.len() & 7) != 0 { 1 } else { 0 }
+    out.grow(byte_len)
+    let i: u64 = 0
+    while i < values.len() {
+        let word: u8 = 0
+        let end = std.num.min(i + 8, values.len())
+        let j = i
+        while j < end {
+            if values[j] { word = word | (1u8 << (j - i).to_u8()) }
+            j += 1
+        }
+        out.push_byte(word)
+        i = end
+    }
+}
+
+priv fn page_decode_booleans(codec: u8, payload: [u8], rows: u64) -> Vec<bool> fails { Error } {
+    match codec {
+        CODEC_CONSTANT => {
+            if !within_constant_limit(rows, 1) || payload.len() != 1 || payload[0] > 1 {
+                fail .Corrupt
+            }
+            Vec.filled<bool>(rows, payload[0] == 1)
+        }
+        CODEC_BOOL_BITPACK => {
+            if rows == 0 { fail .Corrupt }
+            let full_bytes = rows / 8
+            let rem_bits = rows & 7
+            let expected_bytes = full_bytes + if rem_bits != 0 { 1 } else { 0 }
+            if payload.len() != expected_bytes { fail .Corrupt }
+            if rem_bits != 0 {
+                let last = payload[expected_bytes - 1]
+                if (last >> rem_bits.to_u8()) != 0 { fail .Corrupt }
+            }
+            let values = Vec.with_capacity<bool>(rows)
+            for b in 0..full_bytes {
+                let byte = payload[b]
+                values.push((byte & 1) != 0)
+                values.push((byte & 2) != 0)
+                values.push((byte & 4) != 0)
+                values.push((byte & 8) != 0)
+                values.push((byte & 16) != 0)
+                values.push((byte & 32) != 0)
+                values.push((byte & 64) != 0)
+                values.push((byte & 128) != 0)
+            }
+            if rem_bits != 0 {
+                let byte = payload[full_bytes]
+                for k in 0..rem_bits {
+                    values.push(((byte >> k.to_u8()) & 1) != 0)
+                }
+            }
+            values
+        }
+        _ => fail .Corrupt
+    }
+}
+
+priv fn pack_strings(values: [str]) -> Vec<u8> fails { Error } {
+    let total_bytes: u64 = 0
+    for value in values {
+        if value.len() > std.u32.MAX.to_u64() { fail .Limit }
+        total_bytes += value.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(values.len() * 4 + total_bytes)
+    for value in values { out.push_u32_le(value.len().to_u32()) }
+    for value in values { out.push_str(value) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pack_blobs(values: [Vec<u8>]) -> Vec<u8> fails { Error } {
+    let total_bytes: u64 = 0
+    for value in values {
+        if value.len() > std.u32.MAX.to_u64() { fail .Limit }
+        total_bytes += value.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(values.len() * 4 + total_bytes)
+    for value in values { out.push_u32_le(value.len().to_u32()) }
+    for value in values { out.push_bytes(value) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_packed_strings(raw: [u8], rows: u64) -> Vec<str> fails { Error } {
+    if rows > raw.len() / 4 { fail .Corrupt }
+    let header_bytes = rows * 4
+    let content = raw[header_bytes..raw.len()]
+    let .Ok(all_str) = try std.text.from_utf8_slice(content) else { fail .Corrupt }
+    let out = Vec.with_capacity<str>(rows)
+    let offset: u64 = 0
+    for i in 0..rows {
+        let len = std.bytes.load_u32_le(raw, i * 4).to_u64()
+        if len > content.len() - offset { fail .Corrupt }
+        let next = offset + len
+        if !all_str.is_char_boundary(next) { fail .Corrupt }
+        out.push(all_str[offset..next].clone())
+        offset = next
+    }
+    if offset != content.len() { fail .Corrupt }
+    out
+}
+
+priv fn decode_packed_blobs(raw: [u8], rows: u64) -> Vec<Vec<u8>> fails { Error } {
+    if rows > raw.len() / 4 { fail .Corrupt }
+    let header_bytes = rows * 4
+    let content = raw[header_bytes..raw.len()]
+    let out = Vec.with_capacity<Vec<u8>>(rows)
+    let offset: u64 = 0
+    for i in 0..rows {
+        let len = std.bytes.load_u32_le(raw, i * 4).to_u64()
+        if len > content.len() - offset { fail .Corrupt }
+        let next = offset + len
+        out.push(content[offset..next].to_vec())
+        offset = next
+    }
+    if offset != content.len() { fail .Corrupt }
+    out
+}
+
+priv fn page_encode_packed_or_zstd(mut out: std.bytes.Bytes, packed: [u8]) {
+    if packed.len() >= 64 && packed.len() <= MAX_ZSTD_RAW_BYTES {
+        let compressed = std.compress.zstd.compress(packed)
+        if compressed.len() + 8 < packed.len() {
+            out.push_byte(CODEC_PACKED_ZSTD)
+            out.push_u64_le(packed.len())
+            out.push_bytes(compressed)
+            return
+        }
+    }
+    out.push_byte(CODEC_PACKED_RAW)
+    out.push_bytes(packed)
+}
+
+priv fn try_encode_text_dict(values: [str]) -> Option<(u8, Vec<u8>)> fails { Error } {
+    if values.len() < 4 || values.len() > MAX_CONSTANT_ROWS { return .None }
+    let max_dict = std.num.min(values.len() / 2, MAX_DICT_ENTRIES)
+    let dict = Map.new<str, u64>()
+    let codes = Vec.with_capacity<u64>(values.len())
+    let total_text_bytes: u64 = 0
+    let total_materialized: u64 = 0
+    let total_dict_bytes: u64 = 0
+    for value in values {
+        total_text_bytes += value.len()
+        let step = std.num.max(value.len(), 16)
+        if step > MAX_MATERIALIZED_BYTES - total_materialized { return .None }
+        total_materialized += step
+        if dict.lookup(value) is .Some(code) {
+            codes.push(code)
+        } else {
+            if dict.len() >= max_dict { return .None }
+            if value.len() > std.u32.MAX.to_u64() { fail .Limit }
+            let code = dict.len()
+            dict.insert(value.clone(), code)
+            total_dict_bytes += value.len()
+            codes.push(code)
+        }
+    }
+    let dict_count = dict.len()
+    let dict_blob_len = 4 + dict_count * 4 + total_dict_bytes
+    if dict_blob_len > std.u32.MAX.to_u64() { return .None }
+    let dict_blob = std.bytes.Bytes.with_capacity(dict_blob_len)
+    dict_blob.push_u32_le(dict_count.to_u32())
+    for key in dict.keys_view() { dict_blob.push_u32_le(key.len().to_u32()) }
+    for key in dict.keys_view() { dict_blob.push_str(key) }
+
+    let codes_buf = std.bytes.Bytes.new()
+    page_write_numbers(mut codes_buf, codes)?
+
+    let raw_packed_len = values.len() * 4 + total_text_bytes
+    if dict_blob.len() > 256 && dict_blob.len() <= MAX_ZSTD_RAW_BYTES {
+        let comp = std.compress.zstd.compress(dict_blob.view_of())
+        if comp.len() + 4 < dict_blob.len() {
+            let zstd_total = 8 + comp.len() + codes_buf.len()
+            if zstd_total >= raw_packed_len { return .None }
+            let payload = std.bytes.Bytes.with_capacity(zstd_total)
+            payload.push_u32_le(dict_blob.len().to_u32())
+            payload.push_u32_le(comp.len().to_u32())
+            payload.push_bytes(comp)
+            payload.push_bytes(codes_buf.view_of())
+            return .Some((CODEC_DICT_ZSTD, std.bytes.Bytes.into_vec(move payload)))
+        }
+    }
+    let raw_total = 4 + dict_blob.len() + codes_buf.len()
+    if raw_total >= raw_packed_len { return .None }
+    let payload = std.bytes.Bytes.with_capacity(raw_total)
+    payload.push_u32_le(dict_blob.len().to_u32())
+    payload.push_bytes(dict_blob.view_of())
+    payload.push_bytes(codes_buf.view_of())
+    .Some((CODEC_DICT_RAW, std.bytes.Bytes.into_vec(move payload)))
+}
+
+priv fn decode_dict_blob(dict_blob: [u8], codes_data: [u8], rows: u64) -> Vec<str> fails { Error } {
+    if rows == 0 || rows > MAX_CONSTANT_ROWS || dict_blob.len() < 4 { fail .Corrupt }
+    let dict_count = std.bytes.load_u32_le(dict_blob, 0).to_u64()
+    if dict_count == 0 { fail .Corrupt }
+    let dict = decode_packed_strings(dict_blob[4..dict_blob.len()], dict_count)?
+    let codes = page_read_numbers(codes_data, rows)?
+    let total_materialized: u64 = 0
+    for code in codes {
+        if code >= dict_count { fail .Corrupt }
+        let step = std.num.max(dict[code].len(), 16)
+        if step > MAX_MATERIALIZED_BYTES - total_materialized { fail .Corrupt }
+        total_materialized += step
+    }
+    let out = Vec.with_capacity<str>(rows)
+    for code in codes { out.push(dict[code].clone()) }
+    out
+}
+
+priv fn page_encode_text(mut out: std.bytes.Bytes, values: [str]) fails { Error } {
+    if values.is_empty() {
+        out.push_byte(CODEC_EMPTY)
+        return
+    }
+    if all_str_equal(values) && values[0].len() <= std.u32.MAX.to_u64() &&
+        within_constant_limit(values.len(), values[0].len()) {
+        out.push_byte(CODEC_CONSTANT)
+        out.push_u32_le(values[0].len().to_u32())
+        out.push_str(values[0])
+        return
+    }
+    if try_encode_text_dict(values)? is .Some((codec, payload)) {
+        out.push_byte(codec)
+        out.push_bytes(payload)
+        return
+    }
+    let packed = pack_strings(values)?
+    page_encode_packed_or_zstd(mut out, packed)
+}
+
+priv fn page_decode_text(codec: u8, payload: [u8], rows: u64) -> Vec<str> fails { Error } {
+    match codec {
+        CODEC_CONSTANT => {
+            if payload.len() < 4 { fail .Corrupt }
+            let len = std.bytes.load_u32_le(payload, 0).to_u64()
+            if len != payload.len() - 4 || !within_constant_limit(rows, len) { fail .Corrupt }
+            let .Ok(value) = try std.text.from_utf8_slice(payload[4..payload.len()])
+                else { fail .Corrupt }
+            Vec.filled<str>(rows, move value)
+        }
+        CODEC_DICT_RAW => {
+            if payload.len() < 4 { fail .Corrupt }
+            let dict_len = std.bytes.load_u32_le(payload, 0).to_u64()
+            if dict_len > payload.len() - 4 { fail .Corrupt }
+            decode_dict_blob(payload[4..4 + dict_len], payload[4 + dict_len..payload.len()], rows)?
+        }
+        CODEC_DICT_ZSTD => {
+            if payload.len() < 8 { fail .Corrupt }
+            let raw_dict_len = std.bytes.load_u32_le(payload, 0).to_u64()
+            let comp_dict_len = std.bytes.load_u32_le(payload, 4).to_u64()
+            if raw_dict_len > MAX_ZSTD_RAW_BYTES || comp_dict_len > payload.len() - 8 {
+                fail .Corrupt
+            }
+            let .Ok(dict_blob) = try std.compress.zstd.decompress(
+                payload[8..8 + comp_dict_len], raw_dict_len
+            ) else { fail .Corrupt }
+            if dict_blob.len() != raw_dict_len { fail .Corrupt }
+            decode_dict_blob(dict_blob, payload[8 + comp_dict_len..payload.len()], rows)?
+        }
+        CODEC_PACKED_ZSTD => {
+            if payload.len() < 8 { fail .Corrupt }
+            let raw_len = std.bytes.load_u64_le(payload, 0)
+            if raw_len > MAX_ZSTD_RAW_BYTES || rows > raw_len / 4 { fail .Corrupt }
+            let .Ok(raw) = try std.compress.zstd.decompress(
+                payload[8..payload.len()], raw_len
+            ) else { fail .Corrupt }
+            if raw.len() != raw_len { fail .Corrupt }
+            decode_packed_strings(raw, rows)?
+        }
+        CODEC_PACKED_RAW => decode_packed_strings(payload, rows)?
+        _ => fail .Corrupt
+    }
+}
+
+priv fn page_encode_binary(mut out: std.bytes.Bytes, values: [Vec<u8>]) fails { Error } {
+    if values.is_empty() {
+        out.push_byte(CODEC_EMPTY)
+        return
+    }
+    if all_binary_equal(values) && values[0].len() <= std.u32.MAX.to_u64() &&
+        within_constant_limit(values.len(), values[0].len()) {
+        out.push_byte(CODEC_CONSTANT)
+        out.push_u32_le(values[0].len().to_u32())
+        out.push_bytes(values[0])
+        return
+    }
+    let packed = pack_blobs(values)?
+    page_encode_packed_or_zstd(mut out, packed)
+}
+
+priv fn page_decode_binary(codec: u8, payload: [u8], rows: u64) -> Vec<Vec<u8>> fails { Error } {
+    match codec {
+        CODEC_CONSTANT => {
+            if payload.len() < 4 { fail .Corrupt }
+            let len = std.bytes.load_u32_le(payload, 0).to_u64()
+            if len != payload.len() - 4 || !within_constant_limit(rows, len) { fail .Corrupt }
+            Vec.filled<Vec<u8>>(rows, payload[4..payload.len()].to_vec())
+        }
+        CODEC_PACKED_ZSTD => {
+            if payload.len() < 8 { fail .Corrupt }
+            let raw_len = std.bytes.load_u64_le(payload, 0)
+            if raw_len > MAX_ZSTD_RAW_BYTES || rows > raw_len / 4 { fail .Corrupt }
+            let .Ok(raw) = try std.compress.zstd.decompress(
+                payload[8..payload.len()], raw_len
+            ) else { fail .Corrupt }
+            if raw.len() != raw_len { fail .Corrupt }
+            decode_packed_blobs(raw, rows)?
+        }
+        CODEC_PACKED_RAW => decode_packed_blobs(payload, rows)?
+        _ => fail .Corrupt
+    }
+}
+
+// [version=1][tag: u8][rows: u64_le][codec: u8][codec_payload...][crc32c: u32_le]
 pub fn Column.encode_page(column: Column) -> Vec<u8> fails { Error } {
-    validate_calendar_column(column)?
     let out = std.bytes.Bytes.new()
     out.push_byte(1)
     let tag: u8 = match column {
@@ -57,99 +755,52 @@ pub fn Column.encode_page(column: Column) -> Vec<u8> fails { Error } {
     out.push_byte(tag)
     out.push_u64_le(column.len())
     match column {
-        .Unsigned(values) => page_write_numbers(mut out, values)?
-        .Timestamp(values) => page_write_numbers(mut out, values)?
-        .Signed(values) => {
-            let words = Vec.with_capacity<u64>(values.len())
-            for value in values {
-                // Zigzag without negating the minimum signed integer.
-                if value < 0 { words.push((-(value + 1)).to_u64() * 2 + 1) }
-                else { words.push(value.to_u64() * 2) }
-            }
-            page_write_numbers(mut out, words)?
-        }
-        .Boolean(values) => {
-            for value in values { out.push_byte(if value { 1 } else { 0 }) }
-        }
-        .Text(values) | .Date(values) | .DateTime(values) => {
-            for value in values {
-                out.push_u64_le(value.len())
-                out.push_str(value)
-            }
-        }
-        .Binary(values) => {
-            for value in values {
-                out.push_u64_le(value.len())
-                out.push_bytes(value)
-            }
-        }
+        .Unsigned(values) => page_encode_u64_series(mut out, values)?
+        .Timestamp(values) => page_encode_u64_series(mut out, values)?
+        .Signed(values) => page_encode_i64_series(mut out, values)?
+        .Boolean(values) => page_encode_booleans(mut out, values)
+        .Date(values) => page_encode_dates(mut out, values)?
+        .DateTime(values) => page_encode_datetimes(mut out, values)?
+        .Text(values) => page_encode_text(mut out, values)?
+        .Binary(values) => page_encode_binary(mut out, values)?
     }
     let checksum = std.hash.crc32c(out.view_of())
     out.push_u32_le(checksum)
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn page_read_bytes(data: [u8], rows: u64, kind: DataType) -> Column fails { Error } {
-    let strings = Vec.new<str>()
-    let blobs = Vec.new<Vec<u8>>()
-    let pos: u64 = 0
-    for i in 0..rows {
-        if data.len() - pos < 8 { fail .Corrupt }
-        let size = std.bytes.load_u64_le(data, pos)
-        pos += 8
-        if size > data.len() - pos { fail .Corrupt }
-        let bytes = data[pos..pos + size]
-        if kind != .Binary {
-            let .Ok(value) = try std.text.from_utf8_slice(bytes) else { fail .Corrupt }
-            strings.push(move value)
-        } else {
-            blobs.push(bytes.to_vec())
-        }
-        pos += size
-    }
-    if pos != data.len() { fail .Corrupt }
-    let column: Column = match kind {
-        .Text => .Text(move strings)
-        .Date => .Date(move strings)
-        .DateTime => .DateTime(move strings)
-        .Binary => .Binary(move blobs)
-        _ => fail .Corrupt
-    }
-    if (try validate_calendar_column(column)).is_err() { fail .Corrupt }
-    move column
-}
-
 pub fn Column.decode_page(data: [u8]) -> Column fails { Error } {
-    if data.len() < 14 || data[0] != 1 { fail .Corrupt }
+    if data.len() < 15 || data[0] != 1 { fail .Corrupt }
     let end = data.len() - 4
     if std.hash.crc32c(data[0..end]) != std.bytes.load_u32_le(data, end) { fail .Corrupt }
+    let tag = data[1]
     let rows = std.bytes.load_u64_le(data, 2)
-    let payload = data[10..end]
-    match data[1] {
-        1 => .Unsigned(page_read_numbers(payload, rows)?)
-        2 => {
-            let words = page_read_numbers(payload, rows)?
-            let values = Vec.with_capacity<i64>(words.len())
-            for word in words {
-                let magnitude = (word >> 1).to_i64()
-                values.push(if (word & 1) == 0 { magnitude } else { -magnitude - 1 })
-            }
-            .Signed(move values)
+    let codec = data[10]
+    let body = data[11..end]
+    if rows == 0 {
+        if codec != CODEC_EMPTY || !body.is_empty() { fail .Corrupt }
+        return match tag {
+            1 => .Unsigned([])
+            2 => .Signed([])
+            3 => .Text([])
+            4 => .Boolean([])
+            5 => .Timestamp([])
+            6 => .Binary([])
+            7 => .Date([])
+            8 => .DateTime([])
+            _ => fail .Corrupt
         }
-        3 => page_read_bytes(payload, rows, .Text)?
-        4 => {
-            if payload.len() != rows { fail .Corrupt }
-            let values = Vec.with_capacity<bool>(rows)
-            for byte in payload {
-                if byte > 1 { fail .Corrupt }
-                values.push(byte == 1)
-            }
-            .Boolean(move values)
-        }
-        5 => .Timestamp(page_read_numbers(payload, rows)?)
-        6 => page_read_bytes(payload, rows, .Binary)?
-        7 => page_read_bytes(payload, rows, .Date)?
-        8 => page_read_bytes(payload, rows, .DateTime)?
+    }
+    if codec == CODEC_EMPTY { fail .Corrupt }
+    match tag {
+        1 => .Unsigned(page_decode_u64_series(codec, body, rows)?)
+        2 => .Signed(page_decode_i64_series(codec, body, rows)?)
+        3 => .Text(page_decode_text(codec, body, rows)?)
+        4 => .Boolean(page_decode_booleans(codec, body, rows)?)
+        5 => .Timestamp(page_decode_u64_series(codec, body, rows)?)
+        6 => .Binary(page_decode_binary(codec, body, rows)?)
+        7 => .Date(page_decode_dates(codec, body, rows)?)
+        8 => .DateTime(page_decode_datetimes(codec, body, rows)?)
         _ => fail .Corrupt
     }
 }

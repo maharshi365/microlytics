@@ -47,19 +47,437 @@ priv fn page_test_invalid(version: u8, tag: u8, rows: u64, payload: [u8]) -> boo
 }
 
 test "typed pages validate structure even with a valid checksum" {
-    assert page_test_invalid(2, 4, 1, [1])
-    assert page_test_invalid(1, 99, 0, [])
-    assert page_test_invalid(1, 4, 1, [2])
-    assert page_test_invalid(1, 4, 2, [1])
-    assert page_test_invalid(1, 1, std.u64.MAX, [])
-    assert page_test_invalid(1, 2, 1, [255, 255])
-    assert page_test_invalid(1, 5, 1, [9, 0, 57, 0, 0, 0, 0, 0, 0, 0, 0])
-    assert page_test_invalid(1, 3, 1, [1, 0, 0, 0, 0, 0, 0, 0, 255])
-    assert page_test_invalid(1, 6, 1, [255, 255, 255, 255, 255, 255, 255, 255])
-    assert page_test_invalid(1, 6, 0, [0])
-    let payload = std.bytes.Bytes.new()
-    payload.push_u64_le(10)
-    payload.push_str("1900-02-29")
-    assert page_test_invalid(1, 7, 1, payload.view_of())
-    assert page_test_invalid(1, 8, 1, payload.view_of())
+    // Invalid versions (0 and 2 rejected; only version 1 is valid).
+    assert page_test_invalid(0, 1, 0, [CODEC_EMPTY])
+    assert page_test_invalid(2, 1, 0, [CODEC_EMPTY])
+    assert page_test_invalid(2, 4, 1, [CODEC_CONSTANT, 1])
+
+    // Invalid tags.
+    assert page_test_invalid(1, 0, 0, [CODEC_EMPTY])
+    assert page_test_invalid(1, 99, 0, [CODEC_EMPTY])
+
+    // Missing or invalid codec.
+    assert page_test_invalid(1, 1, 0, [])
+    assert page_test_invalid(1, 1, 1, [99])
+    assert page_test_invalid(1, 4, 1, [CODEC_CONSTANT, 2])
+
+    // Truncated payloads and malformed packed/numeric data.
+    assert page_test_invalid(1, 1, 1, [CODEC_CONSTANT, 0, 0, 0])
+    assert page_test_invalid(1, 2, 1, [CODEC_FOR, 255, 255])
+    assert page_test_invalid(1, 5, 1, [CODEC_FOR, 9, 0, 57, 0, 0, 0, 0, 0, 0, 0, 0])
+    assert page_test_invalid(1, 3, 1, [CODEC_PACKED_RAW, 1, 0, 0, 0, 255])
+    assert page_test_invalid(1, 6, 1, [CODEC_PACKED_RAW, 255, 255, 255, 255])
+    assert page_test_invalid(1, 6, 0, [CODEC_EMPTY, 0])
+
+    // Invalid bool bitpack padding and truncated bitpack.
+    assert page_test_invalid(1, 4, 2, [CODEC_BOOL_BITPACK])
+    assert page_test_invalid(1, 4, 2, [CODEC_BOOL_BITPACK, 0x04])
+    assert page_test_invalid(1, 4, 9, [CODEC_BOOL_BITPACK, 0xFF, 0x02])
+
+    // Oversized row counts.
+    assert page_test_invalid(1, 1, std.u64.MAX, [CODEC_FOR])
+    assert page_test_invalid(1, 4, std.u64.MAX, [CODEC_CONSTANT, 1])
+    assert page_test_invalid(1, 1, std.u64.MAX, [CODEC_CONSTANT, 0, 0, 0, 0, 0, 0, 0, 0])
+
+    // Invalid calendar values (out-of-range days and seconds).
+    let bad_date = std.bytes.Bytes.new()
+    bad_date.push_byte(CODEC_CONSTANT)
+    bad_date.push_u64_le(MAX_DATE_DAYS + 1)
+    assert page_test_invalid(1, 7, 1, bad_date.view_of())
+
+    let bad_dt = std.bytes.Bytes.new()
+    bad_dt.push_byte(CODEC_CONSTANT)
+    bad_dt.push_u64_le(MAX_DATETIME_SECS + 1)
+    assert page_test_invalid(1, 8, 1, bad_dt.view_of())
+}
+
+priv fn build_page(version: u8, tag: u8, rows: u64, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(version)
+    out.push_byte(tag)
+    out.push_u64_le(rows)
+    out.push_bytes(payload)
+    let checksum = std.hash.crc32c(out.view_of())
+    out.push_u32_le(checksum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "typed pages encode constant columns compactly for every data type" {
+    let n: u64 = 10000
+    let columns: Vec<Column> = [
+        .Unsigned(Vec.filled<u64>(n, 123456789)),
+        .Signed(Vec.filled<i64>(n, -987654321)),
+        .Signed(Vec.filled<i64>(n, std.i64.MIN)),
+        .Text(Vec.filled<str>(n, "")),
+        .Text(Vec.filled<str>(n, "hello-δ")),
+        .Boolean(Vec.filled<bool>(n, true)),
+        .Boolean(Vec.filled<bool>(n, false)),
+        .Timestamp(Vec.filled<u64>(n, 1700000000000)),
+        .Binary(Vec.filled<Vec<u8>>(n, [1, 2, 3, 4])),
+        .Date(Vec.filled<str>(n, "2024-02-29")),
+        .DateTime(Vec.filled<str>(n, "2024-02-29 23:59:59")),
+    ]
+    for column in columns {
+        let encoded = column.encode_page()?
+        assert encoded[0] == 1
+        assert encoded[10] == CODEC_CONSTANT
+        assert encoded.len() <= 30
+        assert Column.decode_page(encoded)? == column
+    }
+}
+
+test "typed pages empty pages are 15 bytes with codec 0" {
+    let columns: Vec<Column> = [
+        .Unsigned([]), .Signed([]), .Text([]), .Boolean([]),
+        .Timestamp([]), .Binary([]), .Date([]), .DateTime([]),
+    ]
+    for column in columns {
+        let encoded = column.encode_page()?
+        assert encoded.len() == 15
+        assert encoded[0] == 1
+        assert encoded[10] == CODEC_EMPTY
+        assert Column.decode_page(encoded)? == column
+    }
+}
+
+test "typed pages date and datetime bijective round-trip and validation" {
+    let dates: Vec<str> = [
+        "0001-01-01", "0004-02-29", "0100-02-28", "0100-03-01",
+        "0400-02-29", "1900-02-28", "1900-03-01", "1970-01-01",
+        "2000-02-29", "2013-07-14", "2024-02-29", "9999-12-31",
+    ]
+    let date_col = Column.Date(move dates)
+    let date_page = date_col.encode_page()?
+    assert Column.decode_page(date_page)? == date_col
+
+    let datetimes: Vec<str> = [
+        "0001-01-01 00:00:00",
+        "1900-02-28 23:59:59",
+        "1900-03-01 00:00:00",
+        "1970-01-01 00:00:00",
+        "2000-02-29 12:34:56",
+        "2013-07-14 08:15:30",
+        "2024-02-29 23:59:59",
+        "9999-12-31 23:59:59",
+    ]
+    let dt_col = Column.DateTime(move datetimes)
+    let dt_page = dt_col.encode_page()?
+    assert Column.decode_page(dt_page)? == dt_col
+
+    // Full 400-year Gregorian cycle bijectivity check (0001-01-01 .. 0400-12-31) plus end of range.
+    for d in 0..146097 {
+        let s = format_date_days(d)?
+        assert parse_date_days(s)? == d
+    }
+    assert format_date_days(MAX_DATE_DAYS)? == "9999-12-31"
+    assert parse_date_days("9999-12-31")? == MAX_DATE_DAYS
+    assert format_datetime_secs(MAX_DATETIME_SECS)? == "9999-12-31 23:59:59"
+    assert parse_datetime_secs("9999-12-31 23:59:59")? == MAX_DATETIME_SECS
+
+    // Dense 10,000-row Date & DateTime pages shrink dramatically compared to raw strings.
+    let many_dates = Vec.with_capacity<str>(10000)
+    let many_dts = Vec.with_capacity<str>(10000)
+    let base_day = parse_date_days("2013-07-01")?
+    let base_sec = parse_datetime_secs("2013-07-01 00:00:00")?
+    for i in 0..10000 {
+        many_dates.push(format_date_days(base_day + (i / 300))?)
+        many_dts.push(format_datetime_secs(base_sec + i * 3)?)
+    }
+    let d_col = Column.Date(move many_dates)
+    let d_encoded = d_col.encode_page()?
+    assert d_encoded.len() < 15000
+    assert Column.decode_page(d_encoded)? == d_col
+
+    let t_col = Column.DateTime(move many_dts)
+    let t_encoded = t_col.encode_page()?
+    assert t_encoded.len() < 20000
+    assert Column.decode_page(t_encoded)? == t_col
+
+    // Reject invalid dates and datetimes on encode.
+    let bad_dates: Vec<str> = [
+        "0000-01-01", "1900-02-29", "2024-02-30", "2024-00-01",
+        "2024-13-01", "2024-01-00", "2024-04-31", "2024/01/01",
+        "2024-1-01", "2024-01-01 00:00:00",
+    ]
+    for bad in bad_dates {
+        assert (try Column.Date([bad.clone()]).encode_page()).is_err()
+    }
+    let bad_dts: Vec<str> = [
+        "0000-01-01 00:00:00", "1900-02-29 12:00:00", "2024-02-30 00:00:00",
+        "2024-01-01 24:00:00", "2024-01-01 00:60:00", "2024-01-01 00:00:60",
+        "2024-01-01T00:00:00", "2024-01-01",
+    ]
+    for bad in bad_dts {
+        assert (try Column.DateTime([bad.clone()]).encode_page()).is_err()
+    }
+}
+
+test "typed pages delta codec wins on monotonic timestamps, unsigned and signed ints" {
+    let ts = Vec.with_capacity<u64>(2000)
+    let uvals = Vec.with_capacity<u64>(2000)
+    let svals = Vec.with_capacity<i64>(2000)
+    for i in 0..2000 {
+        ts.push(1700000000000 + i * 1000 + (i % 7))
+        uvals.push(1000000 + i * 100)
+        svals.push(-1000 + i.to_i64() * 3)
+    }
+    let ts_col = Column.Timestamp(move ts)
+    let ts_page = ts_col.encode_page()?
+    assert ts_page[10] == CODEC_DELTA_FOR
+    assert ts_page.len() < 2000
+    assert Column.decode_page(ts_page)? == ts_col
+
+    let u_col = Column.Unsigned(move uvals)
+    let u_page = u_col.encode_page()?
+    assert u_page[10] == CODEC_DELTA_FOR
+    assert u_page.len() < 1000
+    assert Column.decode_page(u_page)? == u_col
+
+    let s_col = Column.Signed(move svals)
+    let s_page = s_col.encode_page()?
+    assert s_page[10] == CODEC_DELTA_FOR
+    assert s_page.len() < 1000
+    assert Column.decode_page(s_page)? == s_col
+
+    // Signed extremes alternating across i64.MIN / i64.MAX.
+    let extreme_signed = Column.Signed([std.i64.MIN, std.i64.MAX, std.i64.MIN, 0, -1, 1, std.i64.MAX])
+    assert Column.decode_page(extreme_signed.encode_page()?)? == extreme_signed
+}
+
+test "typed pages bitpack booleans across byte boundaries and reject non-zero padding" {
+    let sizes: Vec<u64> = [1, 2, 7, 8, 9, 15, 16, 17, 1000]
+    for n in sizes {
+        let vals = Vec.with_capacity<bool>(n)
+        for i in 0..n { vals.push((i % 3 == 0) || (i % 5 == 0)) }
+        let col = Column.Boolean(move vals)
+        let page = col.encode_page()?
+        assert page[0] == 1
+        if n == 1 {
+            assert page[10] == CODEC_CONSTANT
+            assert page.len() == 16
+        } else {
+            assert page[10] == CODEC_BOOL_BITPACK
+            assert page.len() == 15 + (n + 7) / 8
+        }
+        assert Column.decode_page(page)? == col
+    }
+
+    // Corrupt a trailing padding bit (rows = 9 -> 2 bytes, bits 1..7 of byte 1 must be 0).
+    assert page_test_invalid(1, 4, 9, [CODEC_BOOL_BITPACK, 0xFF, 0x03])
+    assert page_test_invalid(1, 4, 9, [CODEC_BOOL_BITPACK, 0x00, 0x80])
+    assert page_test_invalid(1, 4, 7, [CODEC_BOOL_BITPACK, 0x80])
+    // Valid padding bits decode cleanly.
+    let valid_9 = build_page(1, 4, 9, [CODEC_BOOL_BITPACK, 0x55, 0x01])
+    let .Boolean(decoded) = Column.decode_page(valid_9)? else { assert false; return }
+    assert decoded.len() == 9 && decoded[0] && !decoded[1] && decoded[8]
+}
+
+test "typed pages dictionary text handles utf8, empty strings, zstd dict and fallback" {
+    // Low-cardinality text with multi-byte UTF-8 and empty strings -> CODEC_DICT_RAW.
+    let vocab: Vec<str> = ["", "δ", "東京", "🚀", "alpha"]
+    let low_card = Vec.with_capacity<str>(500)
+    for i in 0..500 { low_card.push(vocab[i % vocab.len()].clone()) }
+    let low_col = Column.Text(move low_card)
+    let low_page = low_col.encode_page()?
+    assert low_page[10] == CODEC_DICT_RAW
+    assert low_page.len() < 400
+    assert Column.decode_page(low_page)? == low_col
+
+    // Medium-cardinality repetitive URL dictionary (>256 bytes dict) -> CODEC_DICT_ZSTD.
+    let urls_vocab = Vec.with_capacity<str>(64)
+    for i in 0..64 {
+        urls_vocab.push("https://analytics.example.com/v2/projects/clickbench/events/page_${i}?utm_source=organic")
+    }
+    let med_card = Vec.with_capacity<str>(2000)
+    for i in 0..2000 { med_card.push(urls_vocab[i % urls_vocab.len()].clone()) }
+    let med_col = Column.Text(move med_card)
+    let med_page = med_col.encode_page()?
+    assert med_page[10] == CODEC_DICT_ZSTD
+    assert med_page.len() < 4000
+    assert Column.decode_page(med_page)? == med_col
+
+    // High-cardinality (>4096 unique) aborts dictionary early and falls back to CODEC_PACKED_ZSTD.
+    let high_card = Vec.with_capacity<str>(5000)
+    for i in 0..5000 {
+        high_card.push("https://example.org/item/${i}/detail?ref=search_engine_page_${i % 97}")
+    }
+    let high_col = Column.Text(move high_card)
+    let high_page = high_col.encode_page()?
+    assert high_page[10] == CODEC_PACKED_ZSTD
+    assert Column.decode_page(high_page)? == high_col
+}
+
+test "typed pages zstd compresses realistic 10000-row urls and binary payloads" {
+    let urls = Vec.with_capacity<str>(10000)
+    let raw_bytes: u64 = 0
+    let seed: u64 = 0x9E3779B97F4A7C15
+    for i in 0..10000 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let host = match (seed >> 32) % 8 {
+            0 => "www.yandex.ru"
+            1 => "news.ycombinator.com"
+            2 => "en.wikipedia.org"
+            3 => "shop.example.com"
+            4 => "docs.microlytics.io"
+            5 => "mail.example.net"
+            6 => "video.stream.org"
+            _ => "blog.analytics.dev"
+        }
+        let section = match (seed >> 16) % 7 {
+            0 => "search"
+            1 => "catalog/electronics"
+            2 => "wiki/Column_oriented_DBMS"
+            3 => "article/2024/storage"
+            4 => "checkout/cart"
+            5 => "users/profile"
+            _ => "api/v1/events"
+        }
+        let token = (seed >> 8) % 9999999
+        let url = "https://${host}/${section}/${i}_${token}?sid=${100000 + (seed % 50000)}&page=${i % 20}&lang=en"
+        raw_bytes += 8 + url.len()
+        urls.push(move url)
+    }
+    let col = Column.Text(move urls)
+
+    let encoded = col.encode_page()?
+    let decoded = Column.decode_page(encoded)?
+
+    assert encoded[0] == 1
+    assert encoded[10] == CODEC_PACKED_ZSTD
+    assert decoded == col
+    // Require at least 3x compression over uncompressed length-prefixed layout.
+    assert encoded.len() * 3 <= raw_bytes
+
+    // Also verify 10k Date, DateTime, Dict URLs, and Boolean compression and round-trip.
+    let base_day = parse_date_days("2013-07-01")?
+    let base_sec = parse_datetime_secs("2013-07-01 00:00:00")?
+    let dates10k = Vec.with_capacity<str>(10000)
+    let dts10k = Vec.with_capacity<str>(10000)
+    let bools10k = Vec.with_capacity<bool>(10000)
+    let dict_urls = Vec.with_capacity<str>(10000)
+    let dict_raw: u64 = 0
+    for i in 0..10000 {
+        dates10k.push(format_date_days(base_day + (i / 300))?)
+        dts10k.push(format_datetime_secs(base_sec + i * 3 + (i % 5))?)
+        bools10k.push((i % 3) == 0)
+        let u = "https://cdn.example.com/static/assets/bundle_${i % 120}.js?v=2024"
+        dict_raw += 8 + u.len()
+        dict_urls.push(move u)
+    }
+    let d_col = Column.Date(move dates10k)
+    let d_enc = d_col.encode_page()?
+    assert d_enc.len() < 10000 && Column.decode_page(d_enc)? == d_col
+
+    let t_col = Column.DateTime(move dts10k)
+    let t_enc = t_col.encode_page()?
+    assert t_enc.len() < 15000 && Column.decode_page(t_enc)? == t_col
+
+    let b_col = Column.Boolean(move bools10k)
+    let b_enc = b_col.encode_page()?
+    assert b_enc.len() == 15 + 1250 && Column.decode_page(b_enc)? == b_col
+
+    let du_col = Column.Text(move dict_urls)
+    let du_enc = du_col.encode_page()?
+    assert du_enc[10] == CODEC_DICT_ZSTD && du_enc.len() * 20 <= dict_raw
+    assert Column.decode_page(du_enc)? == du_col
+
+    // Compressible binary payloads -> CODEC_PACKED_ZSTD.
+    let blobs = Vec.with_capacity<Vec<u8>>(200)
+    for i in 0..200 {
+        let b = std.bytes.Bytes.with_capacity(64)
+        b.push_str("microlytics-binary-header-000000000000000000000000-")
+        b.push_u64_le(i)
+        blobs.push(std.bytes.Bytes.into_vec(move b))
+    }
+    let bin_col = Column.Binary(move blobs)
+    let bin_page = bin_col.encode_page()?
+    assert bin_page[10] == CODEC_PACKED_ZSTD
+    assert bin_page.len() * 3 <= 200 * 64
+    assert Column.decode_page(bin_page)? == bin_col
+
+    // Small incompressible binary -> CODEC_PACKED_RAW.
+    let tiny_bin = Column.Binary([[1, 2], [3, 4]])
+    let tiny_page = tiny_bin.encode_page()?
+    assert tiny_page[10] == CODEC_PACKED_RAW
+    assert Column.decode_page(tiny_page)? == tiny_bin
+}
+
+test "typed pages reject malformed codecs, bounds violations and corrupt payloads" {
+    // Unknown version / unknown tag / empty payload (missing codec byte).
+    assert page_test_invalid(0, 1, 0, [CODEC_EMPTY])
+    assert page_test_invalid(2, 1, 0, [CODEC_EMPTY])
+    assert page_test_invalid(3, 1, 0, [CODEC_EMPTY])
+    assert page_test_invalid(1, 99, 0, [CODEC_EMPTY])
+    assert page_test_invalid(1, 1, 0, [])
+
+    // Empty rows with wrong codec or trailing bytes; non-empty rows with CODEC_EMPTY.
+    assert page_test_invalid(1, 1, 0, [CODEC_CONSTANT])
+    assert page_test_invalid(1, 1, 0, [CODEC_EMPTY, 0])
+    assert page_test_invalid(1, 1, 1, [CODEC_EMPTY])
+
+    // Unknown or mismatched codec IDs.
+    assert page_test_invalid(1, 1, 1, [99])
+    assert page_test_invalid(1, 1, 1, [CODEC_BOOL_BITPACK, 1])
+    assert page_test_invalid(1, 6, 1, [CODEC_DICT_RAW, 0, 0, 0, 0])
+    assert page_test_invalid(1, 4, 1, [CODEC_FOR, 0, 0])
+
+    // Oversized row count in CODEC_CONSTANT (OOM guard).
+    assert page_test_invalid(1, 4, std.u64.MAX, [CODEC_CONSTANT, 1])
+    assert page_test_invalid(1, 1, std.u64.MAX, [CODEC_CONSTANT, 0, 0, 0, 0, 0, 0, 0, 0])
+
+    // Oversized raw_len in CODEC_PACKED_ZSTD (OOM guard).
+    let huge_zstd = std.bytes.Bytes.new()
+    huge_zstd.push_byte(CODEC_PACKED_ZSTD)
+    huge_zstd.push_u64_le(MAX_ZSTD_RAW_BYTES + 1)
+    huge_zstd.push_bytes([0, 0, 0, 0])
+    assert page_test_invalid(1, 3, 1, huge_zstd.view_of())
+    assert page_test_invalid(1, 6, 1, huge_zstd.view_of())
+
+    // Mismatched declared raw_len vs actual zstd output.
+    let small_packed = pack_strings(["hello-world-repeated-0000000000000000000000000000000000000000000"])?
+    let small_comp = std.compress.zstd.compress(small_packed)
+    let bad_len_zstd = std.bytes.Bytes.new()
+    bad_len_zstd.push_byte(CODEC_PACKED_ZSTD)
+    bad_len_zstd.push_u64_le(small_packed.len() + 1)
+    bad_len_zstd.push_bytes(small_comp)
+    assert page_test_invalid(1, 3, 1, bad_len_zstd.view_of())
+
+    // Split multi-byte UTF-8 sequence ("δ" = 0xCE 0xB4) across two rows in CODEC_PACKED_RAW.
+    let split_utf8 = std.bytes.Bytes.new()
+    split_utf8.push_byte(CODEC_PACKED_RAW)
+    split_utf8.push_u32_le(1)
+    split_utf8.push_u32_le(1)
+    split_utf8.push_bytes([0xCE, 0xB4])
+    assert page_test_invalid(1, 3, 2, split_utf8.view_of())
+
+    // Out-of-range Date / DateTime integers in CODEC_CONSTANT.
+    let bad_date = std.bytes.Bytes.new()
+    bad_date.push_byte(CODEC_CONSTANT)
+    bad_date.push_u64_le(MAX_DATE_DAYS + 1)
+    assert page_test_invalid(1, 7, 1, bad_date.view_of())
+
+    let bad_dt = std.bytes.Bytes.new()
+    bad_dt.push_byte(CODEC_CONSTANT)
+    bad_dt.push_u64_le(MAX_DATETIME_SECS + 1)
+    assert page_test_invalid(1, 8, 1, bad_dt.view_of())
+
+    // Out-of-bounds dictionary code (dict has 1 entry, code is 1).
+    let bad_dict = std.bytes.Bytes.new()
+    bad_dict.push_byte(CODEC_DICT_RAW)
+    let dict_blob = std.bytes.Bytes.new()
+    dict_blob.push_u32_le(1)
+    dict_blob.push_u32_le(1)
+    dict_blob.push_str("a")
+    bad_dict.push_u32_le(dict_blob.len().to_u32())
+    bad_dict.push_bytes(dict_blob.view_of())
+    page_write_numbers(mut bad_dict, [1])?
+    assert page_test_invalid(1, 3, 1, bad_dict.view_of())
+
+    // Corrupt CODEC_DICT_ZSTD with oversized raw_dict_len.
+    let bad_zdict = std.bytes.Bytes.new()
+    bad_zdict.push_byte(CODEC_DICT_ZSTD)
+    bad_zdict.push_u32_le((MAX_ZSTD_RAW_BYTES + 1).to_u32())
+    bad_zdict.push_u32_le(4)
+    bad_zdict.push_bytes([0, 0, 0, 0])
+    assert page_test_invalid(1, 3, 1, bad_zdict.view_of())
 }
