@@ -1,0 +1,48 @@
+namespace microlytics.storage
+
+@derive(Copy)
+pub struct ByteRange { pub offset: u64, pub length: u64 }
+
+pub struct RangePlan {
+    pub reads: Vec<ByteRange>
+    pub read_for_page: Vec<u64>
+}
+
+pub fn plan_ranges(object_bytes: u64, pages: [ByteRange], max_bytes: u64, max_gap: u64) -> RangePlan fails { Error } {
+    if max_bytes == 0 { fail .Invalid }
+    let order = Vec.with_capacity<u64>(pages.len())
+    for i in 0..pages.len() {
+        let page = pages[i]
+        if page.length == 0 || page.offset > object_bytes || page.length > object_bytes - page.offset {
+            fail .Invalid
+        }
+        if page.length > max_bytes { fail .Limit }
+        order.push(i)
+    }
+    // Longest first at equal offsets keeps contained pages with their parent.
+    order.sort_by { a, b =>
+        let by_start = pages[a].offset.cmp(pages[b].offset)
+        if by_start == .Equal { pages[b].length.cmp(pages[a].length) } else { by_start }
+    }
+
+    let reads = Vec.new<ByteRange>()
+    let read_for_page = Vec.filled<u64>(pages.len(), 0)
+    for i in order {
+        let page = pages[i]
+        if !reads.is_empty() {
+            let last = reads.len() - 1
+            let read = reads[last]
+            let end = read.offset + read.length
+            let length = page.offset + page.length - read.offset
+            if length <= max_bytes && (page.offset <= end || page.offset - end <= max_gap) {
+                reads[last].length = std.num.max(read.length, length)
+                read_for_page[i] = last
+                continue
+            }
+        }
+        // A cap can force overlapping reads. Keep each page in one response.
+        read_for_page[i] = reads.len()
+        reads.push(page)
+    }
+    RangePlan { reads: move reads, read_for_page: move read_for_page }
+}

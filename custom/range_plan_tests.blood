@@ -1,0 +1,77 @@
+namespace microlytics.custom
+
+priv fn span(offset: u64, length: u64) -> microlytics.core.ByteRange {
+    microlytics.core.ByteRange { offset: offset, length: length }
+}
+
+test "packed column pages use two origin reads and recover caller order" {
+    let columns: Vec<microlytics.core.Column> = [
+        .Unsigned([8, 13, 21]), .Text(["red", "green", "blue"]), .Boolean([true, false, true])
+    ]
+    let packed = std.bytes.Bytes.new()
+    let pages = Vec.new<microlytics.core.ByteRange>()
+    let useful: u64 = 0
+    for i in 0..columns.len() {
+        if i == 1 { packed.push_str("..") }
+        if i == 2 { packed.push_str("...") }
+        let page = columns[i].encode_page()?
+        pages.push(span(packed.len(), page.len()))
+        packed.push_bytes(page)
+        useful += page.len()
+    }
+    let order: Vec<u64> = [2, 1, 0, 1]
+    let wanted = Vec.new<microlytics.core.ByteRange>()
+    for i in order { wanted.push(pages[i]) }
+    let origin = std.bytes.Bytes.into_vec(move packed)
+    let cap = origin.len()
+    let plan = microlytics.core.plan_ranges(origin.len(), wanted, cap, 2)?
+
+    // The fake origin returns only the requested bytes for each call.
+    let responses = Vec.new<Vec<u8>>()
+    let transferred: u64 = 0
+    for read in plan.reads {
+        assert read.length <= cap
+        responses.push(origin.slice(read.offset, read.offset + read.length))
+        transferred += read.length
+    }
+    assert responses.len() == 2
+    assert transferred == useful + 2
+    // Example cost: 10 units per call plus one per byte, compared with
+    // one read per distinct page, even after removing duplicate requests.
+    assert responses.len() * 10 + transferred < pages.len() * 10 + useful
+    assert plan.read_for_page.len() == wanted.len()
+    for i in 0..wanted.len() {
+        let index = plan.read_for_page[i]
+        let start = wanted[i].offset - plan.reads[index].offset
+        let bytes = responses[index][start..start + wanted[i].length]
+        assert microlytics.core.Column.decode_page(bytes)? == columns[order[i]]
+    }
+}
+
+test "overlaps and duplicates share bounded reads independent of page order" {
+    let pages = [span(6, 2), span(0, 7), span(6, 6), span(3, 5), span(6, 2), span(12, 2)]
+    let plan = microlytics.core.plan_ranges(14, pages, 8, 0)?
+    assert plan.reads == [span(0, 8), span(6, 8)]
+    assert plan.read_for_page == [1, 0, 1, 0, 1, 1]
+    let sorted = [span(0, 7), span(3, 5), span(6, 6), span(6, 2), span(6, 2), span(12, 2)]
+    assert microlytics.core.plan_ranges(14, sorted, 8, 0)?.reads == plan.reads
+}
+
+test "range planning accepts empty selection and exact object end without wrapping" {
+    let empty = microlytics.core.plan_ranges(0, [], 1, 0)?
+    assert empty.reads.is_empty() && empty.read_for_page.is_empty()
+    let n = std.u64.MAX
+    let plan = microlytics.core.plan_ranges(n, [span(n - 1, 1), span(0, 1)], n, n)?
+    assert plan.reads == [span(0, n)]
+    assert plan.read_for_page == [0, 0]
+}
+
+test "range planning rejects invalid bounds and pages larger than one request" {
+    let n = std.u64.MAX
+    assert (try microlytics.core.plan_ranges(8, [], 0, 0)).is_err()
+    assert (try microlytics.core.plan_ranges(8, [span(1, 0)], 4, 0)).is_err()
+    assert (try microlytics.core.plan_ranges(8, [span(9, 1)], 4, 0)).is_err()
+    assert (try microlytics.core.plan_ranges(n, [span(n - 1, 2)], 4, 0)).is_err()
+    assert try { microlytics.core.plan_ranges(8, [span(0, 5)], 4, 0)?; false }
+        catch { microlytics.core.Error.Limit => true, _ => ? }
+}

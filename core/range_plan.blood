@@ -1,0 +1,29 @@
+namespace microlytics.core
+
+@derive(Copy, Eq)
+pub struct ByteRange { pub offset: u64, pub length: u64 }
+
+pub struct RangePlan {
+    pub reads: Vec<ByteRange>
+    // In input order. Page i starts at pages[i].offset - reads[read_for_page[i]].offset.
+    pub read_for_page: Vec<u64>
+}
+
+// Plan nonempty pages of one immutable object. max_bytes bounds each read;
+// max_gap bounds each skipped interval within a read. Oversized pages fail Limit.
+pub fn plan_ranges(object_bytes: u64, pages: [ByteRange], max_bytes: u64, max_gap: u64) -> RangePlan fails { Error } {
+    let spans = Vec.with_capacity<microlytics.storage.ByteRange>(pages.len())
+    for page in pages {
+        spans.push(microlytics.storage.ByteRange { offset: page.offset, length: page.length })
+    }
+    let plan = microlytics.storage.plan_ranges(object_bytes, spans, max_bytes, max_gap) catch {
+        microlytics.storage.Error.Invalid => fail Error.Invalid
+        microlytics.storage.Error.Limit => fail Error.Limit
+        microlytics.storage.Error.Corrupt => fail Error.Corrupt
+    }
+    let reads = Vec.with_capacity<ByteRange>(plan.reads.len())
+    for read in plan.reads {
+        reads.push(ByteRange { offset: read.offset, length: read.length })
+    }
+    RangePlan { reads: move reads, read_for_page: std.mem.take(mut plan.read_for_page) }
+}
