@@ -11,6 +11,16 @@ pub enum Scalar {
     Boolean(bool)
     Timestamp(u64)
     Binary(Vec<u8>)
+    Date(str)
+    DateTime(str)
+}
+
+priv fn validate_calendar_scalar(value: Scalar) fails { Error } {
+    match value {
+        .Date(s) => if !microlytics.storage.calendar_value("date", s) { fail .Invalid }
+        .DateTime(s) => if !microlytics.storage.calendar_value("datetime", s) { fail .Invalid }
+        _ => ()
+    }
 }
 
 priv struct IndexPair { key: Scalar, row: u64 }
@@ -44,7 +54,7 @@ priv fn column_bounds(column: Column) -> Column fails { Error } {
         .Signed(xs) => bounds_positions(xs) { a, b => a.cmp(b) }
         .Timestamp(xs) => bounds_positions(xs) { a, b => a.cmp(b) }
         .Boolean(xs) => bounds_positions(xs) { a, b => a.cmp(b) }
-        .Text(xs) => bounds_positions(xs) { a, b => a.cmp(b) }
+        .Text(xs) | .Date(xs) | .DateTime(xs) => bounds_positions(xs) { a, b => a.cmp(b) }
         .Binary(xs) => bounds_positions(xs) { a, b => std.bytes.cmp(a, b) }
     }
     column.take(ids)?
@@ -56,6 +66,8 @@ pub fn Column.scalar(column: Column, row: u64) -> Scalar fails { Error } {
         .Unsigned(xs) => .Unsigned(xs[row])
         .Signed(xs) => .Signed(xs[row])
         .Text(xs) => .Text(xs[row].clone())
+        .Date(xs) => .Date(xs[row].clone())
+        .DateTime(xs) => .DateTime(xs[row].clone())
         .Boolean(xs) => .Boolean(xs[row])
         .Timestamp(xs) => .Timestamp(xs[row])
         .Binary(xs) => .Binary(xs[row].clone())
@@ -71,10 +83,13 @@ priv fn index_scan<T: Eq>(xs: Vec<T>, value: T) -> Selection {
 }
 
 pub fn Column.select_equal(column: Column, value: Scalar) -> Selection fails { Error } {
+    validate_calendar_scalar(value)?
     match column {
         .Unsigned(xs) => { if value is .Unsigned(v) { return index_scan(xs, v) } }
         .Signed(xs) => { if value is .Signed(v) { return index_scan(xs, v) } }
         .Text(xs) => { if value is .Text(v) { return index_scan(xs, v) } }
+        .Date(xs) => { if value is .Date(v) { return index_scan(xs, v) } }
+        .DateTime(xs) => { if value is .DateTime(v) { return index_scan(xs, v) } }
         .Boolean(xs) => { if value is .Boolean(v) { return index_scan(xs, v) } }
         .Timestamp(xs) => { if value is .Timestamp(v) { return index_scan(xs, v) } }
         .Binary(xs) => { if value is .Binary(v) { return index_scan(xs, v) } }
@@ -120,6 +135,8 @@ pub fn ColumnIndex.build(kind: IndexKind, column: Column) -> ColumnIndex {
         .Unsigned(xs) => index_build(kind, .UInt64, xs) { x => .Unsigned(x) }
         .Signed(xs) => index_build(kind, .Int64, xs) { x => .Signed(x) }
         .Text(xs) => index_build(kind, .Text, xs) { x => .Text(x.clone()) }
+        .Date(xs) => index_build(kind, .Date, xs) { x => .Date(x.clone()) }
+        .DateTime(xs) => index_build(kind, .DateTime, xs) { x => .DateTime(x.clone()) }
         .Boolean(xs) => index_build(kind, .Boolean, xs) { x => .Boolean(x) }
         .Timestamp(xs) => index_build(kind, .Timestamp, xs) { x => .Timestamp(x) }
         .Binary(xs) => index_build(kind, .Binary, xs) { x => .Binary(x.clone()) }
@@ -131,6 +148,8 @@ priv fn index_type(value: Scalar) -> DataType {
         .Unsigned(_) => .UInt64
         .Signed(_) => .Int64
         .Text(_) => .Text
+        .Date(_) => .Date
+        .DateTime(_) => .DateTime
         .Boolean(_) => .Boolean
         .Timestamp(_) => .Timestamp
         .Binary(_) => .Binary
@@ -138,6 +157,7 @@ priv fn index_type(value: Scalar) -> DataType {
 }
 
 pub fn ColumnIndex.lookup(index: ColumnIndex, value: Scalar) -> Selection fails { Error } {
+    validate_calendar_scalar(value)?
     if index.column_type != index_type(value) { fail .Invalid }
     let rows: Vec<u64> = []
     match index.strategy {

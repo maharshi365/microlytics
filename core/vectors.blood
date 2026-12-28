@@ -1,7 +1,7 @@
 namespace microlytics.core
 
 @derive(Copy, Eq, std.Json)
-pub enum DataType { UInt64, Int64, Text, Boolean, Timestamp, Binary }
+pub enum DataType { UInt64, Int64, Text, Boolean, Timestamp, Binary, Date, DateTime }
 
 @derive(Eq, std.Json)
 pub struct Field { pub name: str, pub kind: DataType }
@@ -17,6 +17,8 @@ pub enum Column {
     Boolean(Vec<bool>)
     Timestamp(Vec<u64>)
     Binary(Vec<Vec<u8>>)
+    Date(Vec<str>)
+    DateTime(Vec<str>)
 }
 
 @derive(Eq)
@@ -45,6 +47,8 @@ pub fn Column.kind(column: Column) -> DataType {
         .Boolean(_) => .Boolean
         .Timestamp(_) => .Timestamp
         .Binary(_) => .Binary
+        .Date(_) => .Date
+        .DateTime(_) => .DateTime
     }
 }
 
@@ -52,7 +56,7 @@ pub fn Column.len(column: Column) -> u64 {
     match column {
         .Unsigned(v) => v.len()
         .Signed(v) => v.len()
-        .Text(v) => v.len()
+        .Text(v) | .Date(v) | .DateTime(v) => v.len()
         .Boolean(v) => v.len()
         .Timestamp(v) => v.len()
         .Binary(v) => v.len()
@@ -73,6 +77,8 @@ pub fn Column.take(column: Column, rows: [u64]) -> Column fails { Error } {
         .Unsigned(v) => .Unsigned(gather(v, rows)?)
         .Signed(v) => .Signed(gather(v, rows)?)
         .Text(v) => .Text(gather(v, rows)?)
+        .Date(v) => .Date(gather(v, rows)?)
+        .DateTime(v) => .DateTime(gather(v, rows)?)
         .Boolean(v) => .Boolean(gather(v, rows)?)
         .Timestamp(v) => .Timestamp(gather(v, rows)?)
         .Binary(v) => .Binary(gather(v, rows)?)
@@ -98,6 +104,16 @@ pub fn Column.extend(mut column: Column, other: Column) fails { Error } {
             v.append_cloned(more)
             .Text(move v)
         }
+        .Date(v) => {
+            let .Date(more) = other else { fail .Invalid }
+            v.append_cloned(more)
+            .Date(move v)
+        }
+        .DateTime(v) => {
+            let .DateTime(more) = other else { fail .Invalid }
+            v.append_cloned(more)
+            .DateTime(move v)
+        }
         .Boolean(v) => {
             let .Boolean(more) = other else { fail .Invalid }
             v.append_copy(more)
@@ -116,6 +132,18 @@ pub fn Column.extend(mut column: Column, other: Column) fails { Error } {
     }
 }
 
+priv fn validate_calendar_column(column: Column) fails { Error } {
+    match column {
+        .Date(values) => for value in values {
+            if !microlytics.storage.calendar_value("date", value) { fail .Invalid }
+        }
+        .DateTime(values) => for value in values {
+            if !microlytics.storage.calendar_value("datetime", value) { fail .Invalid }
+        }
+        _ => ()
+    }
+}
+
 priv fn RecordBatch.row_count(batch: RecordBatch) -> u64 fails { Error } {
     let .Some(first) = batch.columns.get_view(0) else { fail .Invalid }
     let count = first.len()
@@ -130,6 +158,7 @@ pub fn RecordBatch.validate(batch: RecordBatch, schema: Schema) -> u64 fails { E
     if batch.columns.len() != schema.fields.len() { fail .Invalid }
     for i in 0..batch.columns.len() {
         if batch.columns[i].kind() != schema.fields[i].kind { fail .Invalid }
+        validate_calendar_column(batch.columns[i])?
     }
     batch.row_count()?
 }

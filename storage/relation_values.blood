@@ -5,8 +5,9 @@ priv fn valid_field(name: str, kind: str, mut seen: Set<str>) -> bool {
         (kind == "int" || kind == "text" || kind == "date" || kind == "datetime")
 }
 
-priv fn calendar_value(kind: str, s: str) -> bool {
+pub fn calendar_value(kind: str, s: str) -> bool {
     if kind == "text" { return true }
+    if kind != "date" && kind != "datetime" { return false }
     let pattern = if kind == "date" { "0000-00-00" } else { "0000-00-00 00:00:00" }
     if s.len() != pattern.len() { return false }
     for i in 0..s.len() {

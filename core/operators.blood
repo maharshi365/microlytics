@@ -37,7 +37,7 @@ pub fn DataSet.order_by(data: DataSet, name: str, descending: bool) -> DataSet f
     let rows = match data.batch.columns[i] {
         .Unsigned(v) => ordered_rows(v, descending) { a, b => a.cmp(b) },
         .Signed(v) => ordered_rows(v, descending) { a, b => a.cmp(b) },
-        .Text(v) => ordered_rows(v, descending) { a, b => a.cmp(b) },
+        .Text(v) | .Date(v) | .DateTime(v) => ordered_rows(v, descending) { a, b => a.cmp(b) },
         .Boolean(v) => ordered_rows(v, descending) { a, b => a.cmp(b) },
         .Timestamp(v) => ordered_rows(v, descending) { a, b => a.cmp(b) },
         .Binary(v) => ordered_rows(v, descending) { a, b => std.bytes.cmp(a, b) },
@@ -63,10 +63,13 @@ priv fn matching_rows<T>(values: Vec<T>, op: SqlComparison, value: T, compare: (
 }
 
 pub fn Column.select_where(column: Column, op: SqlComparison, value: Scalar) -> Selection fails { Error } {
+    validate_calendar_scalar(value)?
     match column {
         .Unsigned(v) => { if value is .Unsigned(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
         .Signed(v) => { if value is .Signed(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
         .Text(v) => { if value is .Text(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
+        .Date(v) => { if value is .Date(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
+        .DateTime(v) => { if value is .DateTime(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
         .Boolean(v) => { if value is .Boolean(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
         .Timestamp(v) => { if value is .Timestamp(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
         .Binary(v) => { if value is .Binary(x) { return matching_rows(v, op, x) { a, b => std.bytes.cmp(a, b) } } }

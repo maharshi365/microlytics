@@ -75,6 +75,8 @@ priv fn empty_vector(kind: DataType) -> Column {
         .UInt64 => .Unsigned([])
         .Int64 => .Signed([])
         .Text => .Text([])
+        .Date => .Date([])
+        .DateTime => .DateTime([])
         .Timestamp => .Timestamp([])
         .Boolean => .Boolean([])
         .Binary => .Binary([])

@@ -41,6 +41,7 @@ priv fn page_read_numbers(data: [u8], rows: u64) -> Vec<u64> fails { Error } {
 
 // Version, type, little-endian row count, payload, CRC32C of all preceding bytes.
 pub fn Column.encode_page(column: Column) -> Vec<u8> fails { Error } {
+    validate_calendar_column(column)?
     let out = std.bytes.Bytes.new()
     out.push_byte(1)
     let tag: u8 = match column {
@@ -50,6 +51,8 @@ pub fn Column.encode_page(column: Column) -> Vec<u8> fails { Error } {
         .Boolean(_) => 4
         .Timestamp(_) => 5
         .Binary(_) => 6
+        .Date(_) => 7
+        .DateTime(_) => 8
     }
     out.push_byte(tag)
     out.push_u64_le(column.len())
@@ -68,7 +71,7 @@ pub fn Column.encode_page(column: Column) -> Vec<u8> fails { Error } {
         .Boolean(values) => {
             for value in values { out.push_byte(if value { 1 } else { 0 }) }
         }
-        .Text(values) => {
+        .Text(values) | .Date(values) | .DateTime(values) => {
             for value in values {
                 out.push_u64_le(value.len())
                 out.push_str(value)
@@ -86,7 +89,7 @@ pub fn Column.encode_page(column: Column) -> Vec<u8> fails { Error } {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn page_read_bytes(data: [u8], rows: u64, text: bool) -> Column fails { Error } {
+priv fn page_read_bytes(data: [u8], rows: u64, kind: DataType) -> Column fails { Error } {
     let strings = Vec.new<str>()
     let blobs = Vec.new<Vec<u8>>()
     let pos: u64 = 0
@@ -96,7 +99,7 @@ priv fn page_read_bytes(data: [u8], rows: u64, text: bool) -> Column fails { Err
         pos += 8
         if size > data.len() - pos { fail .Corrupt }
         let bytes = data[pos..pos + size]
-        if text {
+        if kind != .Binary {
             let .Ok(value) = try std.text.from_utf8_slice(bytes) else { fail .Corrupt }
             strings.push(move value)
         } else {
@@ -105,7 +108,15 @@ priv fn page_read_bytes(data: [u8], rows: u64, text: bool) -> Column fails { Err
         pos += size
     }
     if pos != data.len() { fail .Corrupt }
-    if text { .Text(move strings) } else { .Binary(move blobs) }
+    let column: Column = match kind {
+        .Text => .Text(move strings)
+        .Date => .Date(move strings)
+        .DateTime => .DateTime(move strings)
+        .Binary => .Binary(move blobs)
+        _ => fail .Corrupt
+    }
+    if (try validate_calendar_column(column)).is_err() { fail .Corrupt }
+    move column
 }
 
 pub fn Column.decode_page(data: [u8]) -> Column fails { Error } {
@@ -125,7 +136,7 @@ pub fn Column.decode_page(data: [u8]) -> Column fails { Error } {
             }
             .Signed(move values)
         }
-        3 => page_read_bytes(payload, rows, true)?
+        3 => page_read_bytes(payload, rows, .Text)?
         4 => {
             if payload.len() != rows { fail .Corrupt }
             let values = Vec.with_capacity<bool>(rows)
@@ -136,7 +147,9 @@ pub fn Column.decode_page(data: [u8]) -> Column fails { Error } {
             .Boolean(move values)
         }
         5 => .Timestamp(page_read_numbers(payload, rows)?)
-        6 => page_read_bytes(payload, rows, false)?
+        6 => page_read_bytes(payload, rows, .Binary)?
+        7 => page_read_bytes(payload, rows, .Date)?
+        8 => page_read_bytes(payload, rows, .DateTime)?
         _ => fail .Corrupt
     }
 }

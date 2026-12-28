@@ -1,0 +1,58 @@
+namespace microlytics.custom
+
+priv fn hit_times() -> microlytics.core.TableSpec {
+    microlytics.core.TableSpec.new()
+        .column("EventDate", .Date)
+        .column("EventTime", .DateTime)
+        .index("EventDate", .Sparse)
+        .index("EventTime", .Hash)
+}
+
+test "calendar columns retain SQL kinds, indexed filters and minute groups after reopen" {
+    provide { std.sys.MemFs } {
+        {
+            let db = microlytics.core.Engine.open("calendar")?
+            defer microlytics.core.Engine.close(move db)?
+            db.create("hits", hit_times())?
+            db.append("hits", microlytics.core.RecordBatch { columns: [
+                .Date(["2024-02-29", "2024-02-29"]),
+                .DateTime(["2024-02-29 10:02:59", "2024-02-29 10:02:01"])
+            ] })?
+            db.append("hits", microlytics.core.RecordBatch { columns: [
+                .Date(["2024-03-01"]), .DateTime(["2024-03-01 01:12:34"])
+            ] })?
+        }
+        let db = microlytics.core.Engine.open("calendar")?
+        defer microlytics.core.Engine.close(move db)?
+        assert db.scan("hits")?.relation()?.kinds == ["date", "datetime"]
+        assert db.sql("SELECT extract(minute FROM EventTime) AS m, count(*) FROM hits GROUP BY m ORDER BY m")? ==
+            [["2", "2"], ["12", "1"]]
+        assert db.sql("SELECT date_trunc('minute', EventTime) AS m, count(*) FROM hits
+            WHERE EventDate = '2024-02-29' GROUP BY m")? == [["2024-02-29 10:02:00", "2"]]
+        let range = microlytics.core.Query.new("hits").filter("EventDate", .Less, .Date("2024-03-01"))
+            .order_by("EventTime", false)
+        assert db.query(range)?.batch.columns[1] == .DateTime(["2024-02-29 10:02:01", "2024-02-29 10:02:59"])
+        assert db.stats().batches_skipped == 1
+        let point = microlytics.core.Query.new("hits").filter("EventTime", .Equal, .DateTime("2024-03-01 01:12:34"))
+        assert db.query(point)?.batch.columns[0] == .Date(["2024-03-01"])
+    }
+}
+
+test "calendar domains reject malformed values before persistence and filtering" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("invalid")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("hits", hit_times())?
+        let invalid: Vec<microlytics.core.RecordBatch> = [
+            microlytics.core.RecordBatch { columns: [.Date(["1900-02-29"]), .DateTime(["2000-02-29 23:59:59"])] },
+            microlytics.core.RecordBatch { columns: [.Date(["2000-02-29"]), .DateTime(["2000-02-29 24:00:00"])] },
+            microlytics.core.RecordBatch { columns: [.Date(["2000-02-29"]), .DateTime(["2000-02-29T12:30:00"])] }
+        ]
+        for batch in invalid {
+            assert try { db.append("hits", batch)?; false } catch { microlytics.core.Error.Invalid => true, _ => ? }
+        }
+        assert db.scan("hits")?.batch.columns == [.Date([]), .DateTime([])]
+        let bad = microlytics.core.Query.new("hits").filter("EventDate", .Equal, .Date("2024-04-31"))
+        assert try { let _ = db.query(bad)?; false } catch { microlytics.core.Error.Invalid => true, _ => ? }
+    }
+}

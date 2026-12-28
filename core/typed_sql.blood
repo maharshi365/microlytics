@@ -36,6 +36,14 @@ pub fn DataSet.relation(data: DataSet) -> Relation fails { Error } {
                 result.kinds.push("text")
                 result.columns.push(values.clone())
             }
+            .Date(values) => {
+                result.kinds.push("date")
+                result.columns.push(values.clone())
+            }
+            .DateTime(values) => {
+                result.kinds.push("datetime")
+                result.columns.push(values.clone())
+            }
             .Boolean(values) => {
                 let cells: Vec<str> = Vec.with_capacity(rows)
                 for value in values { cells.push(if value { "true" } else { "false" }) }

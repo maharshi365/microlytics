@@ -18,7 +18,7 @@ priv fn append_group_key(column: Column, mut keys: Vec<std.bytes.Bytes>) {
             keys[i].push_byte(0)
         }
         .Boolean(xs) => for i in 0..keys.len() { keys[i].push_byte(if xs[i] { 1 } else { 0 }) }
-        .Text(xs) => for i in 0..keys.len() {
+        .Text(xs) | .Date(xs) | .DateTime(xs) => for i in 0..keys.len() {
             keys[i].push_u64_le(xs[i].len())
             keys[i].push_str(xs[i])
         }
@@ -96,7 +96,7 @@ priv fn aggregate_column(column: Column, groups: Vec<Vec<u64>>, op: TypedReducti
             .Signed(xs) => aggregate_distinct(xs, groups)
             .Timestamp(xs) => aggregate_distinct(xs, groups)
             .Boolean(xs) => aggregate_distinct(xs, groups)
-            .Text(xs) => aggregate_distinct(xs, groups)
+            .Text(xs) | .Date(xs) | .DateTime(xs) => aggregate_distinct(xs, groups)
             .Binary(xs) => aggregate_distinct(xs, groups)
         }
     }
@@ -135,7 +135,7 @@ priv fn aggregate_column(column: Column, groups: Vec<Vec<u64>>, op: TypedReducti
         .Signed(xs) => aggregate_ordered(xs, groups, op)?
         .Timestamp(xs) => aggregate_ordered(xs, groups, op)?
         .Boolean(xs) => aggregate_ordered(xs, groups, op)?
-        .Text(xs) => aggregate_ordered(xs, groups, op)?
+        .Text(xs) | .Date(xs) | .DateTime(xs) => aggregate_ordered(xs, groups, op)?
         .Binary(xs) => aggregate_ordered(xs, groups, op)?
     }
     column.take(selected)?
