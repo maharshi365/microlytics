@@ -1,0 +1,37 @@
+namespace microlytics.remote
+
+priv fn object_space(space: str) -> bool { safe_label(space) && !space.contains(".") }
+
+priv fn object_key(space: str, object_digest: str) -> str fails { Remote } {
+    if !object_space(space) || !checkpoint_digest(object_digest) { fail .Config }
+    "objects/$space/$object_digest"
+}
+
+/// Read up to 8 MiB from objects/<space>/<object_digest>. Use one lowercase
+/// DNS label and the immutable object's lowercase SHA-256 hex digest.
+/// Range metadata cannot prove content identity. The caller must check each
+/// page against its expected digest before use or admission to a cache.
+pub fn read_range(b: Bucket, space: str, object_digest: str, offset: u64, length: u64, total: u64)
+    -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Remote } {
+    let key = object_key(space, object_digest)?
+    if length > 8388608 { fail .TooLarge }
+    if length == 0 || offset >= total || length > total - offset { fail .Rejected }
+    let last = offset + length - 1
+    let reply = signed_request(b, key, .None, .None, .Some("bytes=$offset-$last"), length)?
+    if reply.status != 206 { fail .Rejected }
+    if reply.body.len() != length { fail .Damaged }
+    let expected = std.bytes.of_str("bytes $offset-$last/$total")
+    let found_range = false
+    let found_length = false
+    for field in reply.headers.entries() {
+        if std.text.eq_ignore_ascii_case(field.name, "content-range") {
+            if found_range || field.value != expected { fail .Damaged }
+            found_range = true
+        } else if std.text.eq_ignore_ascii_case(field.name, "content-length") {
+            if found_length || field.value != std.bytes.of_str("$length") { fail .Damaged }
+            found_length = true
+        }
+    }
+    if !found_range { fail .Damaged }
+    move reply.body
+}

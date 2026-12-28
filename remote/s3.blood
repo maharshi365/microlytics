@@ -1,7 +1,7 @@
 namespace microlytics.remote
 
-// Object keys consist only of fixed path segments,
-// decimal scope IDs and lowercase digests; no caller-supplied query strings.
+// Object keys use fixed segments, validated labels, decimal scope IDs
+// and lowercase digests; no caller-supplied query strings.
 pub struct Bucket {
     pub host: str
     pub bucket: str
@@ -70,6 +70,15 @@ pub fn bucket_config() -> Bucket needs { std.sys.Env } fails { Remote } {
 
 priv fn request(b: Bucket, key: str, move body: Option<Vec<u8>>, condition: Option<str>)
     -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Remote } {
+    let get = body.is_none()
+    let reply = signed_request(b, key, move body, condition, .None, 8388608)?
+    if reply.status != 200 && !(get && reply.status == 404) { fail .Rejected }
+    move reply
+}
+
+priv fn signed_request(b: Bucket, key: str, move body: Option<Vec<u8>>, condition: Option<str>,
+    byte_range: Option<str>, cap: u64)
+    -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Remote } {
     let date = std.time.format_rfc3339(std.sys.Clock.wall())
     let day = date[0..10].clone().replace("-", "")
     let time = date[11..19].clone().replace(":", "")
@@ -78,8 +87,10 @@ priv fn request(b: Bucket, key: str, move body: Option<Vec<u8>>, condition: Opti
     let path = if b.virtual_hosted { "/$key" } else { "/${b.bucket}/$key" }
     let method = if body.is_some() { "PUT" } else { "GET" }
     let payload = if body is .Some(data) { digest(data) } else { digest("") }
-    let headers = "host:$host\nx-amz-content-sha256:$payload\nx-amz-date:$stamp\n"
-    let signed = "host;x-amz-content-sha256;x-amz-date"
+    let range_header = if byte_range is .Some(value) { "range:$value\n" } else { "" }
+    let headers = "host:$host\n${range_header}x-amz-content-sha256:$payload\nx-amz-date:$stamp\n"
+    let signed = if byte_range.is_some() { "host;range;x-amz-content-sha256;x-amz-date" }
+        else { "host;x-amz-content-sha256;x-amz-date" }
     let canonical = "$method\n$path\n\n$headers\n$signed\n$payload"
     let scope = "$day/${b.aws_region}/s3/aws4_request"
     let message = "AWS4-HMAC-SHA256\n$stamp\n$scope\n${digest(canonical)}"
@@ -104,9 +115,11 @@ priv fn request(b: Bucket, key: str, move body: Option<Vec<u8>>, condition: Opti
         let header = if value == "*" { "If-None-Match" } else { "If-Match" }
         req = try { req.with_header(header, value)? } catch { _ => fail Remote.Config }
     }
-    let .Ok(reply) = try http.Client.execute(req.with_max_response_bytes(8388608)) else { fail .Transport }
+    if byte_range is .Some(value) {
+        req = try { req.with_header("Range", value)? } catch { _ => fail Remote.Config }
+    }
+    let .Ok(reply) = try http.Client.execute(req.with_max_response_bytes(cap)) else { fail .Transport }
     if reply.status == 401 || reply.status == 403 { fail .Denied }
     if reply.status == 409 || reply.status == 412 { fail .Stale }
-    if reply.status != 200 && !(method == "GET" && reply.status == 404) { fail .Rejected }
     move reply
 }
