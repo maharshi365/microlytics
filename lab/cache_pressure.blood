@@ -1,0 +1,107 @@
+namespace microlytics.lab.cache_pressure
+
+priv const ROWS: u64 = 65536
+priv const WIDTH: u64 = 8
+priv const PAGE_BYTES: u64 = ROWS * 8
+
+// SplitMix64, restricted to 41 bits so even the worst-case SUM fits Int64.
+@overflow(wrap)
+priv fn sample(index: u64) -> i64 {
+    let x = (index + 1) * 0x9e3779b97f4a7c15
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+    x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+    ((x ^ (x >> 31)) >> 23).to_i64()
+}
+
+priv fn populate(path: str, batches: u64) -> Vec<Vec<str>> needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    let db = microlytics.core.Engine.open(path)?
+    defer microlytics.core.Engine.close(move db)?
+    let spec = microlytics.core.TableSpec.new()
+    for c in 0..WIDTH { spec = spec.column("v$c", .Int64) }
+    db.create("samples", spec)?
+    let totals: Vec<i64> = Vec.filled(WIDTH, 0)
+    for batch in 0..batches {
+        let columns: Vec<microlytics.core.Column> = []
+        for c in 0..WIDTH {
+            let values: Vec<i64> = Vec.with_capacity(ROWS)
+            for row in 0..ROWS {
+                let value = sample((batch * ROWS + row) * WIDTH + c)
+                totals[c] += value
+                values.push(value)
+            }
+            columns.push(.Signed(move values))
+        }
+        db.append("samples", microlytics.core.RecordBatch { columns: move columns })?
+    }
+    let expected: Vec<str> = ["${batches * ROWS}"]
+    for total in totals { expected.push("$total") }
+    [move expected]
+}
+
+priv fn measure(path: str, batches: u64, expected: Vec<Vec<str>>, trial: u64, budget: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { kv.Error, microlytics.core.Error, std.sys.IoError } {
+    let sql = "SELECT COUNT(*), SUM(v0), SUM(v1), SUM(v2), SUM(v3), SUM(v4), SUM(v5), SUM(v6), SUM(v7) FROM samples"
+    let options = microlytics.core.EngineOptions { page_cache_bytes: budget }
+    let start = std.perf.now_ns()
+    let db = microlytics.core.Engine.open_with(path, options)?
+    let open_ns = std.perf.now_ns() - start
+    defer microlytics.core.Engine.close(move db)?
+    let first: Vec<Vec<str>> = []
+    let capacity = budget / PAGE_BYTES
+    let resident: u64 = 0
+    for scan in 0..3 {
+        let begin = std.perf.now_ns()
+        let result = db.sql(sql)?
+        let elapsed = std.perf.now_ns() - begin
+        let stats = db.stats()
+        if result != expected || (scan > 0 && result != first) { fail microlytics.core.Error.Invalid }
+        if scan == 0 { first = move result }
+        let hits = stats.page_cache_hits
+        let pages = stats.pages_read
+        if pages != WIDTH * batches || stats.batches_visited != batches || stats.batches_skipped != 0 ||
+            ((scan == 0 || budget == 0) && hits != 0) ||
+            hits > capacity ||
+            (scan > 0 && capacity >= pages && hits != pages) ||
+            (hits == pages) != (stats.bytes_read == 0) { fail microlytics.core.Error.Invalid }
+        // QueryStats includes hits in pages_read. Every nonzero budget fits a pinned
+        // batch, so each equal-sized miss after the cache fills replaces one page.
+        let misses = pages - hits
+        let admissions = if budget == 0 { 0 } else { misses }
+        let next = std.num.min(capacity, resident + admissions)
+        let evictions = resident + admissions - next
+        resident = next
+        let opening = if scan == 0 { open_ns } else { 0 }
+        std.sys.Stdio.write_out("$trial $budget $scan $opening $elapsed $pages $hits $misses ${stats.bytes_read} $evictions\n")?
+    }
+}
+
+pub fn main() needs { std.sys.Host } fails { kv.Error, microlytics.core.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("cache-pressure")?
+    defer std.r#test.TempDir.close(move dir)?
+    let path = std.path.join(dir.path(), "db")
+    let batches: u64 = 32
+    let expected = populate(path, batches)?
+    let defaults = microlytics.core.EngineOptions {}
+    let useful = WIDTH * batches * PAGE_BYTES
+    let budgets = [defaults.page_cache_bytes, 0, useful]
+    std.sys.Stdio.write_out("rows=${ROWS * batches} useful_bytes=$useful expected=${std.text.join(expected[0], ",")}\n")?
+    std.sys.Stdio.write_out("trial budget scan open_ns sql_ns pages hits misses kv_bytes inferred_evictions\n")?
+    // Rotate the first case. Scan zero starts with an empty Engine cache; OS caches stay live.
+    for trial in 0..6 {
+        for offset in 0..budgets.len() {
+            measure(path, batches, expected, trial, budgets[(trial + offset) % budgets.len()])?
+        }
+    }
+}
+
+test "local SQL sums survive eviction and match uncached and resident scans" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cache-pressure-test")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = std.path.join(dir.path(), "db")
+        let expected = populate(path, 2)?
+        for budget in [WIDTH * PAGE_BYTES, 0, 2 * WIDTH * PAGE_BYTES] {
+            measure(path, 2, expected, 0, budget)?
+        }
+    }
+}
