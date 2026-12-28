@@ -46,6 +46,15 @@ priv fn ledger_rows(table: microlytics.core.ObjectTable, origin: Map<str, Vec<u8
 priv fn ledger_cases() -> Vec<SqlCase> {
     [
         SqlCase {
+            sql: "SELECT SUM(units + 3), AVG(10 - units * 2), SUM(units), SUM(DISTINCT units + 3) FROM ledger"
+            expected: [["43", "5.25", "19", "30"]]
+        },
+        SqlCase {
+            sql: "SELECT active, SUM(2 * units - 1) AS total, AVG(-units) FROM ledger
+                WHERE units >= 0 GROUP BY active ORDER BY total DESC"
+            expected: [["true", "38", "-5.25"], ["false", "2", "-1"]]
+        },
+        SqlCase {
             sql: "SELECT label, units AS qty FROM ledger WHERE active = 'true'
                 ORDER BY qty DESC, label LIMIT 3 OFFSET 1"
             expected: [["aa", "5"], ["aa", "5"], ["b", "2"]]
@@ -180,7 +189,20 @@ test "persisted SQL preserves signed extremes, adjacent wide keys and sums above
                 ["9007199254740993", "0", "9007199254740992"],
             ]
         }
+        let origin = Map.new<str, Vec<u8>>()
+        let snapshot = db.export_table("edges") { key, bytes => origin.insert(key.clone(), bytes.to_vec()) }?
+        let table = microlytics.core.ObjectTable.open(pinned(snapshot), snapshot)?
+        let overflow = SqlCase {
+            sql: "SELECT SUM(n), AVG((n + 1) * 0) FROM edges"
+            expected: []
+        }
+        assert try { db.sql(overflow.sql)?; false } catch { microlytics.core.Error.Limit => true, _ => ? }
+        assert try { ledger_rows(table, origin, overflow)?; false } catch { microlytics.core.Error.Limit => true, _ => ? }
         for sample in [
+            SqlCase {
+                sql: "SELECT SUM(n - 1), AVG(n - 1), SUM(n) FROM edges WHERE n > 0"
+                expected: [["18446744073709551611", "9223372036854775805.5", "18446744073709551613"]]
+            },
             SqlCase {
                 sql: "SELECT n FROM edges ORDER BY id"
                 expected: [["-9223372036854775808"], ["9223372036854775806"], ["9223372036854775807"]]
@@ -197,6 +219,7 @@ test "persisted SQL preserves signed extremes, adjacent wide keys and sums above
             let rows = microlytics.core.execute_select(data, "edges", sample.sql)?
             assert rows == sample.expected
             assert db.sql(sample.sql)? == rows
+            assert ledger_rows(table, origin, sample)? == rows
         }
     }
 }

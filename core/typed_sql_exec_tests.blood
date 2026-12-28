@@ -1,5 +1,29 @@
 namespace microlytics.core
 
+test "typed affine aggregates share one accumulator per source across batches" {
+    let data = hits_fixture()
+    let sql = "SELECT SUM(Amount + 1), AVG(5 - Amount * 2), SUM(Amount), SUM(UserID + 2), AVG(UserID) FROM hits"
+    assert_sql_parity(data, "hits", sql)?
+    let .Some(plan) = typed_sql_compile(parse_select(sql)?, data.schema)? else { fail Error.Invalid }
+    assert plan.aggs.sum_int.len() == 2
+    assert_sql_parity(data, "hits", "SELECT SUM(Amount * 0), AVG(Amount - 3) FROM hits WHERE Amount > 100")?
+    assert_sql_parity(data, "hits", "SELECT UserID, SUM(Amount * 0), AVG(4 - Amount) AS a, SUM(DISTINCT Amount + 1)
+        FROM hits GROUP BY UserID ORDER BY a DESC, SUM(Amount * 3) LIMIT 3 OFFSET 1")?
+}
+
+test "typed affine aggregates check selected values and widen transformed totals" {
+    let schema = Schema { fields: [Field { name: "x", kind: .UInt64 }] }
+    let stmt = parse_select("SELECT SUM(x * -2), AVG(x * -2), SUM(x - 1) FROM t")?
+    let .Some(plan) = typed_sql_compile(stmt, schema)? else { fail Error.Invalid }
+    let runner = typed_sql_runner(move plan)
+    let columns: Vec<Column> = [.Unsigned([4611686018427387904, 4611686018427387905])]
+    let selected: Vec<u64> = [0, 0]
+    typed_sql_push_selected(mut runner, [], columns, [.Local(0)], 2, .Some(selected.view_of()))?
+    assert typed_sql_finish(move runner)? == [["-18446744073709551616", "-9223372036854775808", "9223372036854775806"]]
+    let data = DataSet { schema: move schema, batch: RecordBatch { columns: move columns } }
+    assert try { data.execute_typed("t", stmt)?; false } catch { Error.Limit => true, _ => ? }
+}
+
 priv fn hits_fixture() -> DataSet {
     DataSet {
         schema: Schema { fields: [
@@ -272,6 +296,12 @@ test "typed SQL executor preserves exact error semantics for overflow, div-by-ze
     for sql in [
         "SELECT n + 1 FROM t",
         "SELECT SUM(n + 1) FROM t",
+        "SELECT SUM(n), AVG((n + 1) - 1) FROM t",
+        "SELECT SUM(n), SUM((n - 1) * 0) FROM t WHERE n < 0",
+        "SELECT SUM(n), SUM(-n) FROM t WHERE n < 0",
+        "SELECT SUM(n), AVG(0 - n) FROM t WHERE n < 0",
+        "SELECT SUM(n), SUM(n * 2) FROM t GROUP BY d HAVING COUNT(*) > 1",
+        "SELECT SUM(n + 1), SUM(n / d), AVG(n) FROM t",
         "SELECT n, n - 1, COUNT(*) FROM t GROUP BY n, n - 1",
         "SELECT -n FROM t WHERE n < 0",
     ] {
@@ -284,6 +314,7 @@ test "typed SQL executor preserves exact error semantics for overflow, div-by-ze
         "SELECT n / d FROM t",
         "SELECT n % d FROM t",
         "SELECT SUM(1 / d) FROM t",
+        "SELECT SUM(n), SUM(n / d), AVG(n + 1) FROM t",
     ] {
         let stmt = parse_select(sql)?
         assert try { edges.execute_typed("t", stmt)?; false } catch { Error.Invalid => true, _ => ? }

@@ -745,11 +745,11 @@ priv struct AffineTransform {
     steps: Vec<AffineStepOp> = []
 }
 
-priv fn extract_injective_affine(arena: ExprArena, id: u64) -> Option<AffineTransform> {
+priv fn extract_affine(arena: ExprArena, id: u64, injective: bool) -> Option<AffineTransform> {
     match arena.ints[id] {
         .Col(col) => .Some(AffineTransform { col })
         .Neg(child) => {
-            let .Some(t) = extract_injective_affine(arena, child) else { return .None }
+            let .Some(t) = extract_affine(arena, child, injective) else { return .None }
             t.steps.push(.Neg)
             .Some(move t)
         }
@@ -757,12 +757,12 @@ priv fn extract_injective_affine(arena: ExprArena, id: u64) -> Option<AffineTran
             match op {
                 .Add => {
                     if arena.ints[rhs] is .Lit(k) {
-                        let .Some(t) = extract_injective_affine(arena, lhs) else { return .None }
+                        let .Some(t) = extract_affine(arena, lhs, injective) else { return .None }
                         t.steps.push(.Add(k))
                         return .Some(move t)
                     }
                     if arena.ints[lhs] is .Lit(k) {
-                        let .Some(t) = extract_injective_affine(arena, rhs) else { return .None }
+                        let .Some(t) = extract_affine(arena, rhs, injective) else { return .None }
                         t.steps.push(.Add(k))
                         return .Some(move t)
                     }
@@ -770,25 +770,25 @@ priv fn extract_injective_affine(arena: ExprArena, id: u64) -> Option<AffineTran
                 }
                 .Sub => {
                     if arena.ints[rhs] is .Lit(k) {
-                        let .Some(t) = extract_injective_affine(arena, lhs) else { return .None }
+                        let .Some(t) = extract_affine(arena, lhs, injective) else { return .None }
                         t.steps.push(.Sub(k))
                         return .Some(move t)
                     }
                     if arena.ints[lhs] is .Lit(k) {
-                        let .Some(t) = extract_injective_affine(arena, rhs) else { return .None }
+                        let .Some(t) = extract_affine(arena, rhs, injective) else { return .None }
                         t.steps.push(.RevSub(k))
                         return .Some(move t)
                     }
                     .None
                 }
                 .Mul => {
-                    if arena.ints[rhs] is .Lit(k) && k != 0 {
-                        let .Some(t) = extract_injective_affine(arena, lhs) else { return .None }
+                    if arena.ints[rhs] is .Lit(k) && (!injective || k != 0) {
+                        let .Some(t) = extract_affine(arena, lhs, injective) else { return .None }
                         t.steps.push(.Mul(k))
                         return .Some(move t)
                     }
-                    if arena.ints[lhs] is .Lit(k) && k != 0 {
-                        let .Some(t) = extract_injective_affine(arena, rhs) else { return .None }
+                    if arena.ints[lhs] is .Lit(k) && (!injective || k != 0) {
+                        let .Some(t) = extract_affine(arena, rhs, injective) else { return .None }
                         t.steps.push(.Mul(k))
                         return .Some(move t)
                     }
@@ -963,14 +963,114 @@ priv struct HavingFilter {
     threshold: u64
 }
 
+@derive(Copy)
+priv struct SumBounds {
+    low: i64 = std.i64.MIN
+    high: i64 = std.i64.MAX
+}
+
+// Work backwards from the permitted output range. Clipping each inverse
+// to i64 also checks operations whose result is later cancelled or zeroed.
+priv fn sum_bounds(steps: [AffineStepOp]) -> Option<SumBounds> {
+    let low = std.i64.MIN
+    let high = std.i64.MAX
+    for i in 0..steps.len() {
+        // With zero in the interval, division rounds both endpoints inward
+        // and inverse shifts can only overflow outwards. Otherwise use eval_int.
+        if low > 0 || high < 0 { return .None }
+        match steps[steps.len() - 1 - i] {
+            .Add(k) => {
+                low = low.checked_sub(k) ?? std.i64.MIN
+                high = high.checked_sub(k) ?? std.i64.MAX
+            }
+            .Sub(k) => {
+                low = low.checked_add(k) ?? std.i64.MIN
+                high = high.checked_add(k) ?? std.i64.MAX
+            }
+            .RevSub(k) => {
+                let prev = low
+                low = k.checked_sub(high) ?? std.i64.MIN
+                high = k.checked_sub(prev) ?? std.i64.MAX
+            }
+            .Neg => {
+                let prev = low
+                low = -high
+                high = prev.checked_neg() ?? std.i64.MAX
+            }
+            .Mul(k) => {
+                if k == 0 {
+                    low = std.i64.MIN
+                    high = std.i64.MAX
+                } else if k < 0 {
+                    let prev = low
+                    low = high / k
+                    high = prev.checked_div(k) ?? std.i64.MAX
+                } else {
+                    low = low / k
+                    high = high / k
+                }
+            }
+        }
+    }
+    .Some(SumBounds { low, high })
+}
+
+priv struct AffineSum {
+    slot: u64
+    steps: Vec<AffineStepOp>
+}
+
+priv fn AffineSum.total(term: AffineSum, source: IntSumState, count: u64) -> std.bigint.BigInt {
+    let total = source.to_bigint()
+    let n = std.bigint.BigInt.from_u64(count)
+    for step in term.steps {
+        total = match step {
+            .Add(k) => total.add(n.mul(std.bigint.BigInt.from_i64(k)))
+            .Sub(k) => total.sub(n.mul(std.bigint.BigInt.from_i64(k)))
+            .RevSub(k) => n.mul(std.bigint.BigInt.from_i64(k)).sub(total)
+            .Neg => std.bigint.BigInt.zero().sub(total)
+            .Mul(k) => total.mul(std.bigint.BigInt.from_i64(k))
+        }
+    }
+    move total
+}
+
 priv struct AggLayout {
     sum_int: Vec<u64> = []
+    sum_bounds: Vec<SumBounds> = []
+    affine_sums: Vec<AffineSum> = []
     min_int: Vec<u64> = []
     max_int: Vec<u64> = []
     min_str: Vec<u64> = []
     max_str: Vec<u64> = []
     distinct_int: Vec<u64> = []
     distinct_str: Vec<u64> = []
+}
+
+priv fn AggLayout.share_sums(mut layout: AggLayout, mut arena: ExprArena) {
+    if layout.sum_int.len() < 2 { return }
+    let sources: Vec<u64> = []
+    let bounds: Vec<SumBounds> = []
+    let terms: Vec<AffineSum> = []
+    for expr in layout.sum_int {
+        // Keep the original evaluation order when a sum can raise other
+        // errors (for example division by zero) before a later overflow.
+        let .Some(t) = extract_affine(arena, expr, false) else { return }
+        let .Some(range) = sum_bounds(t.steps) else { return }
+        let base = if t.steps.is_empty() { expr } else { arena.push_int(.Col(t.col)) }
+        let slot = dedup_int_expr(arena, mut sources, base)
+        if slot == bounds.len() {
+            bounds.push(range)
+        } else {
+            bounds[slot].low = std.num.max(bounds[slot].low, range.low)
+            bounds[slot].high = std.num.min(bounds[slot].high, range.high)
+        }
+        terms.push(AffineSum { slot, steps: move t.steps })
+    }
+    if sources.len() == layout.sum_int.len() { return }
+    layout.sum_int = move sources
+    layout.sum_bounds = move bounds
+    layout.affine_sums = move terms
 }
 
 priv fn AggLayout.is_empty(layout: AggLayout) -> bool {
@@ -1260,7 +1360,7 @@ priv fn TypedSqlPlan.compile(stmt: Statement, schema: Schema) -> Option<TypedSql
             let transforms: Vec<AffineTransform> = []
             for i in 0..active_refs.len() {
                 if active_refs[i] is .Int(id) {
-                    if extract_injective_affine(arena, id) is .Some(t) {
+                    if extract_affine(arena, id, true) is .Some(t) {
                         if i == 0 { base_col = t.col }
                         if t.col != base_col { all_affine = false; break }
                         transforms.push(move t)
@@ -1322,6 +1422,7 @@ priv fn TypedSqlPlan.compile(stmt: Statement, schema: Schema) -> Option<TypedSql
         for i in 0..order_projs.len() {
             group_ordering.push(compile_group_proj(mut arena, mut aggs, stmt, stmt.ordering[i], order_projs[i])?)
         }
+        aggs.share_sums(mut arena)
     } else {
         for proj in field_projs {
             let .Some(arg) = proj.argument else { fail .Invalid }
@@ -1462,6 +1563,10 @@ priv fn update_accumulators(plan: TypedSqlPlan, mut state: RunnerState, mut rcac
     if plan.aggs.is_empty() { return }
     for i in 0..plan.aggs.sum_int.len() {
         let v = eval_int(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.aggs.sum_int[i], row)?
+        if !plan.aggs.sum_bounds.is_empty() {
+            let bounds = plan.aggs.sum_bounds[i]
+            if v < bounds.low || v > bounds.high { fail .Limit }
+        }
         state.sum_int_slots[i][group_id].add(v)
     }
     for i in 0..plan.aggs.min_int.len() {
@@ -1535,6 +1640,40 @@ priv fn eval_expr_render(arena: ExprArena, cache_nodes: [EnginePageEntry], local
     }
 }
 
+priv fn IntSumState.add_column(mut sum: IntSumState, column: Column, selected: Option<[u64]>,
+    ranges: [SumBounds], slot: u64) fails { Error } {
+    let bounds = if ranges.is_empty() { SumBounds {} } else { ranges[slot] }
+    match column {
+        .Signed(xs) => {
+            if ranges.is_empty() {
+                if selected is .Some(rs) {
+                    for r in rs { sum.add(xs[r]) }
+                } else {
+                    for v in xs { sum.add(v) }
+                }
+                return
+            }
+            let count = if selected is .Some(rs) { rs.len() } else { xs.len() }
+            for idx in 0..count {
+                let row = if selected is .Some(rs) { rs[idx] } else { idx }
+                let v = xs[row]
+                if v < bounds.low || v > bounds.high { fail .Limit }
+                sum.add(v)
+            }
+        }
+        .Unsigned(xs) | .Timestamp(xs) => {
+            let count = if selected is .Some(rs) { rs.len() } else { xs.len() }
+            for idx in 0..count {
+                let row = if selected is .Some(rs) { rs[idx] } else { idx }
+                let v = xs[row].to_i64()
+                if v < bounds.low || v > bounds.high { fail .Limit }
+                sum.add(v)
+            }
+        }
+        _ => fail .Corrupt
+    }
+}
+
 priv fn push_batch_grouped(plan: TypedSqlPlan, mut state: RunnerState, mut rcache: Vec<RegexpCacheSlot>,
     cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
     row_count: u64, selected_rows: Option<[u64]>) fails { Error } {
@@ -1564,18 +1703,8 @@ priv fn push_batch_grouped(plan: TypedSqlPlan, mut state: RunnerState, mut rcach
                     let first_row = if selected_rows is .Some(rs) { rs[0] } else { 0 }
                     for i in 0..plan.aggs.sum_int.len() {
                         if plan.arena.ints[plan.aggs.sum_int[i]] is .Col(col) {
-                            if col_at(cache_nodes, local_cols, col_refs, col) is .Signed(xs) {
-                                if selected_rows is .Some(rs) {
-                                    for r in rs { state.sum_int_slots[i][0].add(xs[r]) }
-                                } else {
-                                    for v in xs { state.sum_int_slots[i][0].add(v) }
-                                }
-                            } else {
-                                for idx in 0..eff_rows {
-                                    let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
-                                    state.sum_int_slots[i][0].add(col_int(cache_nodes, local_cols, col_refs, col, row)?)
-                                }
-                            }
+                            state.sum_int_slots[i][0].add_column(col_at(cache_nodes, local_cols, col_refs, col),
+                                selected_rows, plan.aggs.sum_bounds, i)?
                         }
                     }
                     for i in 0..plan.aggs.min_int.len() {
@@ -1979,12 +2108,21 @@ priv fn eval_group_proj(plan: TypedSqlPlan, state: RunnerState, proj: GroupProj,
         }
         .SumInt(slot) => {
             if count == 0 { return .Int(0) }
+            if !plan.aggs.affine_sums.is_empty() {
+                let term = plan.aggs.affine_sums[slot]
+                return .BigInt(term.total(state.sum_int_slots[term.slot][id], count))
+            }
             let sum = state.sum_int_slots[slot][id]
             if sum.wide.is_none() { return .Int(sum.partial) }
             .BigInt(sum.to_bigint())
         }
         .AvgInt(slot) => {
             if count == 0 { return .Str("nan") }
+            if !plan.aggs.affine_sums.is_empty() {
+                let term = plan.aggs.affine_sums[slot]
+                let total = term.total(state.sum_int_slots[term.slot][id], count)
+                return .Ratio { sum: 0, wide: .Some(move total), divisor: count }
+            }
             let sum = state.sum_int_slots[slot][id]
             .Ratio { sum: sum.partial, wide: sum.wide.clone(), divisor: count }
         }
