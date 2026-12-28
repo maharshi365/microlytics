@@ -1,0 +1,52 @@
+namespace microlytics.core
+
+// A large prefix would pay for heap maintenance and then sort most rows anyway.
+priv fn heap_bound(count: u64, limit: u64, offset: u64) -> u64 {
+    if limit == 0 || offset >= count { return 0 }
+    let budget = count / 4
+    if offset >= budget || limit > budget - offset { return std.u64.MAX }
+    offset + limit
+}
+
+priv fn sift_down<T>(mut heap: Vec<T>, start: u64, compare: (T, T) -> Ordering) {
+    let i = start
+    while i < heap.len() / 2 {
+        let child = i * 2 + 1
+        if child + 1 < heap.len() && compare(heap[child], heap[child + 1]) == .Less { child += 1 }
+        if compare(heap[i], heap[child]) != .Less { return }
+        heap.swap(i, child)
+        i = child
+    }
+}
+
+// Build once when full. The root is the worst retained item under the final order.
+priv fn retain_best<T>(mut heap: Vec<T>, bound: u64, move item: T, compare: (T, T) -> Ordering) {
+    if heap.len() < bound {
+        heap.push(move item)
+        if heap.len() == bound {
+            let parents = bound / 2
+            for i in 0..parents { sift_down(mut heap, parents - 1 - i, compare) }
+        }
+    } else if bound > 0 && compare(item, heap[0]) == .Less {
+        heap[0] = move item
+        sift_down(mut heap, 0, compare)
+    }
+}
+
+priv fn compare_positions(a: u64, b: u64, compare: (u64, u64) -> Ordering) -> Ordering {
+    let order = compare(a, b)
+    if order == .Equal { a.cmp(b) } else { order }
+}
+
+// Return gather positions in comparator order, breaking ties by input position.
+pub fn top_k_rows(count: u64, k: u64, compare: (u64, u64) -> Ordering) -> Vec<u64> {
+    let rows: Vec<u64> = Vec.with_capacity(std.num.min(count, k))
+    if k == 0 { return move rows }
+    let bound = heap_bound(count, k, 0)
+    for row in 0..count {
+        retain_best(mut rows, bound, row) { a, b => compare_positions(a, b, compare) }
+    }
+    rows.sort_by { a, b => compare_positions(a, b, compare) }
+    if rows.len() > k { return rows.slice(0, k) }
+    move rows
+}

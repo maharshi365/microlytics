@@ -1,0 +1,52 @@
+namespace microlytics.custom
+
+test "typed top k returns stable gather positions" {
+    let scores: Vec<i64> = [1, 3, 7, 7, 2, 8, 7, 0, 6, 5, 3, 1, 7]
+    let limits: Vec<u64> = [0, 1, 2, 3, 5, 13, 14]
+    for k in limits {
+        let rows = microlytics.core.top_k_rows(scores.len(), k) { a, b => scores[b].cmp(scores[a]) }
+        let expected: Vec<u64> = [5, 2, 3, 6, 12, 8, 9, 1, 10, 4, 0, 11, 7]
+        assert rows == expected.slice(0, std.num.min(k, expected.len()))
+    }
+}
+
+test "ordered pages match full sorts across ties, groups and distinct projections" {
+    let data = microlytics.core.Relation {
+        names: ["id", "g", "x"], kinds: ["int", "text", "int"], columns: [[], [], []]
+    }
+    for i in 0..257 {
+        data.columns[0].push("$i")
+        data.columns[1].push("group${i % 73}")
+        data.columns[2].push("${i * 17 % 11}")
+    }
+    for sql in [
+        "SELECT id FROM t ORDER BY x DESC, g ASC",
+        "SELECT id FROM t ORDER BY x ASC",
+        "SELECT g, sum(x) FROM t GROUP BY g HAVING count(*) >= 4 ORDER BY avg(x) DESC",
+        "SELECT DISTINCT g, x FROM t ORDER BY x DESC",
+        "SELECT DISTINCT g FROM t ORDER BY g ASC",
+    ] {
+        let all = microlytics.core.execute_select(data, "t", sql)?
+        assert microlytics.core.execute_select(data, "t", "$sql LIMIT 1")? == all.slice(0, 1)
+        assert microlytics.core.execute_select(data, "t", "$sql LIMIT 5 OFFSET 3")? == all.slice(3, 8)
+        assert microlytics.core.execute_select(data, "t", "$sql LIMIT 0")?.is_empty()
+        let stmt = microlytics.core.parse_select(sql)?
+        stmt.offset = 2
+        assert stmt.execute(data, "t")? == all.slice(2, all.len())
+        stmt.offset = std.u64.MAX
+        stmt.limit = 2
+        assert stmt.execute(data, "t")?.is_empty()
+    }
+}
+
+test "ordered pages evaluate losing secondary keys even for an empty page" {
+    let values = Vec.filled<str>(63, "1")
+    values.push("9223372036854775807")
+    let data = microlytics.core.Relation { names: ["x"], kinds: ["int"], columns: [move values] }
+    for limit in ["1", "0", "1 OFFSET 90"] {
+        assert try {
+            let _ = microlytics.core.execute_select(data, "t", "SELECT x FROM t ORDER BY x, x + 1 LIMIT $limit")?
+            false
+        } catch { microlytics.core.Error.Limit => true, _ => ? }
+    }
+}

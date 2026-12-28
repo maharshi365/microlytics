@@ -230,16 +230,18 @@ priv fn rank_groups(data: Relation, stmt: Statement, groups: Vec<Vec<u64>>, fiel
         let parsed: Option<u64> = try std.num.parse_u64(tail[width..tail.len()].trim())
         threshold = parsed ?? fail Error.Invalid
     }
+    let bound = if ordering.is_empty() { std.u64.MAX } else { heap_bound(groups.len(), stmt.limit, stmt.offset) }
     let ranked: Vec<RankedGroup> = []
     for id in 0..groups.len() {
         if !matches_count(comparison, groups[id].len(), threshold) { continue }
         let item = RankedGroup { id }
         if stmt.distinct {
             for field in fields { item.keys.push(reduce_rows(data, field, groups[id], mut item.summaries)?) }
+            ranked.push(move item)
         } else {
             for field in ordering { item.keys.push(reduce_rows(data, field, groups[id], mut item.summaries)?) }
+            retain_best(mut ranked, bound, move item) { a, b => rank_compare(a, b, stmt.descending) }
         }
-        ranked.push(move item)
     }
     if stmt.distinct {
         // Compare full typed projections, including exact averages, before paging.
@@ -250,7 +252,7 @@ priv fn rank_groups(data: Relation, stmt: Statement, groups: Vec<Vec<u64>>, fiel
             if i > 0 && compare_keys(ranked[i - 1], ranked[i], ascending) == .Equal { continue }
             let item = RankedGroup { id: ranked[i].id, summaries: std.mem.take(mut ranked[i].summaries) }
             for field in ordering { item.keys.push(reduce_rows(data, field, groups[item.id], mut item.summaries)?) }
-            unique.push(move item)
+            retain_best(mut unique, bound, move item) { a, b => rank_compare(a, b, stmt.descending) }
         }
         ranked = move unique
     }
