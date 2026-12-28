@@ -68,3 +68,88 @@ test "actor SQL limits include the boundary" {
     sql.push(" ")
     assert try { plan_actor_sql(sql)?; false } catch { Error.Limit => true, _ => ? }
 }
+
+priv fn sql_rows() -> ActorResult {
+    ActorResult { sequence: 9, scanned: 20, bytes_supplied: 400, blocks_skipped: 2,
+        groups: [ActorGroup { actor: 1, count: 2 }, ActorGroup { actor: 3, count: 1 },
+            ActorGroup { actor: 5, count: 4 }, ActorGroup { actor: 7, count: 2 }] }
+}
+
+test "SQL filters groups before sorting and paging" {
+    let base = "select actor,count(*) from events group by actor"
+    let rows = sql_rows()
+    let p = plan_sql("$base having count(*) >= 2 order by count(*) asc, actor asc limit 2 offset 1;")?
+    assert !p.scalar
+    let out = finish_sql(p, sql_rows())?
+    assert out.groups == [rows.groups[3], rows.groups[2]]
+    assert out.sequence == 9 && out.scanned == 20 && out.bytes_supplied == 400 && out.blocks_skipped == 2
+    let top = plan_sql("$base order by count(*) desc limit 2")?
+    assert finish_sql(top, sql_rows())?.groups == [rows.groups[2], rows.groups[0]]
+    let last = plan_sql("$base order by actor desc limit 1")?
+    assert finish_sql(last, sql_rows())?.groups == [rows.groups[3]]
+    let reversed = finish_sql(plan_sql("$base order by actor desc")?, sql_rows())?
+    assert finish_sql(plan_sql("$base order by actor")?, move reversed)?.groups == rows.groups
+    assert finish_sql(plan_sql("$base limit 18446744073709551615 offset 2")?, sql_rows())?.groups ==
+        [rows.groups[2], rows.groups[3]]
+    for tail in ["limit 0", "limit 2 offset 18446744073709551615", "having count(*) > 4"] {
+        assert finish_sql(plan_sql("$base $tail")?, sql_rows())?.groups.is_empty()
+    }
+    assert try { scalar_sql(p, rows)?; false } catch { Error.Invalid => true, _ => ? }
+}
+
+test "SQL count rejects overflow and extrema are independent of group order" {
+    let rows = ActorResult { sequence: 1, groups: [
+        ActorGroup { actor: std.u64.MAX, count: std.u64.MAX }, ActorGroup { actor: 0, count: 1 }] }
+    let count = plan_sql("select count(*) from events")?
+    assert try { scalar_sql(count, rows)?; false } catch { Error.Limit => true, _ => ? }
+    assert scalar_sql(plan_sql("select min(actor) from events")?, rows)?.value == .Some(0)
+    assert scalar_sql(plan_sql("select max(actor) from events")?, rows)?.value == .Some(std.u64.MAX)
+}
+
+test "SQL joined counts support comparisons and qualified ordering" {
+    let base = "select a.actor,count(*) from events a join events b on a.actor=b.actor where a.name='x' and b.name='y' group by a.actor"
+    let ops = ["=", "<>", "!=", "<", "<=", ">", ">="]
+    let sizes: Vec<u64> = [2, 2, 2, 1, 3, 1, 3]
+    for i in 0..ops.len() {
+        let p = plan_sql("$base having count(*) ${ops[i]} 2 order by a.actor asc")?
+        assert p.query.join_name == .Some("y")
+        assert finish_sql(p, sql_rows())?.groups.len() == sizes[i]
+    }
+}
+
+test "SQL scalars share filters and preserve empty semantics" {
+    let projections = ["count(*)", "COUNT (distinct actor)", "min(actor)", "max(actor)"]
+    let values: Vec<u64> = [9, 4, 1, 7]
+    for i in 0..projections.len() {
+        let sql = "select ${projections[i]} from events where name='group by actor' and actor in (1,3,5,7) and occurred_ms>=4 and occurred_ms<8;"
+        let p = plan_sql(sql)?
+        assert p.scalar && p.query.name == .Some("group by actor") && p.query.actors == .Some([1,3,5,7])
+        assert p.query.start_ms == 4 && p.query.end_ms == 8
+        let out = scalar_sql(p, sql_rows())?
+        assert out.value == .Some(values[i])
+        assert out.sequence == 9 && out.scanned == 20 && out.bytes_supplied == 400 && out.blocks_skipped == 2
+        let empty = scalar_sql(p, ActorResult { sequence: 0 })?
+        if i < 2 { assert empty.value == .Some(0) }
+        else { assert empty.value.is_none() && std.json.encode(empty).contains("\"value\":null") }
+        assert try { finish_sql(p, sql_rows())?; false } catch { Error.Invalid => true, _ => ? }
+        assert try { plan_actor_sql(sql)?; false } catch { Error.Invalid => true, _ => ? }
+    }
+}
+
+test "SQL rejects invalid projections and clauses" {
+    for expr in ["count(actor)", "count(distinct *)", "min(*)", "max(name)", "sum(actor)", "count(*),min(actor)"] {
+        assert try { plan_sql("select $expr from events")?; false } catch { Error.Invalid => true, _ => ? }
+    }
+    for tail in ["group by actor", "order by actor", "limit 1", "where actor=1 or actor=2", "a join events b on a.actor=b.actor"] {
+        assert try { plan_sql("select count(*) from events $tail")?; false } catch { Error.Invalid => true, _ => ? }
+    }
+    let base = "select actor,count(*) from events group by actor"
+    for tail in ["having count(*)", "having count(*) == 1", "having count(*) > -1", "having actor=1",
+        "order by count(actor)", "order by actor, actor", "order by count(*), actor desc", "order by actor asc desc",
+        "limit -1", "limit 1offset 2", "limit 18446744073709551616", "limit 1 offset", "limit 1 order by actor", "limit 1; select"] {
+        assert try { plan_sql("$base $tail")?; false } catch { Error.Invalid => true, _ => ? }
+    }
+    for tail in ["having count(*) = 2", "limit 1", "order by count(*) desc"] {
+        assert try { plan_actor_sql("$base $tail")?; false } catch { Error.Invalid => true, _ => ? }
+    }
+}

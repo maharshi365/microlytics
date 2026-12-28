@@ -75,8 +75,10 @@ priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<micro
     }
     if route == SQL {
         let .Ok(input) = try req.json<microlytics.contracts.SqlInput>() else { fail .Invalid }
-        let q = microlytics.core.plan_actor_sql(input.sql)?
-        let result = run_actor_query(store, view_cache, q)?
+        let plan = microlytics.core.plan_sql(input.sql)?
+        let raw = run_actor_query(store, view_cache, plan.query)?
+        if plan.scalar { return http.Response.json(200, microlytics.core.scalar_sql(plan, raw)?) }
+        let result = microlytics.core.finish_sql(plan, move raw)?
         // Each group uses at most 60 JSON bytes including its comma. Stay below the gateway's 32 MiB limit.
         if result.groups.len() > 500000 { fail .Limit }
         return http.Response.json(200, result)

@@ -132,7 +132,7 @@ function group(where = "") {
 type Group = { actor: number; count: number };
 async function verify(db: Database, checkpoint: { sequence: number; generation: string }) {
     const { sequence, generation } = checkpoint;
-    async function compare(sql: string, cache = "miss", cold = false) {
+    async function compare(sql: string, cache: string | null = "miss", cold = false) {
         stage = `${sequence} ${cache}: ${sql}`;
         const deadline = performance.now() + 30000;
         let response;
@@ -144,7 +144,7 @@ async function verify(db: Database, checkpoint: { sequence: number; generation: 
         } while (true);
         const { headers, body } = response;
         assert.equal(headers.get("X-Microlytics-Plan"), "parts");
-        assert.equal(headers.get("X-Microlytics-Cache"), cache);
+        if (cache !== null) assert.equal(headers.get("X-Microlytics-Cache"), cache);
         if (cold || cache === "hit") {
             for (const header of ["X-Microlytics-Part-Bytes", "X-Microlytics-Part-Objects"]) {
                 assert.match(headers.get(header) ?? "", cold ? /^[1-9]\d*$/ : /^0$/, header);
@@ -153,9 +153,18 @@ async function verify(db: Database, checkpoint: { sequence: number; generation: 
         assert.equal(headers.get("X-Microlytics-Generation"), generation);
         assert.equal(headers.get("X-Microlytics-Sequence"), String(sequence));
         assert.equal(body.sequence, sequence);
-        const rows = db.prepare(sql).values() as [number, number][];
-        const byActor = (a: Group, b: Group) => a.actor - b.actor;
-        assert.deepEqual(body.groups.sort(byActor), rows.map(([actor, count]) => ({ actor, count })).sort(byActor));
+        const rows = db.prepare(sql).values();
+        if (sql.includes(" GROUP BY ")) {
+            const expected = (rows as [number, number][]).map(([actor, count]) => ({ actor, count }));
+            if (!sql.includes(" ORDER BY ")) {
+                const byActor = (a: Group, b: Group) => a.actor - b.actor;
+                body.groups.sort(byActor);
+                expected.sort(byActor);
+            }
+            assert.deepEqual(body.groups, expected);
+        } else {
+            assert.equal(body.value, rows[0][0]);
+        }
         const { bytes_supplied, scanned, blocks_skipped } = body;
         for (const value of [bytes_supplied, scanned, blocks_skipped]) {
             assert(Number.isSafeInteger(value) && value >= 0);
@@ -192,6 +201,18 @@ async function verify(db: Database, checkpoint: { sequence: number; generation: 
     await compare(group("name = 'missing'"));
     await compare("SELECT a.actor, count(*) FROM events a JOIN events b ON a.actor = b.actor " +
         "WHERE a.name = 'view' AND b.name = 'purchase' GROUP BY a.actor");
+    for (const where of [
+        "", "actor = 1", "actor IN (2,19,34,99999)", "name = 'purchase'",
+        "name = 'checkout' AND actor IN (1,2,19)", "name = 'missing'",
+        `occurred_ms >= ${epoch + 70 * minute} AND occurred_ms < ${epoch + 70 * minute + 21000}`,
+        `name = 'purchase' AND occurred_ms >= ${start} AND occurred_ms < ${end}`,
+    ]) {
+        await compare(`${group(where)} HAVING count(*) >= 2 ORDER BY count(*) DESC, actor ASC LIMIT 10 OFFSET 1`);
+        await compare(`${group(where)} ORDER BY actor DESC`);
+        for (const aggregate of ["count(*)", "count(DISTINCT actor)", "min(actor)", "max(actor)"]) {
+            await compare(`SELECT ${aggregate} FROM events${where ? ` WHERE ${where}` : ""}`, null);
+        }
+    }
     await compare(group());
     await compare(group(), "hit");
     stage = `future minimum ${sequence + 1}`;

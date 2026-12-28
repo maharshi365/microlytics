@@ -117,16 +117,21 @@ function join(left: string, right: string) {
         `WHERE a.name = '${left}' AND b.name = '${right}' GROUP BY a.actor`;
 }
 
+const filters = [
+    "",
+    "name = 'view'",
+    "name = 'checkout'",
+    "actor = 1",
+    "actor = 123",
+    "actor = 99999",
+    "name = 'view' AND actor IN (1,2,123,99999)",
+    `name = 'purchase' AND occurred_ms >= ${epoch} AND occurred_ms < ${epoch + minute}`,
+    `name = 'checkout' AND actor IN (1,2,99999) AND occurred_ms >= ${epoch + 52 * minute} AND occurred_ms < ${epoch + 64 * minute}`,
+    `occurred_ms >= ${epoch + 64 * minute} AND occurred_ms < ${epoch + batches * minute}`,
+];
+
 const queries = [
-    group(),
-    group("name = 'view'"),
-    group("name = 'checkout'"),
-    group("actor = 1"),
-    group("actor = 123"),
-    group("actor = 99999"),
-    group("name = 'view' AND actor IN (1,2,123,99999)"),
-    group(`name = 'checkout' AND actor IN (1,2,99999) AND occurred_ms >= ${epoch + 52 * minute} AND occurred_ms < ${epoch + 64 * minute}`),
-    group(`occurred_ms >= ${epoch + 64 * minute} AND occurred_ms < ${epoch + batches * minute}`),
+    ...filters.map(group),
     join("view", "purchase"),
     join("checkout", "purchase"),
     join("purchase", "view"),
@@ -143,13 +148,17 @@ async function compare(db: Database, phase: string, sql: string, expectedSequenc
     const reference = performance.now();
     const rows = db.prepare(sql).values() as [number, number][];
     const sqlite_ms = performance.now() - reference;
-    const expected = rows.map(([actor, count]) => ({ actor, count })).sort(byActor);
+    const expected = rows.map(([actor, count]) => ({ actor, count }));
     const { groups, scanned, bytes_supplied, blocks_skipped, sequence } = result;
     assert.equal(sequence, expectedSequence, `${phase}: ${sql}`);
     for (const value of [scanned, bytes_supplied, blocks_skipped]) {
         assert(Number.isSafeInteger(value) && value >= 0, `${phase}: invalid counters for ${sql}`);
     }
-    assert.deepEqual(groups.sort(byActor), expected, `${phase}: ${sql}`);
+    if (!sql.includes(" ORDER BY ")) {
+        groups.sort(byActor);
+        expected.sort(byActor);
+    }
+    assert.deepEqual(groups, expected, `${phase}: ${sql}`);
     return {
         seed, phase, sql, http_ms, sqlite_ms, groups: groups.length,
         matches: expected.reduce((total, row) => total + row.count, 0),
@@ -190,6 +199,18 @@ async function verify(db: Database, phase: string) {
         console.log(JSON.stringify(await compare(db, phase, sql, batches)));
     }
     await verifyIndex(db, phase, batches);
+    for (const where of filters) {
+        for (const suffix of ["HAVING count(*) >= 2 ORDER BY count(*) DESC, actor ASC LIMIT 10 OFFSET 1", "ORDER BY actor DESC"]) {
+            const sql = `${group(where)} ${suffix}`;
+            console.log(JSON.stringify(await compare(db, phase, sql, batches)));
+        }
+        for (const aggregate of ["count(*)", "count(DISTINCT actor)", "min(actor)", "max(actor)"]) {
+            const sql = `SELECT ${aggregate} FROM events${where ? ` WHERE ${where}` : ""}`;
+            const { value, sequence } = await request("sql", { sql });
+            assert.equal(sequence, batches, `${phase}: ${sql}`);
+            assert.equal(value, db.prepare(sql).values()[0][0], `${phase}: ${sql}`);
+        }
+    }
 }
 
 async function verifyRefresh(db: Database) {

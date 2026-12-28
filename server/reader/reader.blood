@@ -68,12 +68,19 @@ priv fn reader_query(mut state: ReaderState, s: microlytics.core.Scope, req: htt
             return move response
         }
     }
-    let q = microlytics.core.plan_actor_sql(input.sql)?
-    let result = if index is .Some(key) {
-        microlytics.remote.select_actors(b, s, cp.sequence, key, q, mut state.parts)?
+    let plan = microlytics.core.plan_sql(input.sql)?
+    let raw = if index is .Some(key) {
+        microlytics.remote.select_actors(b, s, cp.sequence, key, plan.query, mut state.parts)?
     } else {
-        microlytics.core.actor_counts(mut state.db, s, q)?
+        let view = microlytics.core.reader_for(s)
+        microlytics.core.live_actors(mut state.db, mut view, plan.query)?
     }
+    if plan.scalar {
+        let response = http.Response.json(200, microlytics.core.scalar_sql(plan, raw)?)
+        response.headers.push("X-Microlytics-Cache: miss\r\n")
+        return move response
+    }
+    let result = microlytics.core.finish_sql(plan, move raw)?
     if result.groups.len() > 500000 { fail .Limit }
     let response = http.Response.json(200, result)
     response.headers.push("X-Microlytics-Cache: miss\r\n")
