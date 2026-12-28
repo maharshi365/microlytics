@@ -1,0 +1,83 @@
+namespace microlytics.custom
+
+test "affine sums and averages preserve signed limits and selection across persisted batches" {
+    provide { std.sys.MemFs } {
+        {
+            let db = microlytics.core.Engine.open("affine")?
+            defer microlytics.core.Engine.close(move db)?
+            db.create("t", microlytics.core.TableSpec.new().column("g", .Text).column("x", .Int64))?
+            db.append("t", microlytics.core.RecordBatch { columns: [
+                .Text(["hi", "a", "hi", "b", "a"]), .Signed([std.i64.MAX, 2, std.i64.MAX - 1, -3, 2])
+            ] })?
+            db.append("t", microlytics.core.RecordBatch { columns: [
+                .Text(["lo", "a", "lo", "b", "a"]), .Signed([std.i64.MIN, 5, std.i64.MIN + 1, 1, 2])
+            ] })?
+        }
+        let db = microlytics.core.Engine.open("affine")?
+        defer microlytics.core.Engine.close(move db)?
+        let data = db.scan("t")?.relation()?
+        let origin = Map.new<str, Vec<u8>>()
+        let manifest = db.export_table("t") { key, bytes => origin.insert(key.clone(), bytes.to_vec()) }?
+        let table = microlytics.core.ObjectTable.open(pinned(manifest), manifest)?
+        let cache = microlytics.core.ImmutableCache.open_with("affine-cache", 65536, 64)
+        for sample in [
+            // -1 - x exchanges MIN and MAX without first negating MIN.
+            SqlCase {
+                sql: "SELECT SUM(x), SUM(-1 - x), AVG(-1 - x) FROM t WHERE g IN ('hi', 'lo')"
+                expected: [["-2", "-2", "-0.5"]]
+            },
+            SqlCase {
+                sql: "SELECT SUM(x - 1), AVG(x - 1) FROM t WHERE g = 'hi'"
+                expected: [["18446744073709551611", "9223372036854775805.5"]]
+            },
+            SqlCase {
+                sql: "SELECT g, SUM(-1 - x), AVG(-1 - x) FROM t WHERE g IN ('hi', 'lo')
+                    GROUP BY g ORDER BY SUM(-1 - x) DESC"
+                expected: [
+                    ["lo", "18446744073709551613", "9223372036854775806.5"],
+                    ["hi", "-18446744073709551615", "-9223372036854775807.5"],
+                ]
+            },
+            SqlCase {
+                sql: "SELECT SUM(7 - 3 * x), AVG(x * -3 + 7), SUM(-(x - 2)), AVG(2 + x)
+                    FROM t WHERE x BETWEEN -3 AND 5"
+                expected: [["15", "2.5", "3", "3.5"]]
+            },
+            SqlCase {
+                sql: "SELECT g, SUM(-3 * x + 7), AVG(7 - x * 3) FROM t WHERE x BETWEEN -3 AND 5
+                    GROUP BY g ORDER BY SUM(2 - x)"
+                expected: [["a", "-5", "-1.25"], ["b", "20", "10"]]
+            },
+            SqlCase {
+                sql: "SELECT g, SUM(7 - 3 * x), AVG(7 - 3 * x), SUM(DISTINCT 7 - 3 * x),
+                    AVG(DISTINCT 7 - 3 * x) FROM t WHERE g IN ('a', 'b')
+                    GROUP BY g ORDER BY AVG(7 - 3 * x) DESC"
+                expected: [["b", "20", "10", "20", "10"], ["a", "-5", "-1.25", "-7", "-3.5"]]
+            },
+        ] {
+            let rows = microlytics.core.execute_select(data, "t", sample.sql)?
+            assert rows == sample.expected
+            assert db.sql(sample.sql)? == rows
+            let remote = table.sql_cached(sample.sql, mut cache) { key, offset, length =>
+                origin.get(key)?.slice(offset, offset + length)
+            }?
+            assert remote == rows
+        }
+        assert cache.stats().memory_evictions > 0
+        for sql in [
+            "SELECT SUM((x + 1) - 1) FROM t",
+            "SELECT g, AVG(-(-x)) FROM t GROUP BY g",
+            "SELECT AVG(1 - (1 - x)) FROM t WHERE g <> 'hi'",
+        ] {
+            assert try { microlytics.core.execute_select(data, "t", sql)?; false }
+                catch { microlytics.core.Error.Limit => true, _ => ? }
+            assert try { db.sql(sql)?; false } catch { microlytics.core.Error.Limit => true, _ => ? }
+            assert try {
+                table.sql_cached(sql, mut cache) { key, offset, length =>
+                    origin.get(key)?.slice(offset, offset + length)
+                }?
+                false
+            } catch { microlytics.core.Error.Limit => true, _ => ? }
+        }
+    }
+}
