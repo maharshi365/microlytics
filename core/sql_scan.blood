@@ -16,15 +16,39 @@ priv fn sql_columns(expr: ValueExpr, mut used: Vec<bool>) {
     for arg in expr.args { sql_columns(arg, mut used) }
 }
 
+priv fn flip_comparison(op: SqlComparison) -> SqlComparison {
+    match op {
+        .Equal => .Equal
+        .Different => .Different
+        .Less => .Greater
+        .AtMost => .AtLeast
+        .Greater => .Less
+        .AtLeast => .AtMost
+    }
+}
+
+priv fn sql_literal_scalar(kind: DataType, text: str) -> Option<Scalar> fails { Error } {
+    match kind {
+        .Int64 => .Some(.Signed(expr_int(text)?))
+        .Text => .Some(.Text(text.clone()))
+        .Date if microlytics.storage.calendar_value("date", text) => .Some(.Date(text.clone()))
+        .DateTime if microlytics.storage.calendar_value("datetime", text) => .Some(.DateTime(text.clone()))
+        .Boolean => match text {
+            "true" => .Some(.Boolean(true))
+            "false" => .Some(.Boolean(false))
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
 priv fn sql_condition(schema: Schema, expr: ValueExpr) -> Option<Condition> fails { Error } {
     if (expr.op == "like" || expr.op == "not like") && expr.args[0].op == "column" {
         let field = schema.fields[expr.args[0].column]
         if field.kind == .Text { return .Some(like_condition(field.name.clone(), expr)) }
         return .None
     }
-    if expr.args.len() != 2 || expr.args[0].op != "column" || expr.args[1].op != "literal" {
-        return .None
-    }
+    if expr.args.len() != 2 { return .None }
     let op: SqlComparison = match expr.op {
         "=" => .Equal
         "!=" | "<>" => .Different
@@ -34,21 +58,38 @@ priv fn sql_condition(schema: Schema, expr: ValueExpr) -> Option<Condition> fail
         ">=" => .AtLeast
         _ => return .None
     }
-    let field = schema.fields[expr.args[0].column]
-    let text = expr.args[1].text
-    let value: Scalar = match field.kind {
-        .Int64 => .Signed(expr_int(text)?)
-        .Text => .Text(text.clone())
-        .Date if microlytics.storage.calendar_value("date", text) => .Date(text.clone())
-        .DateTime if microlytics.storage.calendar_value("datetime", text) => .DateTime(text.clone())
-        .Boolean => match text {
-            "true" => .Boolean(true)
-            "false" => .Boolean(false)
-            _ => return .None
-        }
-        _ => return .None
+    let col_idx: u64 = 0
+    let text = ""
+    if expr.args[0].op == "column" && expr.args[1].op == "literal" {
+        col_idx = expr.args[0].column
+        text = expr.args[1].text.clone()
+    } else if expr.args[0].op == "literal" && expr.args[1].op == "column" {
+        col_idx = expr.args[1].column
+        text = expr.args[0].text.clone()
+        op = flip_comparison(op)
+    } else {
+        return .None
     }
-    .Some(Condition { name: field.name.clone(), op, value })
+    let field = schema.fields[col_idx]
+    let .Some(value) = sql_literal_scalar(field.kind, text)? else { return .None }
+    .Some(Condition { name: field.name.clone(), op, value: move value })
+}
+
+priv fn sql_conditions(schema: Schema, expr: ValueExpr, mut out: Vec<Condition>) -> bool fails { Error } {
+    if expr.op == "between" && expr.args.len() == 3 &&
+        expr.args[0].op == "column" && expr.args[1].op == "literal" && expr.args[2].op == "literal" {
+        let field = schema.fields[expr.args[0].column]
+        let .Some(lo) = sql_literal_scalar(field.kind, expr.args[1].text)? else { return false }
+        let .Some(hi) = sql_literal_scalar(field.kind, expr.args[2].text)? else { return false }
+        out.push(Condition { name: field.name.clone(), op: .AtLeast, value: move lo })
+        out.push(Condition { name: field.name.clone(), op: .AtMost, value: move hi })
+        return true
+    }
+    if sql_condition(schema, expr)? is .Some(cond) {
+        out.push(move cond)
+        return true
+    }
+    false
 }
 
 priv struct SqlInputs {
@@ -119,39 +160,196 @@ pub fn Statement.required_columns(stmt: Statement, schema: Schema) -> Vec<str> f
     sql_names(schema, sql_inputs(stmt, schema)?.required)
 }
 
+@derive(Copy, Eq)
+priv enum MetaAggItem {
+    Count
+    Min(u64)
+    Max(u64)
+}
+
+priv fn bound_value_render(value: BoundValue) -> str fails { Error } {
+    match value {
+        .Signed(v) => "$v"
+        .Unsigned(v) | .Timestamp(v) => {
+            if v > std.i64.MAX.to_u64() { fail .Limit }
+            "$v"
+        }
+        .Text(s) | .Date(s) | .DateTime(s) => s.clone()
+        .Boolean(b) => if b { "true" } else { "false" }
+        .Binary(_) => fail .Invalid
+    }
+}
+
+priv fn try_metadata_aggregate(mut engine: Engine, entry: CatalogEntry, stmt: Statement, q: Query)
+    -> Option<Vec<Vec<str>>> needs { std.sys.Fs } fails { kv.Error, Error } {
+    if !stmt.predicates.is_empty() || !stmt.groups.is_empty() || !stmt.having.is_empty() ||
+        stmt.distinct || entry.rows == 0 || entry.batches == 0 {
+        return .None
+    }
+    let rel = sql_schema(entry.spec.schema)?
+    let items: Vec<MetaAggItem> = Vec.with_capacity(stmt.fields.len())
+    let need_cols: Vec<u64> = []
+    for text in stmt.fields {
+        if text == "*" { return .None }
+        let field = projection(rel, text)?
+        if field.distinct { return .None }
+        match field.op {
+            .Count => items.push(.Count)
+            .Min => {
+                let .Some(expr) = field.argument else { return .None }
+                if expr.op != "column" { return .None }
+                if !need_cols.contains(expr.column) { need_cols.push(expr.column) }
+                items.push(.Min(expr.column))
+            }
+            .Max => {
+                let .Some(expr) = field.argument else { return .None }
+                if expr.op != "column" { return .None }
+                if !need_cols.contains(expr.column) { need_cols.push(expr.column) }
+                items.push(.Max(expr.column))
+            }
+            _ => return .None
+        }
+    }
+    for text in stmt.ordering {
+        let field = projection(rel, text)?
+        if field.distinct { return .None }
+        match field.op {
+            .Count => ()
+            .Min | .Max => {
+                let .Some(expr) = field.argument else { return .None }
+                if expr.op != "column" { return .None }
+            }
+            _ => return .None
+        }
+    }
+    if need_cols.is_empty() && q.filters.is_empty() {
+        engine.last = QueryStats {}
+        if stmt.limit == 0 || stmt.offset > 0 { return .Some([]) }
+        let row: Vec<str> = Vec.with_capacity(items.len())
+        for _ in items { row.push("${entry.rows}") }
+        return .Some([move row])
+    }
+    let bound_filters: Vec<BoundFilter> = Vec.with_capacity(q.filters.len())
+    for filter in q.filters { bound_filters.push(bind_filter(entry.spec, filter)?) }
+    let col_count = entry.spec.schema.fields.len()
+    let combined: Vec<Option<ColumnBounds>> = []
+    for _ in 0..need_cols.len() { combined.push(.None) }
+    let matched_rows: u64 = 0
+    let skipped: u64 = 0
+    let bounds_checked: u64 = 0
+    for batch in 0..entry.batches {
+        let skey = stats_key(entry.generation, batch)
+        if !engine_ensure_batch_stats(mut engine, skey, col_count)? { return .None }
+        let .Some(stats) = engine.stats_cache.get_view(skey) else { return .None }
+        let skip_batch = for i in 0..bound_filters.len() {
+            let col = bound_filters[i].column
+            let .Some(cb) = stats.bounds[col] else { return .None }
+            bounds_checked += 1
+            let decision = classify_filter_bounds(cb, q.filters[i])
+            if decision == .NoMatch { break true }
+            if decision == .Maybe { return .None }
+        } else { false }
+        if skip_batch {
+            skipped += 1
+            continue
+        }
+        matched_rows += stats.rows
+        for k in 0..need_cols.len() {
+            let col = need_cols[k]
+            let .Some(cb) = stats.bounds[col] else { return .None }
+            bounds_checked += 1
+            combined[k] = match std.mem.replace(mut combined[k], .None) {
+                .None => .Some(cb.clone())
+                .Some(prev) => .Some(prev.combine(cb)?)
+            }
+        }
+    }
+    engine.last = QueryStats {
+        bounds_read: bounds_checked,
+        batches_visited: entry.batches,
+        batches_skipped: skipped,
+    }
+    if stmt.limit == 0 || stmt.offset > 0 { return .Some([]) }
+    let row: Vec<str> = Vec.with_capacity(items.len())
+    for item in items {
+        match item {
+            .Count => row.push("$matched_rows")
+            .Min(col) => {
+                if matched_rows == 0 {
+                    let kind = entry.spec.schema.fields[col].kind
+                    row.push(if kind == .Int64 || kind == .UInt64 || kind == .Timestamp { "0" } else { "" })
+                } else {
+                    let k = for idx in 0..need_cols.len() {
+                        if need_cols[idx] == col { break idx }
+                    } else { 0 }
+                    let .Some(b) = combined[k] else { fail Error.Corrupt }
+                    row.push(bound_value_render(b.low)?)
+                }
+            }
+            .Max(col) => {
+                if matched_rows == 0 {
+                    let kind = entry.spec.schema.fields[col].kind
+                    row.push(if kind == .Int64 || kind == .UInt64 || kind == .Timestamp { "0" } else { "" })
+                } else {
+                    let k = for idx in 0..need_cols.len() {
+                        if need_cols[idx] == col { break idx }
+                    } else { 0 }
+                    let .Some(b) = combined[k] else { fail Error.Corrupt }
+                    row.push(bound_value_render(b.high)?)
+                }
+            }
+        }
+    }
+    .Some([move row])
+}
+
 priv fn sql_scan(mut engine: Engine, move stmt: Statement) -> Vec<Vec<str>>
     needs { std.sys.Fs } fails { kv.Error, Error } {
     let entry = catalog_entry(mut engine, stmt.table)?
-    let schema = move entry.spec.schema
+    let schema = entry.spec.schema.clone()
     let inputs = sql_inputs(stmt, schema)?
     let q = Query.new(stmt.table.clone())
     // Only push a prefix: an earlier residual predicate can fail on rows
     // a later comparison would otherwise discard.
+    let pushed: u64 = 0
     if inputs.safe {
         for filter in inputs.filters {
-            let .Some(condition) = sql_condition(schema, filter.root)? else { break }
-            q.filters.push(move condition)
+            if !sql_conditions(schema, filter.root, mut q.filters)? { break }
+            pushed += 1
         }
     }
-    let pushed = q.filters.len()
     for i in pushed..inputs.filters.len() { sql_columns(inputs.filters[i].root, mut inputs.used) }
     stmt.predicates = stmt.predicates.slice(pushed, inputs.filters.len())
+
+    if inputs.safe {
+        if try_metadata_aggregate(mut engine, entry, stmt, q)? is .Some(rows) {
+            return move rows
+        }
+    }
+
     q.fields = sql_names(schema, inputs.used)
     if inputs.safe && inputs.scalar && stmt.predicates.is_empty() {
         q = q.limit(stmt.offset.saturating_add(stmt.limit))
     }
-    if !q.fields.is_empty() { return engine.query(q)?.into_execute(stmt.table, stmt)? }
+    if !q.fields.is_empty() {
+        let plan = engine.explain(q)?
+        if typed_sql_compile(stmt, plan.sources)? is .Some(typed_plan) {
+            let runner = typed_sql_runner(move typed_plan)
+            engine_visit_columns(mut engine, plan, q) { cache_nodes, local_cols, col_refs, row_count, selected_rows =>
+                typed_sql_push_selected(mut runner, cache_nodes, local_cols, col_refs, row_count, selected_rows)?
+                !(inputs.safe && typed_sql_is_done(runner))
+            }?
+            return typed_sql_finish(move runner)?
+        }
+        return engine.query(q)?.into_execute(stmt.table, stmt)?
+    }
 
     // No values remain to evaluate. Use catalog cardinality or count the
     // selected rows in each batch without converting filter cells to strings.
     let n = std.num.min(entry.rows, q.maximum)
     if !q.filters.is_empty() {
         q.fields.push(q.filters[0].name.clone())
-        n = 0
-        engine.visit(q) { page =>
-            n += page.batch.columns[0].len()
-            true
-        }?
+        n = engine_count_matching_rows(mut engine, q)?
     }
     if inputs.count {
         if stmt.limit == 0 || stmt.offset != 0 { return [] }

@@ -1,0 +1,2134 @@
+namespace microlytics.core
+
+@derive(Copy, Eq)
+priv enum ArithOp { Add, Sub, Mul, Div, Rem }
+
+@derive(Copy, Eq)
+priv enum IntNode {
+    Lit(i64)
+    Col(u64)
+    Neg(u64)
+    Bin { op: ArithOp, lhs: u64, rhs: u64 }
+    StrLen(u64)
+    ExtractMin(u64)
+    Case { cond: u64, yes: u64, no: u64 }
+}
+
+@derive(Eq)
+priv enum ReplPart {
+    Literal(str)
+    Capture(u64)
+}
+
+priv enum StrNode {
+    Lit(str)
+    Col(u64)
+    DateTruncMin(u64)
+    RegexpReplace { arg: u64, matcher_idx: u64, parts: Vec<ReplPart> }
+    Case { cond: u64, yes: u64, no: u64 }
+}
+
+priv enum PredNode {
+    And { lhs: u64, rhs: u64 }
+    Or { lhs: u64, rhs: u64 }
+    IntCmp { op: SqlComparison, lhs: u64, rhs: u64 }
+    StrCmp { op: SqlComparison, lhs: u64, rhs: u64 }
+    Like { arg: u64, mode: LikeMode, pattern: str, negated: bool }
+    InInt { arg: u64, items: Vec<u64>, const_set: Option<Set<i64>>, negated: bool }
+    InStr { arg: u64, items: Vec<u64>, const_set: Option<Set<str>>, negated: bool }
+    BetweenInt { arg: u64, lo: u64, hi: u64, negated: bool }
+    BetweenStr { arg: u64, lo: u64, hi: u64, negated: bool }
+    Case { cond: u64, yes: u64, no: u64 }
+}
+
+priv struct ExprArena {
+    ints: Vec<IntNode> = []
+    strs: Vec<StrNode> = []
+    preds: Vec<PredNode> = []
+    matchers: Vec<regex.Matcher> = []
+}
+
+@derive(Copy, Eq)
+priv enum TypedExprRef {
+    Int(u64)
+    Str(u64)
+}
+
+priv fn ExprArena.push_int(mut arena: ExprArena, node: IntNode) -> u64 {
+    let id = arena.ints.len()
+    arena.ints.push(node)
+    id
+}
+
+priv fn ExprArena.push_str(mut arena: ExprArena, move node: StrNode) -> u64 {
+    let id = arena.strs.len()
+    arena.strs.push(move node)
+    id
+}
+
+priv fn ExprArena.push_pred(mut arena: ExprArena, move node: PredNode) -> u64 {
+    let id = arena.preds.len()
+    arena.preds.push(move node)
+    id
+}
+
+priv fn parse_repl_parts(replacement: str) -> Vec<ReplPart> {
+    let parts: Vec<ReplPart> = []
+    let start: u64 = 0
+    for i in 0..replacement.len() {
+        if replacement.byte(i) == 92 && i + 1 < replacement.len() &&
+            std.text.is_ascii_digit(replacement.byte(i + 1)) {
+            if i > start { parts.push(.Literal(replacement[start..i].clone())) }
+            parts.push(.Capture((replacement.byte(i + 1) - 48).to_u64()))
+            start = i + 2
+        }
+    }
+    if start < replacement.len() {
+        parts.push(.Literal(replacement[start..replacement.len()].clone()))
+    }
+    move parts
+}
+
+priv fn lower_int(mut arena: ExprArena, expr: ValueExpr) -> u64 fails { Error } {
+    if expr.kind != "int" { fail .Invalid }
+    if expr.op == "literal" {
+        return arena.push_int(.Lit(expr_int(expr.text)?))
+    }
+    if expr.op == "column" {
+        return arena.push_int(.Col(expr.column))
+    }
+    if expr.op == "neg" {
+        let arg = lower_int(mut arena, expr.args[0])?
+        if arena.ints[arg] is .Lit(v) {
+            let folded: Option<i64> = try v.checked_neg()
+            if folded is .Some(n) { return arena.push_int(.Lit(n)) }
+        }
+        return arena.push_int(.Neg(arg))
+    }
+    if expr.op == "length" {
+        let arg = lower_str(mut arena, expr.args[0])?
+        if arena.strs[arg] is .Lit(s) {
+            return arena.push_int(.Lit(s.len().to_i64()))
+        }
+        return arena.push_int(.StrLen(arg))
+    }
+    if expr.op == "extract" {
+        let arg = lower_str(mut arena, expr.args[0])?
+        return arena.push_int(.ExtractMin(arg))
+    }
+    if expr.op == "case" {
+        let cond = lower_pred(mut arena, expr.args[0])?
+        let yes = lower_int(mut arena, expr.args[1])?
+        let no = lower_int(mut arena, expr.args[2])?
+        return arena.push_int(.Case { cond, yes, no })
+    }
+    let op: ArithOp = match expr.op {
+        "+" => .Add
+        "-" => .Sub
+        "*" => .Mul
+        "/" => .Div
+        "%" => .Rem
+        _ => fail .Invalid
+    }
+    let lhs = lower_int(mut arena, expr.args[0])?
+    let rhs = lower_int(mut arena, expr.args[1])?
+    if arena.ints[lhs] is .Lit(a) && arena.ints[rhs] is .Lit(b) {
+        if !(b == 0 && (op == .Div || op == .Rem)) {
+            let folded: Option<i64> = try {
+                match op {
+                    .Add => a.checked_add(b)?
+                    .Sub => a.checked_sub(b)?
+                    .Mul => a.checked_mul(b)?
+                    .Div => a.checked_div(b)?
+                    .Rem => a.checked_rem(b)?
+                }
+            }
+            if folded is .Some(n) { return arena.push_int(.Lit(n)) }
+        }
+    }
+    arena.push_int(.Bin { op, lhs, rhs })
+}
+
+priv fn lower_str(mut arena: ExprArena, expr: ValueExpr) -> u64 fails { Error } {
+    if expr.kind == "int" || expr.kind == "bool" { fail .Invalid }
+    if expr.op == "literal" {
+        return arena.push_str(.Lit(expr.text.clone()))
+    }
+    if expr.op == "column" {
+        return arena.push_str(.Col(expr.column))
+    }
+    if expr.op == "date_trunc" {
+        let arg = lower_str(mut arena, expr.args[0])?
+        return arena.push_str(.DateTruncMin(arg))
+    }
+    if expr.op == "regexp_replace" {
+        let arg = lower_str(mut arena, expr.args[0])?
+        if expr.patterns.is_empty() { fail .Invalid }
+        let matcher_idx = arena.matchers.len()
+        arena.matchers.push(expr.patterns[0].clone())
+        let parts = parse_repl_parts(expr.text)
+        return arena.push_str(.RegexpReplace { arg, matcher_idx, parts: move parts })
+    }
+    if expr.op == "case" {
+        let cond = lower_pred(mut arena, expr.args[0])?
+        let yes = lower_str(mut arena, expr.args[1])?
+        let no = lower_str(mut arena, expr.args[2])?
+        return arena.push_str(.Case { cond, yes, no })
+    }
+    fail .Invalid
+}
+
+priv fn lower_value(mut arena: ExprArena, expr: ValueExpr) -> TypedExprRef fails { Error } {
+    if expr.kind == "int" { return .Int(lower_int(mut arena, expr)?) }
+    .Str(lower_str(mut arena, expr)?)
+}
+
+priv fn lower_pred(mut arena: ExprArena, expr: ValueExpr) -> u64 fails { Error } {
+    if expr.kind != "bool" { fail .Invalid }
+    if expr.op == "and" {
+        let lhs = lower_pred(mut arena, expr.args[0])?
+        let rhs = lower_pred(mut arena, expr.args[1])?
+        return arena.push_pred(.And { lhs, rhs })
+    }
+    if expr.op == "or" {
+        let lhs = lower_pred(mut arena, expr.args[0])?
+        let rhs = lower_pred(mut arena, expr.args[1])?
+        return arena.push_pred(.Or { lhs, rhs })
+    }
+    if expr.op == "case" {
+        let cond = lower_pred(mut arena, expr.args[0])?
+        let yes = lower_pred(mut arena, expr.args[1])?
+        let no = lower_pred(mut arena, expr.args[2])?
+        return arena.push_pred(.Case { cond, yes, no })
+    }
+    if expr.op == "like" || expr.op == "not like" {
+        let arg = lower_str(mut arena, expr.args[0])?
+        return arena.push_pred(.Like {
+            arg, mode: expr.like_mode, pattern: expr.text.clone(), negated: expr.op == "not like"
+        })
+    }
+    let numeric = expr.args[0].kind == "int"
+    if expr.op == "in" || expr.op == "not in" {
+        let negated = expr.op == "not in"
+        if numeric {
+            let arg = lower_int(mut arena, expr.args[0])?
+            let items: Vec<u64> = Vec.with_capacity(expr.args.len() - 1)
+            let all_lit = true
+            for i in 1..expr.args.len() {
+                let item = lower_int(mut arena, expr.args[i])?
+                if !(arena.ints[item] is .Lit(_)) { all_lit = false }
+                items.push(item)
+            }
+            let const_set: Option<Set<i64>> = if all_lit && items.len() >= 4 {
+                let set: Set<i64> = Set.new()
+                for item in items {
+                    if arena.ints[item] is .Lit(v) { let _ = set.insert(v) }
+                }
+                .Some(move set)
+            } else { .None }
+            return arena.push_pred(.InInt { arg, items: move items, const_set: move const_set, negated })
+        }
+        let arg = lower_str(mut arena, expr.args[0])?
+        let items: Vec<u64> = Vec.with_capacity(expr.args.len() - 1)
+        let all_lit = true
+        for i in 1..expr.args.len() {
+            let item = lower_str(mut arena, expr.args[i])?
+            if !(arena.strs[item] is .Lit(_)) { all_lit = false }
+            items.push(item)
+        }
+        let const_set: Option<Set<str>> = if all_lit && items.len() >= 4 {
+            let set: Set<str> = Set.new()
+            for item in items {
+                if arena.strs[item] is .Lit(s) { let _ = set.insert(s.clone()) }
+            }
+            .Some(move set)
+        } else { .None }
+        return arena.push_pred(.InStr { arg, items: move items, const_set: move const_set, negated })
+    }
+    if expr.op == "between" || expr.op == "not between" {
+        let negated = expr.op == "not between"
+        if numeric {
+            let arg = lower_int(mut arena, expr.args[0])?
+            let lo = lower_int(mut arena, expr.args[1])?
+            let hi = lower_int(mut arena, expr.args[2])?
+            return arena.push_pred(.BetweenInt { arg, lo, hi, negated })
+        }
+        let arg = lower_str(mut arena, expr.args[0])?
+        let lo = lower_str(mut arena, expr.args[1])?
+        let hi = lower_str(mut arena, expr.args[2])?
+        return arena.push_pred(.BetweenStr { arg, lo, hi, negated })
+    }
+    let op: SqlComparison = match expr.op {
+        "=" => .Equal
+        "<>" | "!=" => .Different
+        "<" => .Less
+        "<=" => .AtMost
+        ">" => .Greater
+        ">=" => .AtLeast
+        _ => fail .Invalid
+    }
+    if numeric {
+        let lhs = lower_int(mut arena, expr.args[0])?
+        let rhs = lower_int(mut arena, expr.args[1])?
+        return arena.push_pred(.IntCmp { op, lhs, rhs })
+    }
+    let lhs = lower_str(mut arena, expr.args[0])?
+    let rhs = lower_str(mut arena, expr.args[1])?
+    arena.push_pred(.StrCmp { op, lhs, rhs })
+}
+
+priv fn ExprArena.same_int(arena: ExprArena, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    match arena.ints[a] {
+        .Lit(x) => arena.ints[b] is .Lit(y) && x == y
+        .Col(x) => arena.ints[b] is .Col(y) && x == y
+        .Neg(x) => arena.ints[b] is .Neg(y) && arena.same_int(x, y)
+        .Bin { op: oa, lhs: la, rhs: ra } => {
+            if arena.ints[b] is .Bin { op: ob, lhs: lb, rhs: rb } {
+                return oa == ob && arena.same_int(la, lb) && arena.same_int(ra, rb)
+            }
+            false
+        }
+        .StrLen(x) => arena.ints[b] is .StrLen(y) && arena.same_str(x, y)
+        .ExtractMin(x) => arena.ints[b] is .ExtractMin(y) && arena.same_str(x, y)
+        .Case { cond: ca, yes: ya, no: na } => {
+            if arena.ints[b] is .Case { cond: cb, yes: yb, no: nb } {
+                return arena.same_pred(ca, cb) && arena.same_int(ya, yb) && arena.same_int(na, nb)
+            }
+            false
+        }
+    }
+}
+
+priv fn ExprArena.same_str(arena: ExprArena, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    match arena.strs[a] {
+        .Lit(x) => arena.strs[b] is .Lit(y) && x == y
+        .Col(x) => arena.strs[b] is .Col(y) && x == y
+        .DateTruncMin(x) => arena.strs[b] is .DateTruncMin(y) && arena.same_str(x, y)
+        .RegexpReplace { arg: aa, matcher_idx: ma, parts: pa } => {
+            if arena.strs[b] is .RegexpReplace { arg: ab, matcher_idx: mb, parts: pb } {
+                return ma == mb && arena.same_str(aa, ab) && pa == pb
+            }
+            false
+        }
+        .Case { cond: ca, yes: ya, no: na } => {
+            if arena.strs[b] is .Case { cond: cb, yes: yb, no: nb } {
+                return arena.same_pred(ca, cb) && arena.same_str(ya, yb) && arena.same_str(na, nb)
+            }
+            false
+        }
+    }
+}
+
+priv fn same_sql_cmp(a: SqlComparison, b: SqlComparison) -> bool {
+    match a {
+        .Equal => b is .Equal
+        .Different => b is .Different
+        .Less => b is .Less
+        .AtMost => b is .AtMost
+        .Greater => b is .Greater
+        .AtLeast => b is .AtLeast
+    }
+}
+
+priv fn ExprArena.same_pred(arena: ExprArena, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    match arena.preds[a] {
+        .And { lhs: la, rhs: ra } => {
+            if arena.preds[b] is .And { lhs: lb, rhs: rb } {
+                return arena.same_pred(la, lb) && arena.same_pred(ra, rb)
+            }
+            false
+        }
+        .Or { lhs: la, rhs: ra } => {
+            if arena.preds[b] is .Or { lhs: lb, rhs: rb } {
+                return arena.same_pred(la, lb) && arena.same_pred(ra, rb)
+            }
+            false
+        }
+        .IntCmp { op: oa, lhs: la, rhs: ra } => {
+            if arena.preds[b] is .IntCmp { op: ob, lhs: lb, rhs: rb } {
+                return same_sql_cmp(oa, ob) && arena.same_int(la, lb) && arena.same_int(ra, rb)
+            }
+            false
+        }
+        .StrCmp { op: oa, lhs: la, rhs: ra } => {
+            if arena.preds[b] is .StrCmp { op: ob, lhs: lb, rhs: rb } {
+                return same_sql_cmp(oa, ob) && arena.same_str(la, lb) && arena.same_str(ra, rb)
+            }
+            false
+        }
+        .Like { arg: aa, mode: ma, pattern: pa, negated: na } => {
+            if arena.preds[b] is .Like { arg: ab, mode: mb, pattern: pb, negated: nb } {
+                return ma == mb && na == nb && pa == pb && arena.same_str(aa, ab)
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+// ---------- Typed expression evaluation ----------
+
+priv struct RegexpCacheSlot {
+    has_last: bool = false
+    last_in: str = ""
+    last_out: str = ""
+}
+
+priv fn col_at(cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef], col: u64)
+    -> view Column from { cache_nodes, local_cols } {
+    match col_refs[col] {
+        .Cached(slot) => cache_nodes[slot].column
+        .Local(idx) => local_cols[idx]
+    }
+}
+
+priv fn col_int(cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef], col: u64, row: u64)
+    -> i64 fails { Error } {
+    match col_at(cache_nodes, local_cols, col_refs, col) {
+        .Signed(xs) => xs[row]
+        .Unsigned(xs) | .Timestamp(xs) => xs[row].to_i64()
+        _ => fail .Corrupt
+    }
+}
+
+priv fn extract_minute_fast(value: str) -> i64 fails { Error } {
+    let bytes: [u8] = value
+    if bytes.len() != 19 || !value.is_char_boundary(14) || !value.is_char_boundary(16) {
+        fail .Corrupt
+    }
+    let d0 = bytes[14]
+    let d1 = bytes[15]
+    if d0 >= 48 && d0 <= 57 && d1 >= 48 && d1 <= 57 {
+        let minute = ((d0 - 48) * 10 + (d1 - 48)).to_i64()
+        if minute < 60 { return minute }
+        fail .Corrupt
+    }
+    let minute = expr_int(value[14..16])?
+    if minute < 0 || minute >= 60 { fail .Corrupt }
+    minute
+}
+
+priv fn date_trunc_minute_fast(value: str) -> str fails { Error } {
+    let _ = extract_minute_fast(value)?
+    "${value[0..16]}:00"
+}
+
+priv fn apply_repl_parts(mut result: str, value: str, captures: regex.Captures, parts: [ReplPart]) fails { Error } {
+    for part in parts {
+        match part {
+            .Literal(s) => result.push(s)
+            .Capture(idx) => {
+                if captures.get(idx) is .Some(group) {
+                    if !value.is_char_boundary(group.lo) || !value.is_char_boundary(group.hi) { fail .Invalid }
+                    result.push(value[group.lo..group.hi])
+                }
+            }
+        }
+    }
+}
+
+priv fn eval_regexp_replace(value: str, matcher: regex.Matcher, parts: [ReplPart]) -> str fails { Error } {
+    if matcher.is_anchored() {
+        let .Some(captures) = matcher.captures(value) else { return value.clone() }
+        let .Some(span) = captures.get(0) else { fail .Corrupt }
+        if !value.is_char_boundary(span.lo) || !value.is_char_boundary(span.hi) { fail .Invalid }
+        if span.lo == 0 && span.hi == value.len() && parts.len() == 1 {
+            match parts[0] {
+                .Literal(s) => return s.clone()
+                .Capture(idx) => {
+                    if captures.get(idx) is .Some(group) {
+                        if !value.is_char_boundary(group.lo) || !value.is_char_boundary(group.hi) { fail .Invalid }
+                        return value[group.lo..group.hi].clone()
+                    }
+                    return ""
+                }
+            }
+        }
+        let result = ""
+        result.push(value[0..span.lo])
+        apply_repl_parts(mut result, value, captures, parts)?
+        result.push(value[span.hi..value.len()])
+        return move result
+    }
+    let matches = matcher.captures_all(value)
+    if matches.is_empty() { return value.clone() }
+    let result = ""
+    let last: u64 = 0
+    for captures in matches {
+        let .Some(span) = captures.get(0) else { fail .Corrupt }
+        if !value.is_char_boundary(span.lo) || !value.is_char_boundary(span.hi) { fail .Invalid }
+        result.push(value[last..span.lo])
+        apply_repl_parts(mut result, value, captures, parts)?
+        last = span.hi
+    }
+    result.push(value[last..value.len()])
+    move result
+}
+
+priv fn update_regexp_cache(value: str, matcher: regex.Matcher, parts: [ReplPart], mut slot: RegexpCacheSlot) fails { Error } {
+    if slot.has_last && slot.last_in == value { return }
+    let out = eval_regexp_replace(value, matcher, parts)?
+    slot.has_last = true
+    slot.last_in = value.clone()
+    slot.last_out = move out
+}
+
+priv fn with_col_str<T>(cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
+    col: u64, row: u64, f: (str) -> T fails E) -> T fails { Error, E } {
+    match col_at(cache_nodes, local_cols, col_refs, col) {
+        .Text(xs) | .Date(xs) | .DateTime(xs) => f(xs[row])?
+        .Boolean(xs) => f(if xs[row] { "true" } else { "false" })?
+        _ => fail .Corrupt
+    }
+}
+
+priv fn eval_regexp_slot(arena: ExprArena, cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
+    mut rcache: Vec<RegexpCacheSlot>, arg: u64, matcher_idx: u64, parts: [ReplPart], row: u64) fails { Error } {
+    match arena.strs[arg] {
+        .Lit(s) => update_regexp_cache(s, arena.matchers[matcher_idx], parts, mut rcache[matcher_idx])?
+        .Col(col) => {
+            with_col_str(cache_nodes, local_cols, col_refs, col, row) { s =>
+                update_regexp_cache(s, arena.matchers[matcher_idx], parts, mut rcache[matcher_idx])?
+            }?
+        }
+        _ => {
+            let owned = eval_str_owned(arena, cache_nodes, local_cols, col_refs, mut rcache, arg, row)?
+            update_regexp_cache(owned, arena.matchers[matcher_idx], parts, mut rcache[matcher_idx])?
+        }
+    }
+}
+
+priv fn with_slot_out<T>(rcache: [RegexpCacheSlot], matcher_idx: u64, f: (str) -> T fails E) -> T fails E {
+    f(rcache[matcher_idx].last_out)?
+}
+
+priv fn eval_str_owned(arena: ExprArena, cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
+    mut rcache: Vec<RegexpCacheSlot>, id: u64, row: u64) -> str fails { Error } {
+    match arena.strs[id] {
+        .Lit(s) => s.clone()
+        .Col(col) => match col_at(cache_nodes, local_cols, col_refs, col) {
+            .Text(xs) | .Date(xs) | .DateTime(xs) => xs[row].clone()
+            .Boolean(xs) => if xs[row] { "true" } else { "false" }
+            _ => fail .Corrupt
+        }
+        .DateTruncMin(arg) => with_str(arena, cache_nodes, local_cols, col_refs, mut rcache, arg, row) { s =>
+            date_trunc_minute_fast(s)?
+        }?
+        .RegexpReplace { arg, matcher_idx, parts } => {
+            eval_regexp_slot(arena, cache_nodes, local_cols, col_refs, mut rcache, arg, matcher_idx, parts, row)?
+            rcache[matcher_idx].last_out.clone()
+        }
+        .Case { cond, yes, no } => {
+            if eval_pred(arena, cache_nodes, local_cols, col_refs, mut rcache, cond, row)? {
+                eval_str_owned(arena, cache_nodes, local_cols, col_refs, mut rcache, yes, row)?
+            } else {
+                eval_str_owned(arena, cache_nodes, local_cols, col_refs, mut rcache, no, row)?
+            }
+        }
+    }
+}
+
+priv fn with_str<T>(arena: ExprArena, cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
+    mut rcache: Vec<RegexpCacheSlot>, id: u64, row: u64, f: (str) -> T fails E) -> T fails { Error, E } {
+    match arena.strs[id] {
+        .Lit(s) => f(s)?
+        .Col(col) => with_col_str(cache_nodes, local_cols, col_refs, col, row) { s => f(s)? }?
+        .RegexpReplace { arg, matcher_idx, parts } => {
+            eval_regexp_slot(arena, cache_nodes, local_cols, col_refs, mut rcache, arg, matcher_idx, parts, row)?
+            with_slot_out(rcache, matcher_idx) { s => f(s)? }?
+        }
+        _ => {
+            let owned = eval_str_owned(arena, cache_nodes, local_cols, col_refs, mut rcache, id, row)?
+            f(owned)?
+        }
+    }
+}
+
+priv fn eval_int(arena: ExprArena, cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
+    mut rcache: Vec<RegexpCacheSlot>, id: u64, row: u64) -> i64 fails { Error } {
+    match arena.ints[id] {
+        .Lit(v) => v
+        .Col(col) => col_int(cache_nodes, local_cols, col_refs, col, row)?
+        .Neg(arg) => {
+            let v = eval_int(arena, cache_nodes, local_cols, col_refs, mut rcache, arg, row)?
+            let res: Option<i64> = try v.checked_neg()
+            res ?? fail Error.Limit
+        }
+        .Bin { op, lhs, rhs } => {
+            let a = eval_int(arena, cache_nodes, local_cols, col_refs, mut rcache, lhs, row)?
+            let b = eval_int(arena, cache_nodes, local_cols, col_refs, mut rcache, rhs, row)?
+            if (op == .Div || op == .Rem) && b == 0 { fail .Invalid }
+            let res: Option<i64> = try {
+                match op {
+                    .Add => a.checked_add(b)?
+                    .Sub => a.checked_sub(b)?
+                    .Mul => a.checked_mul(b)?
+                    .Div => a.checked_div(b)?
+                    .Rem => a.checked_rem(b)?
+                }
+            }
+            res ?? fail Error.Limit
+        }
+        .StrLen(arg) => with_str(arena, cache_nodes, local_cols, col_refs, mut rcache, arg, row) { s => s.len().to_i64() }?
+        .ExtractMin(arg) => with_str(arena, cache_nodes, local_cols, col_refs, mut rcache, arg, row) { s => extract_minute_fast(s)? }?
+        .Case { cond, yes, no } => {
+            if eval_pred(arena, cache_nodes, local_cols, col_refs, mut rcache, cond, row)? {
+                eval_int(arena, cache_nodes, local_cols, col_refs, mut rcache, yes, row)?
+            } else {
+                eval_int(arena, cache_nodes, local_cols, col_refs, mut rcache, no, row)?
+            }
+        }
+    }
+}
+
+priv fn eval_cmp_order(op: SqlComparison, order: Ordering) -> bool {
+    match op {
+        .Equal => order == .Equal
+        .Different => order != .Equal
+        .Less => order == .Less
+        .AtMost => order != .Greater
+        .Greater => order == .Greater
+        .AtLeast => order != .Less
+    }
+}
+
+priv fn eval_like_str(lhs: str, mode: LikeMode, pattern: str, negated: bool) -> bool {
+    let matched = match mode {
+        .Exact => lhs == pattern
+        .Prefix => lhs.starts_with(pattern)
+        .Suffix => lhs.ends_with(pattern)
+        .Substring => lhs.contains(pattern)
+        .General => expr_like(lhs, pattern)
+    }
+    matched != negated
+}
+
+priv fn eval_str_cmp_with(arena: ExprArena, cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
+    mut rcache: Vec<RegexpCacheSlot>, op: SqlComparison, a: str, rhs: u64, row: u64) -> bool fails { Error } {
+    with_str(arena, cache_nodes, local_cols, col_refs, mut rcache, rhs, row) { b => eval_cmp_order(op, a.cmp(b)) }?
+}
+
+priv fn eval_in_str_with(arena: ExprArena, cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
+    mut rcache: Vec<RegexpCacheSlot>, lhs: str, items: [u64], negated: bool, row: u64) -> bool fails { Error } {
+    for item in items {
+        let hit = with_str(arena, cache_nodes, local_cols, col_refs, mut rcache, item, row) { rhs => lhs == rhs }?
+        if hit { return !negated }
+    }
+    negated
+}
+
+priv fn eval_between_str_with(arena: ExprArena, cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
+    mut rcache: Vec<RegexpCacheSlot>, lhs: str, lo: u64, hi: u64, negated: bool, row: u64) -> bool fails { Error } {
+    let below = with_str(arena, cache_nodes, local_cols, col_refs, mut rcache, lo, row) { low => lhs < low }?
+    if below { return negated }
+    let within = with_str(arena, cache_nodes, local_cols, col_refs, mut rcache, hi, row) { high => lhs <= high }?
+    within != negated
+}
+
+priv fn eval_pred(arena: ExprArena, cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
+    mut rcache: Vec<RegexpCacheSlot>, id: u64, row: u64) -> bool fails { Error } {
+    match arena.preds[id] {
+        .And { lhs, rhs } => {
+            eval_pred(arena, cache_nodes, local_cols, col_refs, mut rcache, lhs, row)? &&
+                eval_pred(arena, cache_nodes, local_cols, col_refs, mut rcache, rhs, row)?
+        }
+        .Or { lhs, rhs } => {
+            eval_pred(arena, cache_nodes, local_cols, col_refs, mut rcache, lhs, row)? ||
+                eval_pred(arena, cache_nodes, local_cols, col_refs, mut rcache, rhs, row)?
+        }
+        .Case { cond, yes, no } => {
+            if eval_pred(arena, cache_nodes, local_cols, col_refs, mut rcache, cond, row)? {
+                eval_pred(arena, cache_nodes, local_cols, col_refs, mut rcache, yes, row)?
+            } else {
+                eval_pred(arena, cache_nodes, local_cols, col_refs, mut rcache, no, row)?
+            }
+        }
+        .IntCmp { op, lhs, rhs } => {
+            let a = eval_int(arena, cache_nodes, local_cols, col_refs, mut rcache, lhs, row)?
+            let b = eval_int(arena, cache_nodes, local_cols, col_refs, mut rcache, rhs, row)?
+            eval_cmp_order(op, a.cmp(b))
+        }
+        .StrCmp { op, lhs, rhs } => {
+            match arena.strs[lhs] {
+                .Lit(a) => eval_str_cmp_with(arena, cache_nodes, local_cols, col_refs, mut rcache, op, a, rhs, row)?
+                .Col(col) => {
+                    with_col_str(cache_nodes, local_cols, col_refs, col, row) { a =>
+                        eval_str_cmp_with(arena, cache_nodes, local_cols, col_refs, mut rcache, op, a, rhs, row)?
+                    }?
+                }
+                _ => {
+                    let a = eval_str_owned(arena, cache_nodes, local_cols, col_refs, mut rcache, lhs, row)?
+                    eval_str_cmp_with(arena, cache_nodes, local_cols, col_refs, mut rcache, op, a, rhs, row)?
+                }
+            }
+        }
+        .Like { arg, mode, pattern, negated } => {
+            with_str(arena, cache_nodes, local_cols, col_refs, mut rcache, arg, row) { s =>
+                eval_like_str(s, mode, pattern, negated)
+            }?
+        }
+        .InInt { arg, items, const_set, negated } => {
+            let lhs = eval_int(arena, cache_nodes, local_cols, col_refs, mut rcache, arg, row)?
+            if const_set is .Some(set) { return set.contains(lhs) != negated }
+            for item in items {
+                if lhs == eval_int(arena, cache_nodes, local_cols, col_refs, mut rcache, item, row)? { return !negated }
+            }
+            negated
+        }
+        .InStr { arg, items, const_set, negated } => {
+            if const_set is .Some(set) {
+                return with_str(arena, cache_nodes, local_cols, col_refs, mut rcache, arg, row) { lhs =>
+                    set.contains(lhs) != negated
+                }?
+            }
+            match arena.strs[arg] {
+                .Lit(lhs) => eval_in_str_with(arena, cache_nodes, local_cols, col_refs, mut rcache, lhs, items, negated, row)?
+                .Col(col) => {
+                    with_col_str(cache_nodes, local_cols, col_refs, col, row) { lhs =>
+                        eval_in_str_with(arena, cache_nodes, local_cols, col_refs, mut rcache, lhs, items, negated, row)?
+                    }?
+                }
+                _ => {
+                    let lhs = eval_str_owned(arena, cache_nodes, local_cols, col_refs, mut rcache, arg, row)?
+                    eval_in_str_with(arena, cache_nodes, local_cols, col_refs, mut rcache, lhs, items, negated, row)?
+                }
+            }
+        }
+        .BetweenInt { arg, lo, hi, negated } => {
+            let lhs = eval_int(arena, cache_nodes, local_cols, col_refs, mut rcache, arg, row)?
+            let low = eval_int(arena, cache_nodes, local_cols, col_refs, mut rcache, lo, row)?
+            if lhs < low { return negated }
+            let high = eval_int(arena, cache_nodes, local_cols, col_refs, mut rcache, hi, row)?
+            (lhs <= high) != negated
+        }
+        .BetweenStr { arg, lo, hi, negated } => {
+            match arena.strs[arg] {
+                .Lit(lhs) => eval_between_str_with(arena, cache_nodes, local_cols, col_refs, mut rcache, lhs, lo, hi, negated, row)?
+                .Col(col) => {
+                    with_col_str(cache_nodes, local_cols, col_refs, col, row) { lhs =>
+                        eval_between_str_with(arena, cache_nodes, local_cols, col_refs, mut rcache, lhs, lo, hi, negated, row)?
+                    }?
+                }
+                _ => {
+                    let lhs = eval_str_owned(arena, cache_nodes, local_cols, col_refs, mut rcache, arg, row)?
+                    eval_between_str_with(arena, cache_nodes, local_cols, col_refs, mut rcache, lhs, lo, hi, negated, row)?
+                }
+            }
+        }
+    }
+}
+
+priv fn passes_filters(arena: ExprArena, cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
+    mut rcache: Vec<RegexpCacheSlot>, filters: [u64], row: u64) -> bool fails { Error } {
+    for pred in filters {
+        if !eval_pred(arena, cache_nodes, local_cols, col_refs, mut rcache, pred, row)? { return false }
+    }
+    true
+}
+
+// ---------- Affine injective single-column transform ----------
+
+@derive(Copy, Eq)
+priv enum AffineStepOp {
+    Add(i64)
+    Sub(i64)
+    RevSub(i64)
+    Mul(i64)
+    Neg
+}
+
+priv struct AffineTransform {
+    col: u64
+    steps: Vec<AffineStepOp> = []
+}
+
+priv fn extract_injective_affine(arena: ExprArena, id: u64) -> Option<AffineTransform> {
+    match arena.ints[id] {
+        .Col(col) => .Some(AffineTransform { col })
+        .Neg(child) => {
+            let .Some(t) = extract_injective_affine(arena, child) else { return .None }
+            t.steps.push(.Neg)
+            .Some(move t)
+        }
+        .Bin { op, lhs, rhs } => {
+            match op {
+                .Add => {
+                    if arena.ints[rhs] is .Lit(k) {
+                        let .Some(t) = extract_injective_affine(arena, lhs) else { return .None }
+                        t.steps.push(.Add(k))
+                        return .Some(move t)
+                    }
+                    if arena.ints[lhs] is .Lit(k) {
+                        let .Some(t) = extract_injective_affine(arena, rhs) else { return .None }
+                        t.steps.push(.Add(k))
+                        return .Some(move t)
+                    }
+                    .None
+                }
+                .Sub => {
+                    if arena.ints[rhs] is .Lit(k) {
+                        let .Some(t) = extract_injective_affine(arena, lhs) else { return .None }
+                        t.steps.push(.Sub(k))
+                        return .Some(move t)
+                    }
+                    if arena.ints[lhs] is .Lit(k) {
+                        let .Some(t) = extract_injective_affine(arena, rhs) else { return .None }
+                        t.steps.push(.RevSub(k))
+                        return .Some(move t)
+                    }
+                    .None
+                }
+                .Mul => {
+                    if arena.ints[rhs] is .Lit(k) && k != 0 {
+                        let .Some(t) = extract_injective_affine(arena, lhs) else { return .None }
+                        t.steps.push(.Mul(k))
+                        return .Some(move t)
+                    }
+                    if arena.ints[lhs] is .Lit(k) && k != 0 {
+                        let .Some(t) = extract_injective_affine(arena, rhs) else { return .None }
+                        t.steps.push(.Mul(k))
+                        return .Some(move t)
+                    }
+                    .None
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn apply_affine(value: i64, steps: [AffineStepOp]) -> i64 fails { Error } {
+    let cur = value
+    for step in steps {
+        let next: Option<i64> = try {
+            match step {
+                .Add(k) => cur.checked_add(k)?
+                .Sub(k) => cur.checked_sub(k)?
+                .RevSub(k) => k.checked_sub(cur)?
+                .Mul(k) => cur.checked_mul(k)?
+                .Neg => cur.checked_neg()?
+            }
+        }
+        let .Some(v) = next else { fail .Limit }
+        cur = v
+    }
+    cur
+}
+
+// ---------- Overflow-safe sum state and typed cells ----------
+
+priv struct IntSumState {
+    partial: i64 = 0
+    wide: Option<std.bigint.BigInt> = .None
+}
+
+priv fn IntSumState.add(mut state: IntSumState, value: i64) {
+    let next: Option<i64> = try state.partial.checked_add(value)
+    if next is .Some(n) {
+        state.partial = n
+    } else {
+        let cur = std.mem.replace(mut state.wide, .None) ?? std.bigint.BigInt.zero()
+        state.wide = .Some(cur.add(std.bigint.BigInt.from_i64(state.partial)))
+        state.partial = value
+    }
+}
+
+priv fn IntSumState.to_bigint(state: IntSumState) -> std.bigint.BigInt {
+    if state.wide is .Some(w) {
+        w.add(std.bigint.BigInt.from_i64(state.partial))
+    } else {
+        std.bigint.BigInt.from_i64(state.partial)
+    }
+}
+
+priv fn ratio_bigint(sum: i64, wide: Option<std.bigint.BigInt>) -> std.bigint.BigInt {
+    if wide is .Some(w) {
+        w.add(std.bigint.BigInt.from_i64(sum))
+    } else {
+        std.bigint.BigInt.from_i64(sum)
+    }
+}
+
+priv enum TypedCell {
+    Int(i64)
+    BigInt(std.bigint.BigInt)
+    Ratio { sum: i64, wide: Option<std.bigint.BigInt>, divisor: u64 }
+    Str(str)
+}
+
+priv fn TypedCell.as_bigint_ratio(cell: TypedCell) -> (std.bigint.BigInt, u64) {
+    match cell {
+        .Int(v) => (std.bigint.BigInt.from_i64(v), 1)
+        .BigInt(v) => (v.clone(), 1)
+        .Ratio { sum, wide, divisor } => (ratio_bigint(sum, wide), divisor)
+        .Str(_) => (std.bigint.BigInt.zero(), 1)
+    }
+}
+
+priv fn TypedCell.compare(a: TypedCell, b: TypedCell) -> Ordering {
+    match a {
+        .Str(x) => {
+            if b is .Str(y) { return x.cmp(y) }
+            .Equal
+        }
+        .Int(x) => {
+            if b is .Int(y) { return x.cmp(y) }
+            let (nb, db) = b.as_bigint_ratio()
+            let na = std.bigint.BigInt.from_i64(x)
+            if db == 1 { return na.cmp(nb) }
+            na.mul(std.bigint.BigInt.from_u64(db)).cmp(nb)
+        }
+        .BigInt(x) => {
+            let (nb, db) = b.as_bigint_ratio()
+            if db == 1 { return x.cmp(nb) }
+            x.mul(std.bigint.BigInt.from_u64(db)).cmp(nb)
+        }
+        .Ratio { sum: sa, wide: wa, divisor: da } => {
+            if b is .Ratio { sum: sb, wide: wb, divisor: db } {
+                if wa.is_none() && wb.is_none() {
+                    if da == db { return sa.cmp(sb) }
+                    let max_i = std.i64.MAX.to_u64()
+                    if da <= max_i && db <= max_i {
+                        let p1: Option<i64> = try sa.checked_mul(db.to_i64())
+                        let p2: Option<i64> = try sb.checked_mul(da.to_i64())
+                        if p1 is .Some(x) && p2 is .Some(y) { return x.cmp(y) }
+                    }
+                }
+                let na = ratio_bigint(sa, wa)
+                let nb = ratio_bigint(sb, wb)
+                if da == db { return na.cmp(nb) }
+                return na.mul(std.bigint.BigInt.from_u64(db)).cmp(nb.mul(std.bigint.BigInt.from_u64(da)))
+            }
+            let na = ratio_bigint(sa, wa)
+            let (nb, db) = b.as_bigint_ratio()
+            if da == db { return na.cmp(nb) }
+            na.mul(std.bigint.BigInt.from_u64(db)).cmp(nb.mul(std.bigint.BigInt.from_u64(da)))
+        }
+    }
+}
+
+priv fn render_ratio(number: std.bigint.BigInt, divisor: u64) -> str fails { Error } {
+    let denominator = std.bigint.BigInt.from_u64(divisor)
+    let (whole, remainder) = number.abs().div_rem(denominator) ?? fail Error.Invalid
+    let decimal = if number.is_neg() { "-" } else { "" }
+    decimal.push(whole.to_str())
+    if remainder.is_zero() { return move decimal }
+    decimal.push(".")
+    // A terminating decimal with a u64 denominator needs at most 63 places.
+    let ten = std.bigint.BigInt.from_u64(10)
+    for _ in 0..63 {
+        let (digit, rest) = remainder.mul(ten).div_rem(denominator) ?? fail Error.Invalid
+        decimal.push(digit.to_str())
+        if rest.is_zero() { return move decimal }
+        remainder = move rest
+    }
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, number.to_f64() / divisor.to_f64())
+    move out
+}
+
+priv fn TypedCell.render(cell: TypedCell) -> str fails { Error } {
+    match cell {
+        .Int(n) => "$n"
+        .BigInt(n) => n.to_str()
+        .Str(s) => s.clone()
+        .Ratio { sum, wide, divisor } => {
+            if divisor == 1 {
+                if wide is .Some(w) { return w.add(std.bigint.BigInt.from_i64(sum)).to_str() }
+                return "$sum"
+            }
+            let number = ratio_bigint(sum, wide)
+            render_ratio(number, divisor)?
+        }
+    }
+}
+
+priv fn compare_typed_key_vecs(a: [TypedCell], a_id: u64, b: [TypedCell], b_id: u64, descending: [bool]) -> Ordering {
+    for i in 0..descending.len() {
+        let order = a[i].compare(b[i])
+        if order != .Equal { return if descending[i] { order.reverse() } else { order } }
+    }
+    a_id.cmp(b_id)
+}
+
+// ---------- Plan structures ----------
+
+@derive(Copy)
+priv struct HavingFilter {
+    op: SqlComparison
+    threshold: u64
+}
+
+priv struct AggLayout {
+    sum_int: Vec<u64> = []
+    min_int: Vec<u64> = []
+    max_int: Vec<u64> = []
+    min_str: Vec<u64> = []
+    max_str: Vec<u64> = []
+    distinct_int: Vec<u64> = []
+    distinct_str: Vec<u64> = []
+}
+
+priv fn AggLayout.is_empty(layout: AggLayout) -> bool {
+    layout.sum_int.is_empty() && layout.min_int.is_empty() && layout.max_int.is_empty() &&
+        layout.min_str.is_empty() && layout.max_str.is_empty() &&
+        layout.distinct_int.is_empty() && layout.distinct_str.is_empty()
+}
+
+priv fn dedup_int_expr(arena: ExprArena, mut list: Vec<u64>, expr: u64) -> u64 {
+    for i in 0..list.len() {
+        if arena.same_int(list[i], expr) { return i }
+    }
+    let idx = list.len()
+    list.push(expr)
+    idx
+}
+
+priv fn dedup_str_expr(arena: ExprArena, mut list: Vec<u64>, expr: u64) -> u64 {
+    for i in 0..list.len() {
+        if arena.same_str(list[i], expr) { return i }
+    }
+    let idx = list.len()
+    list.push(expr)
+    idx
+}
+
+@derive(Copy, Eq)
+priv enum GroupProj {
+    GroupKey(u64)
+    Count
+    SumInt(u64)
+    AvgInt(u64)
+    MinInt(u64)
+    MaxInt(u64)
+    MinStr(u64)
+    MaxStr(u64)
+    CountDistinctInt(u64)
+    CountDistinctStr(u64)
+    SumDistinctInt(u64)
+    AvgDistinctInt(u64)
+}
+
+priv enum GroupKeyMapping {
+    ConstInt(i64)
+    ConstStr(str)
+    SingleInt
+    SingleIntAffine(Vec<AffineStepOp>)
+    SingleStr
+    IntPairA
+    IntPairB
+    CompoundInt(u64)
+    CompoundStr(u64)
+}
+
+@derive(Copy, Eq)
+priv enum CompoundKeySpec {
+    Int { expr: u64, slot: u64 }
+    Str { expr: u64, slot: u64 }
+}
+
+priv enum GroupMode {
+    Global
+    SingleInt { expr: u64, check_affines: Vec<Vec<AffineStepOp>> }
+    SingleStr { expr: u64 }
+    IntPair { a: u64, b: u64 }
+    Compound { keys: Vec<CompoundKeySpec>, int_count: u64, str_count: u64 }
+}
+
+priv struct TypedSqlPlan {
+    schema: Schema
+    arena: ExprArena
+    filters: Vec<u64>
+    grouped: bool
+    emit_empty_global: bool
+    group_mode: GroupMode
+    group_mappings: Vec<GroupKeyMapping>
+    aggs: AggLayout
+    group_fields: Vec<GroupProj>
+    group_ordering: Vec<GroupProj>
+    ungrouped_fields: Vec<TypedExprRef>
+    ungrouped_ordering: Vec<TypedExprRef>
+    descending: Vec<bool>
+    having: Option<HavingFilter>
+    limit: u64
+    offset: u64
+}
+
+priv fn compile_group_proj(mut arena: ExprArena, mut aggs: AggLayout, stmt: Statement,
+    raw_text: str, field: Projection) -> GroupProj fails { Error } {
+    if field.op == .Scalar {
+        for g in 0..stmt.groups.len() {
+            if same_expression(stmt.groups[g], raw_text) { return .GroupKey(g) }
+        }
+        fail .Invalid
+    }
+    if field.op == .Count { return .Count }
+    let .Some(arg_expr) = field.argument else { fail .Invalid }
+    if field.op == .Distinct {
+        return match lower_value(mut arena, arg_expr)? {
+            .Int(e) => .CountDistinctInt(dedup_int_expr(arena, mut aggs.distinct_int, e))
+            .Str(e) => .CountDistinctStr(dedup_str_expr(arena, mut aggs.distinct_str, e))
+        }
+    }
+    if field.op == .Sum {
+        let e = lower_int(mut arena, arg_expr)?
+        if field.distinct {
+            return .SumDistinctInt(dedup_int_expr(arena, mut aggs.distinct_int, e))
+        }
+        return .SumInt(dedup_int_expr(arena, mut aggs.sum_int, e))
+    }
+    if field.op == .Avg {
+        let e = lower_int(mut arena, arg_expr)?
+        if field.distinct {
+            return .AvgDistinctInt(dedup_int_expr(arena, mut aggs.distinct_int, e))
+        }
+        return .AvgInt(dedup_int_expr(arena, mut aggs.sum_int, e))
+    }
+    if field.op == .Min {
+        return match lower_value(mut arena, arg_expr)? {
+            .Int(e) => .MinInt(dedup_int_expr(arena, mut aggs.min_int, e))
+            .Str(e) => .MinStr(dedup_str_expr(arena, mut aggs.min_str, e))
+        }
+    }
+    if field.op == .Max {
+        return match lower_value(mut arena, arg_expr)? {
+            .Int(e) => .MaxInt(dedup_int_expr(arena, mut aggs.max_int, e))
+            .Str(e) => .MaxStr(dedup_str_expr(arena, mut aggs.max_str, e))
+        }
+    }
+    fail .Invalid
+}
+
+priv fn parse_having(data: Relation, having: str) -> Option<HavingFilter> fails { Error } {
+    if having.is_empty() { return .None }
+    let end = having_operand_end(having)?
+    if projection(data, having[0..end].clone())?.op != .Count { fail .Invalid }
+    let tail = having[end..having.len()].trim()
+    let width: u64 = if tail.starts_with("<=") || tail.starts_with(">=") ||
+        tail.starts_with("!=") || tail.starts_with("<>") { 2 } else { 1 }
+    if tail.len() <= width || !tail.is_char_boundary(width) { fail .Invalid }
+    let op: SqlComparison = match tail[0..width] {
+        "=" => .Equal
+        "!=" | "<>" => .Different
+        "<" => .Less
+        "<=" => .AtMost
+        ">" => .Greater
+        ">=" => .AtLeast
+        _ => fail .Invalid
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(tail[width..tail.len()].trim())
+    let threshold = parsed ?? fail Error.Invalid
+    .Some(HavingFilter { op, threshold })
+}
+
+priv fn TypedSqlPlan.compile(stmt: Statement, schema: Schema) -> Option<TypedSqlPlan> fails { Error } {
+    if stmt.fields.is_empty() || stmt.ordering.len() != stmt.descending.len() { fail .Invalid }
+    schema.validate()?
+    // Delegate SELECT DISTINCT to Statement.execute for exact tuple deduplication parity.
+    if stmt.distinct { return .None }
+    let rel = sql_schema(schema)?
+    let arena = ExprArena {}
+
+    let used = Vec.filled<bool>(schema.fields.len(), false)
+    let filters: Vec<u64> = []
+    for text in stmt.predicates {
+        let pred = compile_predicate(rel, text)?
+        sql_columns(pred.root, mut used)
+        filters.push(lower_pred(mut arena, pred.root)?)
+    }
+
+    let group_exprs: Vec<TypedExprRef> = []
+    for text in stmt.groups {
+        let expr = compile_value(rel, text)?
+        sql_columns(expr, mut used)
+        group_exprs.push(lower_value(mut arena, expr)?)
+    }
+
+    let field_texts: Vec<str> = []
+    let field_projs: Vec<Projection> = []
+    let order_projs: Vec<Projection> = []
+    let scalars: Vec<str> = []
+    let grouped = !stmt.groups.is_empty() || !stmt.having.is_empty()
+
+    for text in stmt.fields {
+        if text == "*" {
+            for field in schema.fields {
+                let quoted = "\""
+                quoted.push(field.name.replace("\"", "\"\""))
+                quoted.push("\"")
+                let proj = projection(rel, quoted)?
+                if proj.argument is .Some(expr) { sql_columns(expr, mut used) }
+                scalars.push(quoted.clone())
+                field_texts.push(move quoted)
+                field_projs.push(move proj)
+            }
+        } else {
+            let proj = projection(rel, text)?
+            if proj.argument is .Some(expr) { sql_columns(expr, mut used) }
+            if proj.op == .Scalar { scalars.push(text.clone()) } else { grouped = true }
+            field_texts.push(text.clone())
+            field_projs.push(move proj)
+        }
+    }
+
+    for text in stmt.ordering {
+        let proj = projection(rel, text)?
+        if proj.argument is .Some(expr) { sql_columns(expr, mut used) }
+        if proj.op == .Scalar { scalars.push(text.clone()) } else { grouped = true }
+        order_projs.push(move proj)
+    }
+
+    if grouped {
+        for text in scalars {
+            let found = for key in stmt.groups {
+                if same_expression(key, text) { break true }
+            } else { false }
+            if !found { fail .Invalid }
+        }
+    }
+
+    let having = parse_having(rel, stmt.having)?
+    if !stmt.having.is_empty() {
+        let end = having_operand_end(stmt.having)?
+        if projection(rel, stmt.having[0..end].clone())?.argument is .Some(expr) {
+            sql_columns(expr, mut used)
+        }
+    }
+
+    for i in 0..used.len() {
+        if used[i] && schema.fields[i].kind == .Binary { fail .Invalid }
+    }
+
+    let aggs = AggLayout {}
+    let group_fields: Vec<GroupProj> = []
+    let group_ordering: Vec<GroupProj> = []
+    let ungrouped_fields: Vec<TypedExprRef> = []
+    let ungrouped_ordering: Vec<TypedExprRef> = []
+    let group_mappings: Vec<GroupKeyMapping> = []
+    let group_mode: GroupMode = .Global
+
+    if grouped {
+        // Constant GROUP BY key elimination + duplicate key collapsing
+        let active_orig: Vec<u64> = []
+        let active_refs: Vec<TypedExprRef> = []
+        // Initialize mappings placeholder
+        for _ in 0..group_exprs.len() { group_mappings.push(.ConstInt(0)) }
+
+        for g in 0..group_exprs.len() {
+            match group_exprs[g] {
+                .Int(id) => {
+                    if arena.ints[id] is .Lit(v) {
+                        group_mappings[g] = .ConstInt(v)
+                    } else {
+                        active_orig.push(g)
+                        active_refs.push(.Int(id))
+                    }
+                }
+                .Str(id) => {
+                    if arena.strs[id] is .Lit(s) {
+                        group_mappings[g] = .ConstStr(s.clone())
+                    } else {
+                        active_orig.push(g)
+                        active_refs.push(.Str(id))
+                    }
+                }
+            }
+        }
+
+        if active_refs.is_empty() {
+            group_mode = .Global
+        } else if active_refs.len() == 1 {
+            let g = active_orig[0]
+            match active_refs[0] {
+                .Int(id) => {
+                    group_mode = .SingleInt { expr: id, check_affines: [] }
+                    group_mappings[g] = .SingleInt
+                }
+                .Str(id) => {
+                    group_mode = .SingleStr { expr: id }
+                    group_mappings[g] = .SingleStr
+                }
+            }
+        } else {
+            // Check Injective Single-Column Multi-Key Optimization
+            let all_affine = true
+            let base_col: u64 = 0
+            let transforms: Vec<AffineTransform> = []
+            for i in 0..active_refs.len() {
+                if active_refs[i] is .Int(id) {
+                    if extract_injective_affine(arena, id) is .Some(t) {
+                        if i == 0 { base_col = t.col }
+                        if t.col != base_col { all_affine = false; break }
+                        transforms.push(move t)
+                    } else {
+                        all_affine = false
+                        break
+                    }
+                } else {
+                    all_affine = false
+                    break
+                }
+            }
+
+            if all_affine {
+                let base_expr = arena.push_int(.Col(base_col))
+                let check_affines: Vec<Vec<AffineStepOp>> = []
+                for i in 0..active_orig.len() {
+                    let g = active_orig[i]
+                    if transforms[i].steps.is_empty() {
+                        group_mappings[g] = .SingleInt
+                    } else {
+                        check_affines.push(transforms[i].steps.clone())
+                        group_mappings[g] = .SingleIntAffine(transforms[i].steps.clone())
+                    }
+                }
+                group_mode = .SingleInt { expr: base_expr, check_affines: move check_affines }
+            } else if active_refs.len() == 2 && active_refs[0] is .Int(a) && active_refs[1] is .Int(b) {
+                group_mappings[active_orig[0]] = .IntPairA
+                group_mappings[active_orig[1]] = .IntPairB
+                group_mode = .IntPair { a, b }
+            } else {
+                let keys: Vec<CompoundKeySpec> = []
+                let int_count: u64 = 0
+                let str_count: u64 = 0
+                for i in 0..active_orig.len() {
+                    let g = active_orig[i]
+                    match active_refs[i] {
+                        .Int(id) => {
+                            let slot = int_count
+                            int_count += 1
+                            keys.push(.Int { expr: id, slot })
+                            group_mappings[g] = .CompoundInt(slot)
+                        }
+                        .Str(id) => {
+                            let slot = str_count
+                            str_count += 1
+                            keys.push(.Str { expr: id, slot })
+                            group_mappings[g] = .CompoundStr(slot)
+                        }
+                    }
+                }
+                group_mode = .Compound { keys: move keys, int_count, str_count }
+            }
+        }
+
+        for i in 0..field_projs.len() {
+            group_fields.push(compile_group_proj(mut arena, mut aggs, stmt, field_texts[i], field_projs[i])?)
+        }
+        for i in 0..order_projs.len() {
+            group_ordering.push(compile_group_proj(mut arena, mut aggs, stmt, stmt.ordering[i], order_projs[i])?)
+        }
+    } else {
+        for proj in field_projs {
+            let .Some(arg) = proj.argument else { fail .Invalid }
+            ungrouped_fields.push(lower_value(mut arena, arg)?)
+        }
+        for proj in order_projs {
+            let .Some(arg) = proj.argument else { fail .Invalid }
+            ungrouped_ordering.push(lower_value(mut arena, arg)?)
+        }
+    }
+
+    let emit_empty_global = grouped && stmt.groups.is_empty()
+    .Some(TypedSqlPlan {
+        schema: schema.clone(),
+        arena: move arena,
+        filters: move filters,
+        grouped,
+        emit_empty_global,
+        group_mode: move group_mode,
+        group_mappings: move group_mappings,
+        aggs: move aggs,
+        group_fields: move group_fields,
+        group_ordering: move group_ordering,
+        ungrouped_fields: move ungrouped_fields,
+        ungrouped_ordering: move ungrouped_ordering,
+        descending: stmt.descending.clone(),
+        having,
+        limit: stmt.limit,
+        offset: stmt.offset,
+    })
+}
+
+// ---------- Streaming executor state ----------
+
+@derive(Copy, Eq, Hash)
+priv struct IntPairKey { a: i64, b: i64 }
+
+priv struct RankedRow {
+    id: u64
+    keys: Vec<TypedCell>
+    values: Vec<str>
+}
+
+priv struct RankedGroupId {
+    id: u64
+    keys: Vec<TypedCell>
+}
+
+priv struct RunnerState {
+    group_counts: Vec<u64> = []
+    // Structure-of-Arrays accumulator columns
+    sum_int_slots: Vec<Vec<IntSumState>> = []
+    min_int_slots: Vec<Vec<i64>> = []
+    max_int_slots: Vec<Vec<i64>> = []
+    min_str_slots: Vec<Vec<str>> = []
+    max_str_slots: Vec<Vec<str>> = []
+    distinct_int_slots: Vec<Vec<Set<i64>>> = []
+    distinct_str_slots: Vec<Vec<Set<str>>> = []
+    // Hash tables & key storage per GroupMode
+    int_map: Map<i64, u64> = Map.new()
+    str_map: Map<str, u64> = Map.new()
+    pair_map: Map<IntPairKey, u64> = Map.new()
+    compound_map: Map<Vec<u8>, u64> = Map.new()
+    compound_int_keys: Vec<Vec<i64>> = []
+    compound_str_keys: Vec<Vec<str>> = []
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    tmp_ints: Vec<i64> = []
+    // Ungrouped streaming state
+    ungrouped_seen: u64 = 0
+    ungrouped_rows: Vec<Vec<str>> = []
+    top_rows: Vec<RankedRow> = []
+}
+
+priv struct TypedSqlRunner {
+    plan: TypedSqlPlan
+    state: RunnerState
+    regexp_cache: Vec<RegexpCacheSlot>
+}
+
+priv fn push_empty_group_slots(mut state: RunnerState) {
+    state.group_counts.push(0)
+    for i in 0..state.sum_int_slots.len() { state.sum_int_slots[i].push(IntSumState {}) }
+    for i in 0..state.min_int_slots.len() { state.min_int_slots[i].push(0) }
+    for i in 0..state.max_int_slots.len() { state.max_int_slots[i].push(0) }
+    for i in 0..state.min_str_slots.len() { state.min_str_slots[i].push("") }
+    for i in 0..state.max_str_slots.len() { state.max_str_slots[i].push("") }
+    for i in 0..state.distinct_int_slots.len() { state.distinct_int_slots[i].push(Set.new()) }
+    for i in 0..state.distinct_str_slots.len() { state.distinct_str_slots[i].push(Set.new()) }
+}
+
+priv fn TypedSqlRunner.new(move plan: TypedSqlPlan) -> TypedSqlRunner {
+    let sum_int_slots: Vec<Vec<IntSumState>> = []
+    for _ in 0..plan.aggs.sum_int.len() { sum_int_slots.push([]) }
+    let min_int_slots: Vec<Vec<i64>> = []
+    for _ in 0..plan.aggs.min_int.len() { min_int_slots.push([]) }
+    let max_int_slots: Vec<Vec<i64>> = []
+    for _ in 0..plan.aggs.max_int.len() { max_int_slots.push([]) }
+    let min_str_slots: Vec<Vec<str>> = []
+    for _ in 0..plan.aggs.min_str.len() { min_str_slots.push([]) }
+    let max_str_slots: Vec<Vec<str>> = []
+    for _ in 0..plan.aggs.max_str.len() { max_str_slots.push([]) }
+    let distinct_int_slots: Vec<Vec<Set<i64>>> = []
+    for _ in 0..plan.aggs.distinct_int.len() { distinct_int_slots.push([]) }
+    let distinct_str_slots: Vec<Vec<Set<str>>> = []
+    for _ in 0..plan.aggs.distinct_str.len() { distinct_str_slots.push([]) }
+
+    let compound_int_keys: Vec<Vec<i64>> = []
+    let compound_str_keys: Vec<Vec<str>> = []
+    if plan.group_mode is .Compound { int_count, str_count, .. } {
+        for _ in 0..int_count { compound_int_keys.push([]) }
+        for _ in 0..str_count { compound_str_keys.push([]) }
+    }
+
+    let regexp_cache: Vec<RegexpCacheSlot> = []
+    for _ in 0..plan.arena.matchers.len() { regexp_cache.push(RegexpCacheSlot {}) }
+
+    let state = RunnerState {
+        sum_int_slots: move sum_int_slots,
+        min_int_slots: move min_int_slots,
+        max_int_slots: move max_int_slots,
+        min_str_slots: move min_str_slots,
+        max_str_slots: move max_str_slots,
+        distinct_int_slots: move distinct_int_slots,
+        distinct_str_slots: move distinct_str_slots,
+        compound_int_keys: move compound_int_keys,
+        compound_str_keys: move compound_str_keys,
+    }
+    if plan.emit_empty_global {
+        push_empty_group_slots(mut state)
+    }
+    TypedSqlRunner { plan: move plan, state: move state, regexp_cache: move regexp_cache }
+}
+
+priv fn update_accumulators(plan: TypedSqlPlan, mut state: RunnerState, mut rcache: Vec<RegexpCacheSlot>,
+    cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef], group_id: u64, row: u64) fails { Error } {
+    let first = state.group_counts[group_id] == 0
+    state.group_counts[group_id] += 1
+    if plan.aggs.is_empty() { return }
+    for i in 0..plan.aggs.sum_int.len() {
+        let v = eval_int(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.aggs.sum_int[i], row)?
+        state.sum_int_slots[i][group_id].add(v)
+    }
+    for i in 0..plan.aggs.min_int.len() {
+        let v = eval_int(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.aggs.min_int[i], row)?
+        if first || v < state.min_int_slots[i][group_id] { state.min_int_slots[i][group_id] = v }
+    }
+    for i in 0..plan.aggs.max_int.len() {
+        let v = eval_int(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.aggs.max_int[i], row)?
+        if first || v > state.max_int_slots[i][group_id] { state.max_int_slots[i][group_id] = v }
+    }
+    for i in 0..plan.aggs.min_str.len() {
+        with_str(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.aggs.min_str[i], row) { s =>
+            if first || s < state.min_str_slots[i][group_id] { state.min_str_slots[i][group_id] = s.clone() }
+        }?
+    }
+    for i in 0..plan.aggs.max_str.len() {
+        with_str(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.aggs.max_str[i], row) { s =>
+            if first || s > state.max_str_slots[i][group_id] { state.max_str_slots[i][group_id] = s.clone() }
+        }?
+    }
+    for i in 0..plan.aggs.distinct_int.len() {
+        let v = eval_int(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.aggs.distinct_int[i], row)?
+        let _ = state.distinct_int_slots[i][group_id].insert(v)
+    }
+    for i in 0..plan.aggs.distinct_str.len() {
+        with_str(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.aggs.distinct_str[i], row) { s =>
+            if !state.distinct_str_slots[i][group_id].contains(s) {
+                let _ = state.distinct_str_slots[i][group_id].insert(s.clone())
+            }
+        }?
+    }
+}
+
+priv fn validate_columns_unsigned(cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
+    selected_rows: Option<[u64]>) fails { Error } {
+    let limit = std.i64.MAX.to_u64()
+    for i in 0..col_refs.len() {
+        match col_at(cache_nodes, local_cols, col_refs, i) {
+            .Unsigned(xs) | .Timestamp(xs) => {
+                if selected_rows is .Some(rs) {
+                    for r in rs {
+                        if xs[r] > limit { fail .Limit }
+                    }
+                } else {
+                    for v in xs {
+                        if v > limit { fail .Limit }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn eval_expr_cell(arena: ExprArena, cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
+    mut rcache: Vec<RegexpCacheSlot>, expr: TypedExprRef, row: u64) -> TypedCell fails { Error } {
+    match expr {
+        .Int(id) => .Int(eval_int(arena, cache_nodes, local_cols, col_refs, mut rcache, id, row)?)
+        .Str(id) => .Str(eval_str_owned(arena, cache_nodes, local_cols, col_refs, mut rcache, id, row)?)
+    }
+}
+
+priv fn eval_expr_render(arena: ExprArena, cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
+    mut rcache: Vec<RegexpCacheSlot>, expr: TypedExprRef, row: u64) -> str fails { Error } {
+    match expr {
+        .Int(id) => {
+            let v = eval_int(arena, cache_nodes, local_cols, col_refs, mut rcache, id, row)?
+            "$v"
+        }
+        .Str(id) => eval_str_owned(arena, cache_nodes, local_cols, col_refs, mut rcache, id, row)?
+    }
+}
+
+priv fn push_batch_grouped(plan: TypedSqlPlan, mut state: RunnerState, mut rcache: Vec<RegexpCacheSlot>,
+    cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
+    row_count: u64, selected_rows: Option<[u64]>) fails { Error } {
+    let has_filters = !plan.filters.is_empty()
+    let count_only = plan.aggs.is_empty()
+    let eff_rows = if selected_rows is .Some(rs) { rs.len() } else { row_count }
+    match plan.group_mode {
+        .Global => {
+            if !has_filters {
+                if state.group_counts.is_empty() { push_empty_group_slots(mut state) }
+                let first = state.group_counts[0] == 0
+                if count_only {
+                    state.group_counts[0] += eff_rows
+                    return
+                }
+                // Check if all global aggregates are bare columns for cache-friendly column-wise scans.
+                let all_cols = true
+                for e in plan.aggs.sum_int { if !(plan.arena.ints[e] is .Col(_)) { all_cols = false } }
+                for e in plan.aggs.min_int { if !(plan.arena.ints[e] is .Col(_)) { all_cols = false } }
+                for e in plan.aggs.max_int { if !(plan.arena.ints[e] is .Col(_)) { all_cols = false } }
+                for e in plan.aggs.distinct_int { if !(plan.arena.ints[e] is .Col(_)) { all_cols = false } }
+                for e in plan.aggs.min_str { if !(plan.arena.strs[e] is .Col(_)) { all_cols = false } }
+                for e in plan.aggs.max_str { if !(plan.arena.strs[e] is .Col(_)) { all_cols = false } }
+                for e in plan.aggs.distinct_str { if !(plan.arena.strs[e] is .Col(_)) { all_cols = false } }
+                if all_cols {
+                    state.group_counts[0] += eff_rows
+                    let first_row = if selected_rows is .Some(rs) { rs[0] } else { 0 }
+                    for i in 0..plan.aggs.sum_int.len() {
+                        if plan.arena.ints[plan.aggs.sum_int[i]] is .Col(col) {
+                            if col_at(cache_nodes, local_cols, col_refs, col) is .Signed(xs) {
+                                if selected_rows is .Some(rs) {
+                                    for r in rs { state.sum_int_slots[i][0].add(xs[r]) }
+                                } else {
+                                    for v in xs { state.sum_int_slots[i][0].add(v) }
+                                }
+                            } else {
+                                for idx in 0..eff_rows {
+                                    let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+                                    state.sum_int_slots[i][0].add(col_int(cache_nodes, local_cols, col_refs, col, row)?)
+                                }
+                            }
+                        }
+                    }
+                    for i in 0..plan.aggs.min_int.len() {
+                        if plan.arena.ints[plan.aggs.min_int[i]] is .Col(col) {
+                            let best = if first {
+                                col_int(cache_nodes, local_cols, col_refs, col, first_row)?
+                            } else {
+                                state.min_int_slots[i][0]
+                            }
+                            if col_at(cache_nodes, local_cols, col_refs, col) is .Signed(xs) {
+                                if selected_rows is .Some(rs) {
+                                    for r in rs { if xs[r] < best { best = xs[r] } }
+                                } else {
+                                    for v in xs { if v < best { best = v } }
+                                }
+                            } else {
+                                for idx in 0..eff_rows {
+                                    let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+                                    let v = col_int(cache_nodes, local_cols, col_refs, col, row)?
+                                    if v < best { best = v }
+                                }
+                            }
+                            state.min_int_slots[i][0] = best
+                        }
+                    }
+                    for i in 0..plan.aggs.max_int.len() {
+                        if plan.arena.ints[plan.aggs.max_int[i]] is .Col(col) {
+                            let best = if first {
+                                col_int(cache_nodes, local_cols, col_refs, col, first_row)?
+                            } else {
+                                state.max_int_slots[i][0]
+                            }
+                            if col_at(cache_nodes, local_cols, col_refs, col) is .Signed(xs) {
+                                if selected_rows is .Some(rs) {
+                                    for r in rs { if xs[r] > best { best = xs[r] } }
+                                } else {
+                                    for v in xs { if v > best { best = v } }
+                                }
+                            } else {
+                                for idx in 0..eff_rows {
+                                    let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+                                    let v = col_int(cache_nodes, local_cols, col_refs, col, row)?
+                                    if v > best { best = v }
+                                }
+                            }
+                            state.max_int_slots[i][0] = best
+                        }
+                    }
+                    for i in 0..plan.aggs.distinct_int.len() {
+                        if plan.arena.ints[plan.aggs.distinct_int[i]] is .Col(col) {
+                            if col_at(cache_nodes, local_cols, col_refs, col) is .Signed(xs) {
+                                if selected_rows is .Some(rs) {
+                                    for r in rs { let _ = state.distinct_int_slots[i][0].insert(xs[r]) }
+                                } else {
+                                    for v in xs { let _ = state.distinct_int_slots[i][0].insert(v) }
+                                }
+                            } else {
+                                for idx in 0..eff_rows {
+                                    let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+                                    let _ = state.distinct_int_slots[i][0].insert(
+                                        col_int(cache_nodes, local_cols, col_refs, col, row)?
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    for i in 0..plan.aggs.min_str.len() {
+                        for idx in 0..eff_rows {
+                            let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+                            let is_first = first && idx == 0
+                            with_str(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.aggs.min_str[i], row) { s =>
+                                if is_first || s < state.min_str_slots[i][0] { state.min_str_slots[i][0] = s.clone() }
+                            }?
+                        }
+                    }
+                    for i in 0..plan.aggs.max_str.len() {
+                        for idx in 0..eff_rows {
+                            let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+                            let is_first = first && idx == 0
+                            with_str(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.aggs.max_str[i], row) { s =>
+                                if is_first || s > state.max_str_slots[i][0] { state.max_str_slots[i][0] = s.clone() }
+                            }?
+                        }
+                    }
+                    for i in 0..plan.aggs.distinct_str.len() {
+                        for idx in 0..eff_rows {
+                            let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+                            with_str(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.aggs.distinct_str[i], row) { s =>
+                                if !state.distinct_str_slots[i][0].contains(s) {
+                                    let _ = state.distinct_str_slots[i][0].insert(s.clone())
+                                }
+                            }?
+                        }
+                    }
+                    return
+                }
+            }
+            for idx in 0..eff_rows {
+                let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+                if has_filters && !passes_filters(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.filters, row)? {
+                    continue
+                }
+                if state.group_counts.is_empty() { push_empty_group_slots(mut state) }
+                update_accumulators(plan, mut state, mut rcache, cache_nodes, local_cols, col_refs, 0, row)?
+            }
+        }
+        .SingleInt { expr, check_affines } => {
+            if !has_filters && count_only && plan.arena.ints[expr] is .Col(col) {
+                if col_at(cache_nodes, local_cols, col_refs, col) is .Signed(xs) {
+                    for idx in 0..eff_rows {
+                        let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+                        let k = xs[row]
+                        if state.int_map.lookup(k) is .Some(id) {
+                            state.group_counts[id] += 1
+                        } else {
+                            for steps in check_affines {
+                                let _ = apply_affine(k, steps)?
+                            }
+                            let next_id = state.group_counts.len()
+                            state.int_map.insert(k, next_id)
+                            state.group_counts.push(1)
+                        }
+                    }
+                    return
+                }
+            }
+            for idx in 0..eff_rows {
+                let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+                if has_filters && !passes_filters(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.filters, row)? {
+                    continue
+                }
+                let k = eval_int(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, expr, row)?
+                let id: u64 = if state.int_map.lookup(k) is .Some(found) {
+                    found
+                } else {
+                    for steps in check_affines {
+                        let _ = apply_affine(k, steps)?
+                    }
+                    let next_id = state.group_counts.len()
+                    state.int_map.insert(k, next_id)
+                    push_empty_group_slots(mut state)
+                    next_id
+                }
+                update_accumulators(plan, mut state, mut rcache, cache_nodes, local_cols, col_refs, id, row)?
+            }
+        }
+        .SingleStr { expr } => {
+            if !has_filters && count_only && plan.arena.strs[expr] is .Col(col) {
+                if col_at(cache_nodes, local_cols, col_refs, col) is .Text(xs) {
+                    for idx in 0..eff_rows {
+                        let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+                        if state.str_map.lookup(xs[row]) is .Some(id) {
+                            state.group_counts[id] += 1
+                        } else {
+                            let next_id = state.group_counts.len()
+                            state.str_map.insert(xs[row].clone(), next_id)
+                            state.group_counts.push(1)
+                        }
+                    }
+                    return
+                }
+            }
+            for idx in 0..eff_rows {
+                let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+                if has_filters && !passes_filters(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.filters, row)? {
+                    continue
+                }
+                let id: u64 = with_str(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, expr, row) { k =>
+                    if state.str_map.lookup(k) is .Some(found) {
+                        found
+                    } else {
+                        let next_id = state.group_counts.len()
+                        state.str_map.insert(k.clone(), next_id)
+                        push_empty_group_slots(mut state)
+                        next_id
+                    }
+                }?
+                update_accumulators(plan, mut state, mut rcache, cache_nodes, local_cols, col_refs, id, row)?
+            }
+        }
+        .IntPair { a, b } => {
+            if !has_filters && count_only && plan.arena.ints[a] is .Col(ca) && plan.arena.ints[b] is .Col(cb) {
+                if col_at(cache_nodes, local_cols, col_refs, ca) is .Signed(xa) &&
+                    col_at(cache_nodes, local_cols, col_refs, cb) is .Signed(xb) {
+                    for idx in 0..eff_rows {
+                        let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+                        let pair = IntPairKey { a: xa[row], b: xb[row] }
+                        if state.pair_map.lookup(pair) is .Some(id) {
+                            state.group_counts[id] += 1
+                        } else {
+                            let next_id = state.group_counts.len()
+                            state.pair_map.insert(pair, next_id)
+                            state.group_counts.push(1)
+                        }
+                    }
+                    return
+                }
+            }
+            for idx in 0..eff_rows {
+                let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+                if has_filters && !passes_filters(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.filters, row)? {
+                    continue
+                }
+                let ka = eval_int(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, a, row)?
+                let kb = eval_int(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, b, row)?
+                let pair = IntPairKey { a: ka, b: kb }
+                let id: u64 = if state.pair_map.lookup(pair) is .Some(found) {
+                    found
+                } else {
+                    let next_id = state.group_counts.len()
+                    state.pair_map.insert(pair, next_id)
+                    push_empty_group_slots(mut state)
+                    next_id
+                }
+                update_accumulators(plan, mut state, mut rcache, cache_nodes, local_cols, col_refs, id, row)?
+            }
+        }
+        .Compound { keys, .. } => {
+            for idx in 0..eff_rows {
+                let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+                if has_filters && !passes_filters(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.filters, row)? {
+                    continue
+                }
+                state.scratch.clear()
+                state.tmp_ints.clear()
+                for spec in keys {
+                    match spec {
+                        .Int { expr, .. } => {
+                            let v = eval_int(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, expr, row)?
+                            state.tmp_ints.push(v)
+                            state.scratch.push_u64_le(v.to_u64())
+                        }
+                        .Str { expr, .. } => {
+                            with_str(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, expr, row) { s =>
+                                state.scratch.push_u64_le(s.len())
+                                state.scratch.push_str(s)
+                            }?
+                        }
+                    }
+                }
+                let id: u64 = if state.compound_map.index_of_slice_opt(state.scratch.view_of()) is .Some(found) {
+                    found
+                } else {
+                    let next_id = state.group_counts.len()
+                    state.compound_map.insert(state.scratch.view_of().to_vec(), next_id)
+                    let int_i: u64 = 0
+                    for spec in keys {
+                        match spec {
+                            .Int { slot, .. } => {
+                                state.compound_int_keys[slot].push(state.tmp_ints[int_i])
+                                int_i += 1
+                            }
+                            .Str { expr, slot } => {
+                                state.compound_str_keys[slot].push(
+                                    eval_str_owned(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, expr, row)?
+                                )
+                            }
+                        }
+                    }
+                    push_empty_group_slots(mut state)
+                    next_id
+                }
+                update_accumulators(plan, mut state, mut rcache, cache_nodes, local_cols, col_refs, id, row)?
+            }
+        }
+    }
+}
+
+priv fn push_batch_ungrouped(plan: TypedSqlPlan, mut state: RunnerState, mut rcache: Vec<RegexpCacheSlot>,
+    cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
+    row_count: u64, selected_rows: Option<[u64]>) fails { Error } {
+    let has_filters = !plan.filters.is_empty()
+    let eff_rows = if selected_rows is .Some(rs) { rs.len() } else { row_count }
+    if plan.ungrouped_ordering.is_empty() {
+        let needed: u64 = if plan.limit == 0 { 0 } else { plan.offset.saturating_add(plan.limit) }
+        if !has_filters && state.ungrouped_seen >= needed { return }
+        for idx in 0..eff_rows {
+            let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+            if has_filters && !passes_filters(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.filters, row)? {
+                continue
+            }
+            let pos = state.ungrouped_seen
+            state.ungrouped_seen += 1
+            if pos >= plan.offset && state.ungrouped_rows.len() < plan.limit {
+                let record: Vec<str> = Vec.with_capacity(plan.ungrouped_fields.len())
+                for expr in plan.ungrouped_fields {
+                    record.push(eval_expr_render(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, expr, row)?)
+                }
+                state.ungrouped_rows.push(move record)
+            }
+            if !has_filters && state.ungrouped_seen >= needed {
+                break
+            }
+        }
+        return
+    }
+
+    let bound: u64 = if plan.limit == 0 { 0 } else {
+        let cap = plan.offset.saturating_add(plan.limit)
+        if cap <= 65536 { cap } else { std.u64.MAX }
+    }
+    for idx in 0..eff_rows {
+        let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
+        if has_filters && !passes_filters(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.filters, row)? {
+            continue
+        }
+        let keys: Vec<TypedCell> = Vec.with_capacity(plan.ungrouped_ordering.len())
+        for expr in plan.ungrouped_ordering {
+            keys.push(eval_expr_cell(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, expr, row)?)
+        }
+        let row_id = state.ungrouped_seen
+        state.ungrouped_seen += 1
+        if bound == 0 { continue }
+        if state.top_rows.len() == bound &&
+            compare_typed_key_vecs(keys, row_id, state.top_rows[0].keys, state.top_rows[0].id, plan.descending) != .Less {
+            continue
+        }
+        let values: Vec<str> = Vec.with_capacity(plan.ungrouped_fields.len())
+        for expr in plan.ungrouped_fields {
+            values.push(eval_expr_render(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, expr, row)?)
+        }
+        retain_best(mut state.top_rows, bound, RankedRow { id: row_id, keys: move keys, values: move values }) { a, b =>
+            compare_typed_key_vecs(a.keys, a.id, b.keys, b.id, plan.descending)
+        }
+    }
+}
+
+priv fn batch_row_count(batch: RecordBatch) -> u64 fails { Error } {
+    let .Some(first) = batch.columns.get_view(0) else { fail .Invalid }
+    let count = first.len()
+    for i in 1..batch.columns.len() {
+        if batch.columns[i].len() != count { fail .Invalid }
+    }
+    count
+}
+
+priv fn TypedSqlRunner.push_columns(mut runner: TypedSqlRunner, cache_nodes: [EnginePageEntry], local_cols: [Column],
+    col_refs: [ColumnRef], row_count: u64, selected_rows: Option<[u64]>) fails { Error } {
+    if col_refs.len() != runner.plan.schema.fields.len() { fail .Invalid }
+    for i in 0..col_refs.len() {
+        let col = col_at(cache_nodes, local_cols, col_refs, i)
+        if col.len() != row_count || col.kind() != runner.plan.schema.fields[i].kind { fail .Invalid }
+    }
+    if selected_rows is .Some(rs) {
+        for r in rs {
+            if r >= row_count { fail .Invalid }
+        }
+    }
+    validate_columns_unsigned(cache_nodes, local_cols, col_refs, selected_rows)?
+    let eff_rows = if selected_rows is .Some(rs) { rs.len() } else { row_count }
+    if eff_rows == 0 { return }
+    if runner.plan.grouped {
+        push_batch_grouped(runner.plan, mut runner.state, mut runner.regexp_cache,
+            cache_nodes, local_cols, col_refs, row_count, selected_rows)?
+    } else {
+        push_batch_ungrouped(runner.plan, mut runner.state, mut runner.regexp_cache,
+            cache_nodes, local_cols, col_refs, row_count, selected_rows)?
+    }
+}
+
+priv fn local_col_refs(count: u64) -> Vec<ColumnRef> {
+    let refs: Vec<ColumnRef> = Vec.with_capacity(count)
+    for i in 0..count { refs.push(.Local(i)) }
+    move refs
+}
+
+priv fn TypedSqlRunner.push_batch(mut runner: TypedSqlRunner, batch: RecordBatch) fails { Error } {
+    let rows = batch_row_count(batch)?
+    let refs = local_col_refs(batch.columns.len())
+    let empty_cache: Vec<EnginePageEntry> = []
+    runner.push_columns(empty_cache, batch.columns, refs, rows, .None)?
+}
+
+priv fn eval_group_key_cell(plan: TypedSqlPlan, state: RunnerState, group_idx: u64, id: u64) -> TypedCell fails { Error } {
+    match plan.group_mappings[group_idx] {
+        .ConstInt(v) => .Int(v)
+        .ConstStr(s) => .Str(s.clone())
+        .SingleInt => .Int(state.int_map.keys_view()[id])
+        .SingleIntAffine(steps) => .Int(apply_affine(state.int_map.keys_view()[id], steps)?)
+        .SingleStr => .Str(state.str_map.keys_view()[id].clone())
+        .IntPairA => .Int(state.pair_map.keys_view()[id].a)
+        .IntPairB => .Int(state.pair_map.keys_view()[id].b)
+        .CompoundInt(slot) => .Int(state.compound_int_keys[slot][id])
+        .CompoundStr(slot) => .Str(state.compound_str_keys[slot][id].clone())
+    }
+}
+
+priv fn sum_distinct_set(set: Set<i64>) -> IntSumState {
+    let state = IntSumState {}
+    for v in set.items_view() { state.add(v) }
+    move state
+}
+
+priv fn eval_group_proj(plan: TypedSqlPlan, state: RunnerState, proj: GroupProj, id: u64) -> TypedCell fails { Error } {
+    let count = state.group_counts[id]
+    match proj {
+        .GroupKey(g) => eval_group_key_cell(plan, state, g, id)?
+        .Count => {
+            if count <= std.i64.MAX.to_u64() { .Int(count.to_i64()) }
+            else { .BigInt(std.bigint.BigInt.from_u64(count)) }
+        }
+        .SumInt(slot) => {
+            if count == 0 { return .Int(0) }
+            let sum = state.sum_int_slots[slot][id]
+            if sum.wide.is_none() { return .Int(sum.partial) }
+            .BigInt(sum.to_bigint())
+        }
+        .AvgInt(slot) => {
+            if count == 0 { return .Str("nan") }
+            let sum = state.sum_int_slots[slot][id]
+            .Ratio { sum: sum.partial, wide: sum.wide.clone(), divisor: count }
+        }
+        .MinInt(slot) => {
+            if count == 0 { return .Str("0") }
+            .Int(state.min_int_slots[slot][id])
+        }
+        .MaxInt(slot) => {
+            if count == 0 { return .Str("0") }
+            .Int(state.max_int_slots[slot][id])
+        }
+        .MinStr(slot) => {
+            if count == 0 { return .Str("") }
+            .Str(state.min_str_slots[slot][id].clone())
+        }
+        .MaxStr(slot) => {
+            if count == 0 { return .Str("") }
+            .Str(state.max_str_slots[slot][id].clone())
+        }
+        .CountDistinctInt(slot) => {
+            let n = state.distinct_int_slots[slot][id].len()
+            if n <= std.i64.MAX.to_u64() { .Int(n.to_i64()) }
+            else { .BigInt(std.bigint.BigInt.from_u64(n)) }
+        }
+        .CountDistinctStr(slot) => {
+            let n = state.distinct_str_slots[slot][id].len()
+            if n <= std.i64.MAX.to_u64() { .Int(n.to_i64()) }
+            else { .BigInt(std.bigint.BigInt.from_u64(n)) }
+        }
+        .SumDistinctInt(slot) => {
+            if count == 0 { return .Int(0) }
+            let sum = sum_distinct_set(state.distinct_int_slots[slot][id])
+            if sum.wide.is_none() { return .Int(sum.partial) }
+            .BigInt(sum.to_bigint())
+        }
+        .AvgDistinctInt(slot) => {
+            let distinct_count = state.distinct_int_slots[slot][id].len()
+            if distinct_count == 0 { return .Str("nan") }
+            let sum = sum_distinct_set(state.distinct_int_slots[slot][id])
+            .Ratio { sum: sum.partial, wide: move sum.wide, divisor: distinct_count }
+        }
+    }
+}
+
+priv fn TypedSqlRunner.finish(move runner: TypedSqlRunner) -> Vec<Vec<str>> fails { Error } {
+    let TypedSqlRunner { plan, state, .. } = move runner
+    if !plan.grouped {
+        if plan.ungrouped_ordering.is_empty() {
+            return move state.ungrouped_rows
+        }
+        state.top_rows.sort_by { a, b =>
+            compare_typed_key_vecs(a.keys, a.id, b.keys, b.id, plan.descending)
+        }
+        let start = std.num.min(plan.offset, state.top_rows.len())
+        let end = start + std.num.min(plan.limit, state.top_rows.len() - start)
+        let result: Vec<Vec<str>> = Vec.with_capacity(end - start)
+        for i in start..end {
+            result.push(std.mem.take(mut state.top_rows[i].values))
+        }
+        return move result
+    }
+
+    let num_groups = state.group_counts.len()
+    let has_order = !plan.group_ordering.is_empty()
+    let bound = if !has_order { std.u64.MAX } else { heap_bound(num_groups, plan.limit, plan.offset) }
+    let ranked: Vec<RankedGroupId> = []
+    let needed: u64 = if plan.limit == 0 { 0 } else { plan.offset.saturating_add(plan.limit) }
+
+    for id in 0..num_groups {
+        if plan.having is .Some(h) {
+            if !matches_count(h.op, state.group_counts[id], h.threshold) { continue }
+        }
+        if !has_order {
+            if ranked.len() >= needed { break }
+            ranked.push(RankedGroupId { id, keys: [] })
+        } else {
+            let keys: Vec<TypedCell> = Vec.with_capacity(plan.group_ordering.len())
+            for proj in plan.group_ordering {
+                keys.push(eval_group_proj(plan, state, proj, id)?)
+            }
+            retain_best(mut ranked, bound, RankedGroupId { id, keys: move keys }) { a, b =>
+                compare_typed_key_vecs(a.keys, a.id, b.keys, b.id, plan.descending)
+            }
+        }
+    }
+
+    if has_order {
+        ranked.sort_by { a, b =>
+            compare_typed_key_vecs(a.keys, a.id, b.keys, b.id, plan.descending)
+        }
+    }
+
+    let start = std.num.min(plan.offset, ranked.len())
+    let end = start + std.num.min(plan.limit, ranked.len() - start)
+    let result: Vec<Vec<str>> = Vec.with_capacity(end - start)
+    for i in start..end {
+        let id = ranked[i].id
+        let record: Vec<str> = Vec.with_capacity(plan.group_fields.len())
+        for proj in plan.group_fields {
+            record.push(eval_group_proj(plan, state, proj, id)?.render()?)
+        }
+        result.push(move record)
+    }
+    move result
+}
+
+priv fn typed_sql_compile(stmt: Statement, schema: Schema) -> Option<TypedSqlPlan> fails { Error } {
+    TypedSqlPlan.compile(stmt, schema)?
+}
+
+priv fn typed_sql_runner(move plan: TypedSqlPlan) -> TypedSqlRunner {
+    TypedSqlRunner.new(move plan)
+}
+
+priv fn typed_sql_push_batch(mut runner: TypedSqlRunner, batch: RecordBatch) fails { Error } {
+    runner.push_batch(batch)?
+}
+
+priv fn typed_sql_push_selected(mut runner: TypedSqlRunner, cache_nodes: [EnginePageEntry], local_cols: [Column],
+    col_refs: [ColumnRef], row_count: u64, selected_rows: Option<[u64]>) fails { Error } {
+    runner.push_columns(cache_nodes, local_cols, col_refs, row_count, selected_rows)?
+}
+
+priv fn typed_sql_is_done(runner: TypedSqlRunner) -> bool {
+    !runner.plan.grouped && runner.plan.ungrouped_ordering.is_empty() &&
+        runner.plan.filters.is_empty() &&
+        (runner.plan.limit == 0 || runner.state.ungrouped_seen >= runner.plan.offset.saturating_add(runner.plan.limit))
+}
+
+priv fn typed_sql_finish(move runner: TypedSqlRunner) -> Vec<Vec<str>> fails { Error } {
+    TypedSqlRunner.finish(move runner)?
+}
+
+pub fn DataSet.execute_typed(data: DataSet, table: str, stmt: Statement) -> Option<Vec<Vec<str>>> fails { Error } {
+    let _ = data.batch.validate(data.schema)?
+    for field in data.schema.fields {
+        if field.kind == .Binary { fail .Invalid }
+    }
+    let refs = local_col_refs(data.batch.columns.len())
+    let empty_cache: Vec<EnginePageEntry> = []
+    validate_columns_unsigned(empty_cache, data.batch.columns, refs, .None)?
+    if stmt.table != table { fail .Invalid }
+    let .Some(plan) = TypedSqlPlan.compile(stmt, data.schema)? else { return .None }
+    let runner = TypedSqlRunner.new(move plan)
+    runner.push_batch(data.batch)?
+    .Some(TypedSqlRunner.finish(move runner)?)
+}

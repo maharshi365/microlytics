@@ -1,0 +1,208 @@
+namespace microlytics.core
+
+test "compute_column_bounds computes exact min and max across all column types and empty columns" {
+    assert compute_column_bounds(.Signed([])).is_none()
+    assert compute_column_bounds(.Text([])).is_none()
+
+    let signed = compute_column_bounds(.Signed([10, -42, 7, 9223372036854775807, -9223372036854775808]))
+    assert signed == .Some(ColumnBounds {
+        low: .Signed(-9223372036854775808),
+        high: .Signed(9223372036854775807),
+    })
+
+    let unsigned = compute_column_bounds(.Unsigned([5, 1, 99, 3]))
+    assert unsigned == .Some(ColumnBounds { low: .Unsigned(1), high: .Unsigned(99) })
+
+    let ts = compute_column_bounds(.Timestamp([1000, 500, 2000]))
+    assert ts == .Some(ColumnBounds { low: .Timestamp(500), high: .Timestamp(2000) })
+
+    let text = compute_column_bounds(.Text(["zeta", "alpha", "mid", "alpha"]))
+    assert text == .Some(ColumnBounds { low: .Text("alpha"), high: .Text("zeta") })
+
+    let dates = compute_column_bounds(.Date(["2013-07-15", "2013-07-01", "2013-07-31"]))
+    assert dates == .Some(ColumnBounds { low: .Date("2013-07-01"), high: .Date("2013-07-31") })
+
+    let dt = compute_column_bounds(.DateTime(["2013-07-01 12:00:00", "2013-07-01 00:00:01", "2013-07-31 23:59:59"]))
+    assert dt == .Some(ColumnBounds {
+        low: .DateTime("2013-07-01 00:00:01"),
+        high: .DateTime("2013-07-31 23:59:59"),
+    })
+
+    assert compute_column_bounds(.Boolean([true, true])) == .Some(ColumnBounds { low: .Boolean(true), high: .Boolean(true) })
+    assert compute_column_bounds(.Boolean([false, false])) == .Some(ColumnBounds { low: .Boolean(false), high: .Boolean(false) })
+    assert compute_column_bounds(.Boolean([true, false, true])) == .Some(ColumnBounds { low: .Boolean(false), high: .Boolean(true) })
+
+    let bin = compute_column_bounds(.Binary([[2, 0], [1, 255], [2, 1]]))
+    assert bin == .Some(ColumnBounds { low: .Binary([1, 255]), high: .Binary([2, 1]) })
+}
+
+test "ColumnBounds JSON roundtrip and Scalar conversion preserve all variants" {
+    let samples: Vec<ColumnBounds> = [
+        ColumnBounds { low: .Unsigned(0), high: .Unsigned(std.u64.MAX) },
+        ColumnBounds { low: .Signed(std.i64.MIN), high: .Signed(std.i64.MAX) },
+        ColumnBounds { low: .Text("a\"b"), high: .Text("café") },
+        ColumnBounds { low: .Boolean(false), high: .Boolean(true) },
+        ColumnBounds { low: .Timestamp(10), high: .Timestamp(20) },
+        ColumnBounds { low: .Binary([0, 1]), high: .Binary([255]) },
+        ColumnBounds { low: .Date("2025-01-01"), high: .Date("2025-12-31") },
+        ColumnBounds { low: .DateTime("2025-01-01 00:00:00"), high: .DateTime("2025-12-31 23:59:59") },
+    ]
+    for sample in samples {
+        let encoded = std.json.encode(sample)
+        let decoded = std.json.decode<ColumnBounds>(encoded)?
+        assert decoded == sample
+        assert BoundValue.from_scalar(sample.low.to_scalar()) == sample.low
+        assert BoundValue.from_scalar(sample.high.to_scalar()) == sample.high
+    }
+}
+
+test "classify_bounds satisfies exact 3-valued logic for all operators" {
+    let range = ColumnBounds { low: .Signed(10), high: .Signed(20) }
+    // Equal
+    assert classify_bounds(range, .Equal, .Signed(9)) == .NoMatch
+    assert classify_bounds(range, .Equal, .Signed(21)) == .NoMatch
+    assert classify_bounds(range, .Equal, .Signed(10)) == .Maybe
+    assert classify_bounds(range, .Equal, .Signed(15)) == .Maybe
+    assert classify_bounds(range, .Equal, .Signed(20)) == .Maybe
+    // Different
+    assert classify_bounds(range, .Different, .Signed(9)) == .AllMatch
+    assert classify_bounds(range, .Different, .Signed(21)) == .AllMatch
+    assert classify_bounds(range, .Different, .Signed(10)) == .Maybe
+    assert classify_bounds(range, .Different, .Signed(20)) == .Maybe
+    // Less
+    assert classify_bounds(range, .Less, .Signed(10)) == .NoMatch
+    assert classify_bounds(range, .Less, .Signed(5)) == .NoMatch
+    assert classify_bounds(range, .Less, .Signed(21)) == .AllMatch
+    assert classify_bounds(range, .Less, .Signed(15)) == .Maybe
+    assert classify_bounds(range, .Less, .Signed(20)) == .Maybe
+    // AtMost
+    assert classify_bounds(range, .AtMost, .Signed(9)) == .NoMatch
+    assert classify_bounds(range, .AtMost, .Signed(20)) == .AllMatch
+    assert classify_bounds(range, .AtMost, .Signed(21)) == .AllMatch
+    assert classify_bounds(range, .AtMost, .Signed(10)) == .Maybe
+    assert classify_bounds(range, .AtMost, .Signed(19)) == .Maybe
+    // Greater
+    assert classify_bounds(range, .Greater, .Signed(20)) == .NoMatch
+    assert classify_bounds(range, .Greater, .Signed(25)) == .NoMatch
+    assert classify_bounds(range, .Greater, .Signed(9)) == .AllMatch
+    assert classify_bounds(range, .Greater, .Signed(10)) == .Maybe
+    assert classify_bounds(range, .Greater, .Signed(15)) == .Maybe
+    // AtLeast
+    assert classify_bounds(range, .AtLeast, .Signed(21)) == .NoMatch
+    assert classify_bounds(range, .AtLeast, .Signed(10)) == .AllMatch
+    assert classify_bounds(range, .AtLeast, .Signed(9)) == .AllMatch
+    assert classify_bounds(range, .AtLeast, .Signed(11)) == .Maybe
+    assert classify_bounds(range, .AtLeast, .Signed(20)) == .Maybe
+
+    // Constant column: low == high == 15
+    let single = ColumnBounds { low: .Signed(15), high: .Signed(15) }
+    assert classify_bounds(single, .Equal, .Signed(15)) == .AllMatch
+    assert classify_bounds(single, .Equal, .Signed(14)) == .NoMatch
+    assert classify_bounds(single, .Different, .Signed(15)) == .NoMatch
+    assert classify_bounds(single, .Different, .Signed(14)) == .AllMatch
+    assert classify_bounds(single, .Less, .Signed(16)) == .AllMatch
+    assert classify_bounds(single, .Less, .Signed(15)) == .NoMatch
+    assert classify_bounds(single, .AtMost, .Signed(15)) == .AllMatch
+    assert classify_bounds(single, .AtMost, .Signed(14)) == .NoMatch
+    assert classify_bounds(single, .Greater, .Signed(14)) == .AllMatch
+    assert classify_bounds(single, .Greater, .Signed(15)) == .NoMatch
+    assert classify_bounds(single, .AtLeast, .Signed(15)) == .AllMatch
+    assert classify_bounds(single, .AtLeast, .Signed(16)) == .NoMatch
+
+    // Type mismatch falls back safely to Maybe
+    assert classify_bounds(range, .Equal, .Text("10")) == .Maybe
+}
+
+test "classify_like_bounds prunes exact and prefix patterns including UTF-8 edges" {
+    let urls = ColumnBounds { low: .Text("https://a.com"), high: .Text("https://z.com") }
+    assert classify_like_bounds(urls, .Prefix, "https://", false) == .AllMatch
+    assert classify_like_bounds(urls, .Prefix, "https://", true) == .NoMatch
+    assert classify_like_bounds(urls, .Prefix, "http://", false) == .NoMatch
+    assert classify_like_bounds(urls, .Prefix, "http://", true) == .AllMatch
+    assert classify_like_bounds(urls, .Prefix, "mailto:", false) == .NoMatch
+    assert classify_like_bounds(urls, .Prefix, "https://m", false) == .Maybe
+    assert classify_like_bounds(urls, .Prefix, "", false) == .AllMatch
+    assert classify_like_bounds(urls, .Prefix, "", true) == .NoMatch
+
+    // Exact mode
+    let one = ColumnBounds { low: .Text("exact"), high: .Text("exact") }
+    assert classify_like_bounds(one, .Exact, "exact", false) == .AllMatch
+    assert classify_like_bounds(one, .Exact, "exact", true) == .NoMatch
+    assert classify_like_bounds(one, .Exact, "other", false) == .NoMatch
+    assert classify_like_bounds(one, .Exact, "other", true) == .AllMatch
+
+    // Multibyte UTF-8 ending in 0xBF ('ÿ' = [0xC3, 0xBF]) where byte+1 is non-UTF-8 0xC0
+    let utf8_all = ColumnBounds { low: .Text("ÿa"), high: .Text("ÿz") }
+    assert classify_like_bounds(utf8_all, .Prefix, "ÿ", false) == .AllMatch
+    let utf8_after = ColumnBounds { low: .Text("Ā"), high: .Text("ā") }
+    assert classify_like_bounds(utf8_after, .Prefix, "ÿ", false) == .NoMatch
+
+    // Other modes return Maybe
+    assert classify_like_bounds(urls, .Suffix, ".com", false) == .Maybe
+    assert classify_like_bounds(urls, .Substring, "://", false) == .Maybe
+    assert classify_like_bounds(urls, .General, "https://%.com", false) == .Maybe
+}
+
+test "ColumnBounds.combine merges batch bounds and rejects mismatched types" {
+    let a = ColumnBounds { low: .Signed(-5), high: .Signed(10) }
+    let b = ColumnBounds { low: .Signed(0), high: .Signed(42) }
+    assert ColumnBounds.combine(a, b)? == ColumnBounds { low: .Signed(-5), high: .Signed(42) }
+
+    let t1 = ColumnBounds { low: .Text("b"), high: .Text("m") }
+    let t2 = ColumnBounds { low: .Text("a"), high: .Text("k") }
+    assert ColumnBounds.combine(t1, t2)? == ColumnBounds { low: .Text("a"), high: .Text("m") }
+
+    assert try { ColumnBounds.combine(a, t1)?; false } catch { Error.Invalid => true, _ => ? }
+}
+
+test "prune_and and prune_or follow 3-valued Kleene logic" {
+    assert prune_and(.NoMatch, .Maybe) == .NoMatch
+    assert prune_and(.AllMatch, .Maybe) == .Maybe
+    assert prune_and(.AllMatch, .AllMatch) == .AllMatch
+    assert prune_or(.AllMatch, .Maybe) == .AllMatch
+    assert prune_or(.NoMatch, .Maybe) == .Maybe
+    assert prune_or(.NoMatch, .NoMatch) == .NoMatch
+}
+
+test "zone map pruning never produces false negatives or false positives across datasets" {
+    let cols: Vec<Column> = [
+        .Signed([-10, -2, 0, 5, 10]),
+        .Signed([7, 7, 7]),
+        .Signed([-100]),
+    ]
+    let ops: Vec<SqlComparison> = [.Equal, .Different, .Less, .AtMost, .Greater, .AtLeast]
+    let probes: Vec<i64> = [-101, -100, -11, -10, -2, 0, 5, 7, 10, 11]
+    for col in cols {
+        let .Some(bounds) = compute_column_bounds(col) else { assert false; break }
+        for op in ops {
+            for probe in probes {
+                let decision = classify_bounds(bounds, op, .Signed(probe))
+                let matched = col.select_where(op, .Signed(probe))?.len()
+                if decision == .NoMatch { assert matched == 0 }
+                if decision == .AllMatch { assert matched == col.len() }
+            }
+        }
+    }
+
+    let text_cols: Vec<Column> = [
+        .Text(["apple", "apricot", "apply"]),
+        .Text(["banana", "cherry", "date"]),
+        .Text(["ÿa", "ÿb"]),
+    ]
+    let prefixes: Vec<str> = ["", "a", "ap", "app", "aq", "b", "z", "ÿ", "Ā"]
+    for col in text_cols {
+        let .Some(bounds) = compute_column_bounds(col) else { assert false; break }
+        let .Text(xs) = col else { assert false; break }
+        for prefix in prefixes {
+            for negated in [false, true] {
+                let decision = classify_like_bounds(bounds, .Prefix, prefix, negated)
+                let matched: u64 = 0
+                for s in xs {
+                    if s.starts_with(prefix) != negated { matched += 1 }
+                }
+                if decision == .NoMatch { assert matched == 0 }
+                if decision == .AllMatch { assert matched == xs.len() }
+            }
+        }
+    }
+}

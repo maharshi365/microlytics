@@ -62,19 +62,47 @@ priv fn matching_rows<T>(values: Vec<T>, op: SqlComparison, value: T, compare: (
     Selection.from_rows(rows)
 }
 
-pub fn Column.select_where(column: Column, op: SqlComparison, value: Scalar) -> Selection fails { Error } {
+priv fn matching_rows_in<T>(values: Vec<T>, op: SqlComparison, value: T,
+    prior: Option<Selection>, compare: (T, T) -> Ordering) -> Selection fails { Error } {
+    if prior is .Some(set) {
+        let candidates = set.rows()
+        let rows: Vec<u64> = []
+        for row in candidates {
+            if row >= values.len() { fail .Corrupt }
+            let order = compare(values[row], value)
+            let keep = match op {
+                .Equal => order == .Equal,
+                .Different => order != .Equal,
+                .Less => order == .Less,
+                .AtMost => order != .Greater,
+                .Greater => order == .Greater,
+                .AtLeast => order != .Less,
+            }
+            if keep { rows.push(row) }
+        }
+        return Selection.from_rows(rows)
+    }
+    matching_rows(values, op, value, compare)
+}
+
+priv fn column_select_where_in(column: Column, op: SqlComparison, value: Scalar,
+    prior: Option<Selection>) -> Selection fails { Error } {
     validate_calendar_scalar(value)?
     match column {
-        .Unsigned(v) => { if value is .Unsigned(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
-        .Signed(v) => { if value is .Signed(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
-        .Text(v) => { if value is .Text(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
-        .Date(v) => { if value is .Date(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
-        .DateTime(v) => { if value is .DateTime(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
-        .Boolean(v) => { if value is .Boolean(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
-        .Timestamp(v) => { if value is .Timestamp(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
-        .Binary(v) => { if value is .Binary(x) { return matching_rows(v, op, x) { a, b => std.bytes.cmp(a, b) } } }
+        .Unsigned(v) => { if value is .Unsigned(x) { return matching_rows_in(v, op, x, prior) { a, b => a.cmp(b) }? } }
+        .Signed(v) => { if value is .Signed(x) { return matching_rows_in(v, op, x, prior) { a, b => a.cmp(b) }? } }
+        .Text(v) => { if value is .Text(x) { return matching_rows_in(v, op, x, prior) { a, b => a.cmp(b) }? } }
+        .Date(v) => { if value is .Date(x) { return matching_rows_in(v, op, x, prior) { a, b => a.cmp(b) }? } }
+        .DateTime(v) => { if value is .DateTime(x) { return matching_rows_in(v, op, x, prior) { a, b => a.cmp(b) }? } }
+        .Boolean(v) => { if value is .Boolean(x) { return matching_rows_in(v, op, x, prior) { a, b => a.cmp(b) }? } }
+        .Timestamp(v) => { if value is .Timestamp(x) { return matching_rows_in(v, op, x, prior) { a, b => a.cmp(b) }? } }
+        .Binary(v) => { if value is .Binary(x) { return matching_rows_in(v, op, x, prior) { a, b => std.bytes.cmp(a, b) }? } }
     }
     fail .Invalid
+}
+
+pub fn Column.select_where(column: Column, op: SqlComparison, value: Scalar) -> Selection fails { Error } {
+    column_select_where_in(column, op, value, .None)?
 }
 
 pub fn DataSet.filter(data: DataSet, name: str, op: SqlComparison, value: Scalar) -> DataSet fails { Error } {

@@ -3,6 +3,7 @@ namespace microlytics.core
 @derive(Copy)
 pub struct QueryStats {
     pub pages_read: u64 = 0
+    pub page_cache_hits: u64 = 0
     pub bytes_read: u64 = 0
     pub bounds_read: u64 = 0
     pub index_hits: u64 = 0
@@ -127,11 +128,51 @@ priv fn Query.sources(q: Query, schema: Schema) -> Vec<u64> fails { Error } {
     move ids
 }
 
-priv fn Engine.read_vector(mut engine: Engine, key: str) -> Column needs { std.sys.Fs } fails { kv.Error, Error } {
+@derive(Copy, Eq)
+priv enum ColumnRef {
+    Cached(u64)
+    Local(u64)
+}
+
+@derive(Copy)
+priv struct LoadedCol {
+    col: u64
+    source: ColumnRef
+}
+
+priv fn find_loaded_col(loaded: [LoadedCol], col: u64) -> Option<ColumnRef> {
+    for item in loaded {
+        if item.col == col { return .Some(item.source) }
+    }
+    .None
+}
+
+priv fn engine_load_batch_col(mut engine: Engine, key: str, col: u64,
+    mut loaded: Vec<LoadedCol>, mut local_cols: Vec<Column>)
+    -> ColumnRef needs { std.sys.Fs } fails { kv.Error, Error } {
+    if find_loaded_col(loaded, col) is .Some(found) { return found }
+    if page_cache_lookup_and_pin(mut engine.page_cache, key) is .Some(slot) {
+        engine.last.pages_read += 1
+        engine.last.page_cache_hits += 1
+        let source: ColumnRef = .Cached(slot)
+        loaded.push(LoadedCol { col, source })
+        return source
+    }
     let .Some(page) = engine.db.get(key)? else { fail Error.Corrupt }
     engine.last.pages_read += 1
     engine.last.bytes_read += page.len()
-    Column.decode_page(page)?
+    let column = Column.decode_page(page)?
+    let size = column_memory_bytes(column)
+    let source: ColumnRef = if page_cache_make_room(mut engine.page_cache, size) {
+        let slot = page_cache_insert_pinned(mut engine.page_cache, key.clone(), move column, size)
+        .Cached(slot)
+    } else {
+        let idx = local_cols.len()
+        local_cols.push(move column)
+        .Local(idx)
+    }
+    loaded.push(LoadedCol { col, source })
+    source
 }
 
 priv fn select_like(column: Column, filter: Condition, mode: LikeMode, prior: Option<Selection>) -> Selection fails { Error } {
@@ -157,64 +198,84 @@ priv fn select_like(column: Column, filter: Condition, mode: LikeMode, prior: Op
     Selection.from_rows(rows)
 }
 
-priv fn Engine.select_page(mut engine: Engine, key: str, filter: Condition, index: Option<IndexKind>,
-    prior: Option<Selection>,
-    mut loaded: Map<str, Column>) -> Selection
-    needs { std.sys.Fs } fails { kv.Error, Error } {
+priv fn classify_filter_bounds(bounds: ColumnBounds, filter: Condition) -> PruneDecision {
+    if filter.like is .Some(mode) {
+        let .Text(pattern) = filter.value else { return .Maybe }
+        let negated = filter.op is .Different
+        return classify_like_bounds(bounds, mode, pattern, negated)
+    }
+    classify_bounds(bounds, filter.op, filter.value)
+}
+
+@derive(Copy)
+priv struct BoundFilter { column: u64, kind: DataType, index: Option<IndexKind> }
+
+priv fn filter_cost(engine: Engine, key: str, filter: Condition, bound: BoundFilter) -> u64 {
+    if filter.like is .Some(mode) {
+        return match mode {
+            .Exact => 4
+            .Prefix | .Suffix => 5
+            .Substring | .General => 6
+        }
+    }
+    if bound.index.is_some() && filter.op is .Equal {
+        if engine.indexes.contains(key) { return 0 }
+        return 1
+    }
+    match bound.kind {
+        .Int64 | .UInt64 | .Timestamp | .Boolean => 2
+        .Date | .DateTime => 3
+        .Text | .Binary => 4
+    }
+}
+
+priv fn engine_select_page_ref(mut engine: Engine, key: str, col: u64, filter: Condition, index: Option<IndexKind>,
+    prior: Option<Selection>, mut loaded: Vec<LoadedCol>, mut local_cols: Vec<Column>)
+    -> Selection needs { std.sys.Fs } fails { kv.Error, Error } {
     if index.is_some() && filter.op is .Equal {
         if engine.indexes.get_view(key) is .Some(cached) {
             engine.last.index_hits += 1
-            return cached.lookup(filter.value)?
+            let hits = cached.lookup(filter.value)?
+            return if prior is .Some(p) { p.intersection(hits) } else { move hits }
         }
     }
-    if index is .Some(.Sparse) && !loaded.contains(key) {
-        let .Some(page) = engine.db.get("$key/bounds")? else { fail Error.Corrupt }
-        engine.last.bounds_read += 1
-        engine.last.bytes_read += page.len()
-        let bounds = Column.decode_page(page)?
-        if bounds.len() != 2 { fail Error.Corrupt }
-        let low = bounds.scalar(0)?
-        let high = bounds.scalar(1)?
-        if low > high || bounds.kind() != index_type(filter.value) { fail Error.Corrupt }
-        let possible = match filter.op {
-            .Equal => low <= filter.value && high >= filter.value
-            .Different => low != filter.value || high != filter.value
-            .Less => low < filter.value
-            .AtMost => low <= filter.value
-            .Greater => high > filter.value
-            .AtLeast => high >= filter.value
+    let source = engine_load_batch_col(mut engine, key, col, mut loaded, mut local_cols)?
+    if filter.like is .Some(mode) {
+        return match source {
+            .Cached(slot) => select_like(engine.page_cache.nodes[slot].column, filter, mode, prior)?
+            .Local(idx) => select_like(local_cols[idx], filter, mode, prior)?
         }
-        if !possible { return Selection.range(0, 0) }
     }
-    if !loaded.contains(key) { loaded.insert(key.clone(), engine.read_vector(key)?) }
-    let .Some(column) = loaded.get_view(key) else { fail Error.Corrupt }
-    if filter.like is .Some(mode) { return select_like(column, filter, mode, prior)? }
     if index is .Some(kind) && filter.op is .Equal {
-        let built = ColumnIndex.build(kind, column)
-        let result = built.lookup(filter.value)?
+        let built = match source {
+            .Cached(slot) => ColumnIndex.build(kind, engine.page_cache.nodes[slot].column)
+            .Local(idx) => ColumnIndex.build(kind, local_cols[idx])
+        }
+        let hits = built.lookup(filter.value)?
         engine.last.index_builds += 1
         if engine.options.index_cache_pages > 0 {
             if engine.indexes.len() >= engine.options.index_cache_pages { engine.indexes = Map.new() }
             engine.indexes.insert(key.clone(), move built)
         }
-        return move result
+        return if prior is .Some(p) { p.intersection(hits) } else { move hits }
     }
-    column.select_where(filter.op, filter.value)?
+    match source {
+        .Cached(slot) => column_select_where_in(engine.page_cache.nodes[slot].column, filter.op, filter.value, prior)?
+        .Local(idx) => column_select_where_in(local_cols[idx], filter.op, filter.value, prior)?
+    }
 }
 
-@derive(Copy)
-priv struct BoundFilter { column: u64, index: Option<IndexKind> }
-
-priv fn TableSpec.bind(spec: TableSpec, filter: Condition) -> BoundFilter fails { Error } {
+priv fn bind_filter(spec: TableSpec, filter: Condition) -> BoundFilter fails { Error } {
     let id = spec.schema.position(filter.name)?
-    let _ = empty_vector(spec.schema.fields[id].kind).select_where(filter.op, filter.value)?
-    if filter.like.is_some() { return BoundFilter { column: id, index: .None } }
+    let kind = spec.schema.fields[id].kind
+    let _ = empty_vector(kind).select_where(filter.op, filter.value)?
+    if filter.like.is_some() { return BoundFilter { column: id, kind, index: .None } }
     for index in spec.indexes {
         if spec.schema.position(index.column)? == id && (filter.op is .Equal || index.kind == .Sparse) {
-            return BoundFilter { column: id, index: .Some(index.kind) }
+            return BoundFilter { column: id, kind, index: .Some(index.kind) }
         }
     }
-    BoundFilter { column: id, index: .None }
+    BoundFilter { column: id, kind, index: .None }
 }
 
 pub struct QueryPlan {
@@ -225,6 +286,7 @@ pub struct QueryPlan {
     pub metadata_count: bool
     priv rows: u64
     priv generation: u64
+    priv col_count: u64
     priv ids: Vec<u64>
     priv bound: Vec<BoundFilter>
 }
@@ -242,7 +304,7 @@ pub fn Engine.explain(mut engine: Engine, q: Query) -> QueryPlan needs { std.sys
     let bound: Vec<BoundFilter> = []
     let indexes: Vec<IndexSpec> = []
     for filter in q.filters {
-        let binding = entry.spec.bind(filter)?
+        let binding = bind_filter(entry.spec, filter)?
         if binding.index is .Some(kind) { indexes.push(IndexSpec { column: filter.name.clone(), kind }) }
         bound.push(binding)
     }
@@ -253,58 +315,223 @@ pub fn Engine.explain(mut engine: Engine, q: Query) -> QueryPlan needs { std.sys
     let early_limit = q.keys.is_empty() && q.measures.is_empty() && q.ordering.is_none()
     let metadata_count = q.filters.is_empty() && q.keys.is_empty() && q.measures.len() == 1 &&
         q.measures[0].op == .Count
-    QueryPlan { sources, indexes, batches, early_limit, metadata_count, rows, generation: entry.generation, ids, bound }
+    let col_count = entry.spec.schema.fields.len()
+    QueryPlan { sources, indexes, batches, early_limit, metadata_count, rows, generation: entry.generation,
+        col_count, ids, bound }
 }
 
-priv fn Engine.read_batches(mut engine: Engine, plan: QueryPlan, q: Query, each: (move RecordBatch) -> bool fails E)
+@derive(Copy)
+priv struct RankedFilter { idx: u64, cost: u64 }
+
+priv enum BatchPrune {
+    Skip
+    Evaluate { active: Vec<u64>, stats_rows: u64 }
+}
+
+priv fn engine_prune_batch_filters(mut engine: Engine, plan: QueryPlan, q: Query, batch: u64)
+    -> BatchPrune needs { std.sys.Fs } fails { kv.Error, Error } {
+    let skey = stats_key(plan.generation, batch)
+    let has_stats = engine_ensure_batch_stats(mut engine, skey, plan.col_count)?
+    let stats_rows: u64 = 0
+    let bounds_checked: u64 = 0
+    let ranked: Vec<RankedFilter> = []
+    if has_stats {
+        let .Some(stats) = engine.stats_cache.get_view(skey) else { fail Error.Corrupt }
+        stats_rows = stats.rows
+        for i in 0..plan.bound.len() {
+            let b = plan.bound[i]
+            let decision: PruneDecision = if stats.bounds[b.column] is .Some(col_bounds) {
+                bounds_checked += 1
+                classify_filter_bounds(col_bounds, q.filters[i])
+            } else {
+                .Maybe
+            }
+            if decision == .NoMatch {
+                engine.last.bounds_read += bounds_checked
+                return .Skip
+            }
+            if decision == .AllMatch { continue }
+            let key = page_key(plan.generation, batch, b.column)
+            ranked.push(RankedFilter { idx: i, cost: filter_cost(engine, key, q.filters[i], b) })
+        }
+    } else {
+        for i in 0..plan.bound.len() {
+            let b = plan.bound[i]
+            let key = page_key(plan.generation, batch, b.column)
+            ranked.push(RankedFilter { idx: i, cost: filter_cost(engine, key, q.filters[i], b) })
+        }
+    }
+    engine.last.bounds_read += bounds_checked
+    if ranked.len() > 1 {
+        ranked.sort_by { a, b =>
+            let c = a.cost.cmp(b.cost)
+            if c == .Equal { a.idx.cmp(b.idx) } else { c }
+        }
+    }
+    let active: Vec<u64> = Vec.with_capacity(ranked.len())
+    for r in ranked { active.push(r.idx) }
+    .Evaluate { active: move active, stats_rows }
+}
+
+priv fn engine_visit_columns(mut engine: Engine, plan: QueryPlan, q: Query,
+    each: ([EnginePageEntry], [Column], [ColumnRef], u64, Option<[u64]>) -> bool fails E)
     needs { std.sys.Fs } fails { kv.Error, Error, E } {
+    page_cache_unpin_all(mut engine.page_cache)
     engine.last = QueryStats {}
     let remaining = if plan.early_limit { q.maximum } else { std.u64.MAX }
     for batch in 0..plan.batches {
         if remaining == 0 { break }
         engine.last.batches_visited += 1
-        let loaded: Map<str, Column> = Map.new()
+        let active: Vec<u64> = []
+        if !plan.bound.is_empty() {
+            match engine_prune_batch_filters(mut engine, plan, q, batch)? {
+                .Skip => {
+                    engine.last.batches_skipped += 1
+                    continue
+                }
+                .Evaluate { active: found, .. } => active = move found
+            }
+        }
+        let loaded: Vec<LoadedCol> = []
+        let local_cols: Vec<Column> = []
         let selected: Option<Selection> = .None
-        for i in 0..plan.bound.len() {
-            let key = page_key(plan.generation, batch, plan.bound[i].column)
-            let hits = engine.select_page(key, q.filters[i], plan.bound[i].index, selected, mut loaded)?
-            if q.filters[i].like.is_none() && selected is .Some(prior) {
-                selected = .Some(prior.intersection(hits))
-            } else { selected = .Some(move hits) }
+        for fi in active {
+            let col = plan.bound[fi].column
+            let key = page_key(plan.generation, batch, col)
+            let hits = engine_select_page_ref(mut engine, key, col, q.filters[fi], plan.bound[fi].index, selected,
+                mut loaded, mut local_cols)?
+            selected = .Some(move hits)
             if selected is .Some(set) && set.len() == 0 { break }
         }
         let rows: Vec<u64> = []
         if selected is .Some(set) {
             if set.len() == 0 {
                 engine.last.batches_skipped += 1
+                page_cache_unpin_all(mut engine.page_cache)
                 continue
             }
             rows = set.rows()
         }
-        let n: u64 = 0
         let width: u64 = 0
-        let columns: Vec<Column> = []
-        for id in plan.ids {
+        let n: u64 = 0
+        let proj_refs: Vec<ColumnRef> = Vec.with_capacity(plan.ids.len())
+        for j in 0..plan.ids.len() {
+            let id = plan.ids[j]
             let key = page_key(plan.generation, batch, id)
-            let column = loaded.remove(key) ?? engine.read_vector(key)?
-            if columns.is_empty() {
-                width = column.len()
+            let source = engine_load_batch_col(mut engine, key, id, mut loaded, mut local_cols)?
+            let col_len: u64 = match source {
+                .Cached(slot) => engine.page_cache.nodes[slot].column.len()
+                .Local(idx) => local_cols[idx].len()
+            }
+            let col_kind: DataType = match source {
+                .Cached(slot) => engine.page_cache.nodes[slot].column.kind()
+                .Local(idx) => local_cols[idx].kind()
+            }
+            if j == 0 {
+                width = col_len
                 n = std.num.min(remaining, if selected.is_some() { rows.len() } else { width })
                 if selected.is_none() && n < width { rows = Selection.range(0, n).rows() }
             }
-            if column.len() != width || width == 0 || column.kind() != plan.sources.fields[columns.len()].kind {
+            if col_len != width || width == 0 || col_kind != plan.sources.fields[j].kind {
+                page_cache_unpin_all(mut engine.page_cache)
                 fail Error.Corrupt
             }
-            if rows.is_empty() {
-                columns.push(move column)
-            } else {
-                columns.push(column.take(rows[0..n])?)
-            }
+            proj_refs.push(source)
         }
         remaining -= n
         engine.last.rows_returned += n
-        if !each(RecordBatch { columns: move columns })? { break }
+        let sel_slice: Option<[u64]> = if rows.is_empty() { .None } else { .Some(rows[0..n]) }
+        let keep = each(engine.page_cache.nodes, local_cols, proj_refs, width, sel_slice)?
+        page_cache_unpin_all(mut engine.page_cache)
+        if !keep { break }
     }
+}
+
+priv fn engine_count_matching_rows(mut engine: Engine, q: Query) -> u64
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let plan = engine.explain(q)?
+    page_cache_unpin_all(mut engine.page_cache)
+    engine.last = QueryStats {}
+    let remaining = if plan.early_limit { q.maximum } else { std.u64.MAX }
+    let total: u64 = 0
+    for batch in 0..plan.batches {
+        if remaining == 0 { break }
+        engine.last.batches_visited += 1
+        let active: Vec<u64> = []
+        let stats_rows: u64 = 0
+        match engine_prune_batch_filters(mut engine, plan, q, batch)? {
+            .Skip => {
+                engine.last.batches_skipped += 1
+                continue
+            }
+            .Evaluate { active: found, stats_rows: sr } => {
+                active = move found
+                stats_rows = sr
+            }
+        }
+        if active.is_empty() && stats_rows > 0 {
+            let take = std.num.min(remaining, stats_rows)
+            total += take
+            remaining -= take
+            engine.last.rows_returned += take
+            continue
+        }
+        let loaded: Vec<LoadedCol> = []
+        let local_cols: Vec<Column> = []
+        let selected: Option<Selection> = .None
+        for fi in active {
+            let col = plan.bound[fi].column
+            let key = page_key(plan.generation, batch, col)
+            let hits = engine_select_page_ref(mut engine, key, col, q.filters[fi], plan.bound[fi].index, selected,
+                mut loaded, mut local_cols)?
+            selected = .Some(move hits)
+            if selected is .Some(set) && set.len() == 0 { break }
+        }
+        let count: u64 = if selected is .Some(set) {
+            set.len()
+        } else {
+            let id = plan.ids[0]
+            let key = page_key(plan.generation, batch, id)
+            let source = engine_load_batch_col(mut engine, key, id, mut loaded, mut local_cols)?
+            match source {
+                .Cached(slot) => engine.page_cache.nodes[slot].column.len()
+                .Local(idx) => local_cols[idx].len()
+            }
+        }
+        page_cache_unpin_all(mut engine.page_cache)
+        if count == 0 {
+            engine.last.batches_skipped += 1
+        } else {
+            let take = std.num.min(remaining, count)
+            total += take
+            remaining -= take
+            engine.last.rows_returned += take
+        }
+    }
+    total
+}
+
+priv fn Engine.read_batches(mut engine: Engine, plan: QueryPlan, q: Query, each: (move RecordBatch) -> bool fails E)
+    needs { std.sys.Fs } fails { kv.Error, Error, E } {
+    engine_visit_columns(mut engine, plan, q) { cache_nodes, local_cols, col_refs, _width, selected =>
+        let columns: Vec<Column> = Vec.with_capacity(col_refs.len())
+        if selected is .Some(rows) {
+            for source in col_refs {
+                match source {
+                    .Cached(slot) => columns.push(cache_nodes[slot].column.take(rows)?)
+                    .Local(idx) => columns.push(local_cols[idx].take(rows)?)
+                }
+            }
+        } else {
+            for source in col_refs {
+                match source {
+                    .Cached(slot) => columns.push(cache_nodes[slot].column.clone())
+                    .Local(idx) => columns.push(local_cols[idx].clone())
+                }
+            }
+        }
+        each(RecordBatch { columns: move columns })?
+    }?
 }
 
 /// Stream filtered, projected batches. Returning false stops before the next batch.

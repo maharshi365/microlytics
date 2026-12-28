@@ -1,0 +1,321 @@
+namespace microlytics.core
+
+priv fn hits_fixture() -> DataSet {
+    DataSet {
+        schema: Schema { fields: [
+            Field { name: "WatchID", kind: .Int64 },
+            Field { name: "UserID", kind: .Int64 },
+            Field { name: "ClientIP", kind: .Int64 },
+            Field { name: "Amount", kind: .Int64 },
+            Field { name: "URL", kind: .Text },
+            Field { name: "SearchPhrase", kind: .Text },
+            Field { name: "EventDate", kind: .Date },
+            Field { name: "EventTime", kind: .DateTime },
+            Field { name: "IsActive", kind: .Boolean },
+        ] }
+        batch: RecordBatch { columns: [
+            .Signed([101, 102, 103, 101, 104, 102, 101, 105, 106, 102]),
+            .Signed([10, 20, 10, 10, 30, 20, 10, 30, 40, 20]),
+            .Signed([1000, 2000, 1000, 1000, 3000, 2000, 1000, 3000, 4000, 2000]),
+            .Signed([5, -3, 12, 5, 0, 7, 8, -1, 15, 7]),
+            .Text([
+                "https://www.example.org/a",
+                "https://shop.test.io/item/1",
+                "https://www.example.org/b",
+                "https://www.example.org/a",
+                "plain-url",
+                "https://shop.test.io/item/2",
+                "https://www.example.org/c",
+                "https://blog.demo.net/post",
+                "https://www.example.org/a",
+                "https://shop.test.io/item/1",
+            ]),
+            .Text(["google", "", "google", "blood", "rust", "", "google", "sql", "blood", "rust"]),
+            .Date([
+                "2013-07-01", "2013-07-02", "2013-07-01", "2013-07-03", "2013-07-04",
+                "2013-07-02", "2013-07-01", "2013-07-05", "2013-07-03", "2013-07-02",
+            ]),
+            .DateTime([
+                "2013-07-01 10:05:11", "2013-07-02 11:15:22", "2013-07-01 10:05:45",
+                "2013-07-03 12:30:00", "2013-07-04 14:45:59", "2013-07-02 11:15:33",
+                "2013-07-01 10:05:59", "2013-07-05 23:59:01", "2013-07-03 12:30:10",
+                "2013-07-02 11:15:44",
+            ]),
+            .Boolean([true, false, true, true, false, true, true, false, true, false]),
+        ] }
+    }
+}
+
+priv fn split_batches(data: DataSet, chunk: u64) -> Vec<RecordBatch> fails { Error } {
+    let n = data.batch.columns[0].len()
+    let out: Vec<RecordBatch> = []
+    let pos: u64 = 0
+    while pos < n {
+        let end = std.num.min(pos + chunk, n)
+        let rows: Vec<u64> = []
+        for r in pos..end { rows.push(r) }
+        out.push(data.batch.take(rows)?)
+        pos = end
+    }
+    move out
+}
+
+priv fn assert_sql_parity(data: DataSet, table: str, sql: str) fails { Error } {
+    let stmt = parse_select(sql)?
+    let expected = data.clone().into_execute(table, stmt)?
+    let .Some(actual) = data.execute_typed(table, stmt)? else {
+        assert false
+        return
+    }
+    assert actual == expected
+
+    // Verify multi-batch streaming parity (chunk sizes 1 and 3, plus empty batches).
+    for chunk in [1u64, 3u64] {
+        let .Some(plan) = typed_sql_compile(stmt, data.schema)? else {
+            assert false
+            return
+        }
+        let runner = typed_sql_runner(move plan)
+        // Push an empty batch at the start.
+        let empty_cols: Vec<Column> = []
+        for f in data.schema.fields { empty_cols.push(empty_vector(f.kind)) }
+        typed_sql_push_batch(mut runner, RecordBatch { columns: move empty_cols })?
+        for batch in split_batches(data, chunk)? {
+            typed_sql_push_batch(mut runner, batch)?
+        }
+        let streamed = typed_sql_finish(move runner)?
+        assert streamed == expected
+    }
+}
+
+test "typed SQL executor matches reference on global aggregates and i64 sum overflow" {
+    let data = hits_fixture()
+    for sql in [
+        "SELECT COUNT(*), COUNT(UserID), SUM(Amount), AVG(Amount), MIN(Amount), MAX(Amount) FROM hits",
+        "SELECT COUNT(DISTINCT UserID), COUNT(DISTINCT SearchPhrase), SUM(DISTINCT Amount), AVG(DISTINCT Amount) FROM hits",
+        "SELECT MIN(URL), MAX(URL), MIN(EventDate), MAX(EventTime), MIN(IsActive), MAX(IsActive) FROM hits",
+        "SELECT SUM(Amount + 2), AVG(length(URL)), COUNT(DISTINCT SearchPhrase) FROM hits WHERE IsActive = 'true'",
+        "SELECT COUNT(*), SUM(Amount) FROM hits WHERE Amount > 1000",
+    ] {
+        assert_sql_parity(data, "hits", sql)?
+    }
+
+    // Overflow i64 in SUM and AVG, negative fractions, and exact ratio ordering.
+    let wide = DataSet {
+        schema: Schema { fields: [
+            Field { name: "k", kind: .Text },
+            Field { name: "n", kind: .Int64 },
+        ] }
+        batch: RecordBatch { columns: [
+            .Text(["a", "a", "b", "c", "c", "d", "d"]),
+            .Signed([
+                9223372036854775807, 9223372036854775806,
+                9223372036854775807,
+                -1, 0,
+                -9223372036854775808, -9223372036854775808,
+            ]),
+        ] }
+    }
+    assert_sql_parity(wide, "t", "SELECT SUM(n), AVG(n), COUNT(DISTINCT n) FROM t")?
+    assert_sql_parity(wide, "t", "SELECT SUM(n), AVG(n) FROM t WHERE n > 0")?
+    assert_sql_parity(wide, "t", "SELECT k, SUM(n), AVG(n) AS m FROM t GROUP BY k ORDER BY m DESC")?
+    assert_sql_parity(wide, "t", "SELECT k, SUM(n) AS s FROM t GROUP BY k ORDER BY s ASC")?
+}
+
+test "typed SQL executor exercises all specialized GroupModes and optimizer passes" {
+    let data = hits_fixture()
+
+    // SingleInt
+    let q_single_int = "SELECT UserID, COUNT(*) AS c, SUM(Amount), AVG(Amount) FROM hits GROUP BY UserID ORDER BY c DESC, UserID ASC"
+    let .Some(p1) = typed_sql_compile(parse_select(q_single_int)?, data.schema)? else { assert false; return }
+    assert p1.group_mode is .SingleInt { .. }
+    // Verify SUM(Amount) and AVG(Amount) share a single SumInt slot!
+    assert p1.aggs.sum_int.len() == 1
+    assert_sql_parity(data, "hits", q_single_int)?
+
+    // SingleStr via constant GROUP BY elimination (GROUP BY 1, URL)
+    let q_const_str = "SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC, URL ASC"
+    let .Some(p2) = typed_sql_compile(parse_select(q_const_str)?, data.schema)? else { assert false; return }
+    assert p2.group_mode is .SingleStr { .. }
+    assert_sql_parity(data, "hits", q_const_str)?
+
+    // All-constant GROUP BY (GROUP BY 1, 'x') on non-empty and empty match
+    let q_all_const = "SELECT 1, 'x', COUNT(*) FROM hits GROUP BY 1, 'x'"
+    let .Some(p_const) = typed_sql_compile(parse_select(q_all_const)?, data.schema)? else { assert false; return }
+    assert p_const.group_mode is .Global && !p_const.emit_empty_global
+    assert_sql_parity(data, "hits", q_all_const)?
+    assert_sql_parity(data, "hits", "SELECT 1, COUNT(*) FROM hits WHERE Amount > 9999 GROUP BY 1")?
+
+    // Injective single-column multi-key optimization (ClickBench Q36 pattern!)
+    let q_injective = "SELECT ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c FROM hits GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3 ORDER BY c DESC, ClientIP ASC"
+    let .Some(p3) = typed_sql_compile(parse_select(q_injective)?, data.schema)? else { assert false; return }
+    assert p3.group_mode is .SingleInt { .. }
+    assert_sql_parity(data, "hits", q_injective)?
+
+    // IntPair (ClickBench Q32/Q33 pattern!)
+    let q_pair = "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(Amount) FROM hits GROUP BY WatchID, ClientIP ORDER BY c DESC, WatchID ASC"
+    let .Some(p4) = typed_sql_compile(parse_select(q_pair)?, data.schema)? else { assert false; return }
+    assert p4.group_mode is .IntPair { .. }
+    assert_sql_parity(data, "hits", q_pair)?
+
+    // Mixed Compound key (ClickBench Q19 pattern!)
+    let q_compound = "SELECT UserID, extract(minute FROM EventTime) AS m, SearchPhrase, COUNT(*) AS c FROM hits GROUP BY UserID, m, SearchPhrase ORDER BY c DESC, UserID ASC, SearchPhrase ASC"
+    let .Some(p5) = typed_sql_compile(parse_select(q_compound)?, data.schema)? else { assert false; return }
+    assert p5.group_mode is .Compound { .. }
+    assert_sql_parity(data, "hits", q_compound)?
+
+    // Deduplicate identical aggregates across SELECT and ORDER BY
+    let q_dedup = "SELECT UserID, SUM(Amount), COUNT(DISTINCT SearchPhrase) FROM hits GROUP BY UserID ORDER BY SUM(Amount) DESC, COUNT(DISTINCT SearchPhrase) DESC"
+    let .Some(p6) = typed_sql_compile(parse_select(q_dedup)?, data.schema)? else { assert false; return }
+    assert p6.aggs.sum_int.len() == 1 && p6.aggs.distinct_str.len() == 1
+    assert_sql_parity(data, "hits", q_dedup)?
+}
+
+test "typed SQL executor matches reference on HAVING, LIMIT, OFFSET, ties and expressions" {
+    let data = hits_fixture()
+    for sql in [
+        "SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID HAVING COUNT(*) >= 2 ORDER BY c DESC, UserID ASC LIMIT 2 OFFSET 1",
+        "SELECT SearchPhrase, COUNT(WatchID) AS c FROM hits GROUP BY SearchPhrase HAVING COUNT(WatchID) > 1 ORDER BY c DESC",
+        "SELECT UserID, COUNT(*) FROM hits GROUP BY UserID HAVING COUNT(*) = 99",
+        "SELECT length(SearchPhrase) AS sz, AVG(length(URL)), COUNT(*) FROM hits GROUP BY sz ORDER BY sz DESC",
+        "SELECT DATE_TRUNC('minute', EventTime) AS bucket, COUNT(*) AS c FROM hits GROUP BY bucket ORDER BY c DESC, bucket ASC",
+        r"SELECT REGEXP_REPLACE(URL, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS host, COUNT(*) AS c FROM hits GROUP BY host ORDER BY c DESC, host ASC",
+        "SELECT CASE WHEN Amount > 0 THEN 'pos' ELSE 'nonpos' END AS sign, SUM(CASE WHEN IsActive = 'true' THEN Amount ELSE 0 END), COUNT(*) FROM hits GROUP BY sign ORDER BY sign",
+        "SELECT UserID, URL FROM hits WHERE URL LIKE 'https://www.%' AND SearchPhrase NOT LIKE '%ust' ORDER BY Amount DESC, WatchID ASC LIMIT 3 OFFSET 1",
+        "SELECT WatchID, SearchPhrase FROM hits WHERE SearchPhrase LIKE '_oo%' OR SearchPhrase IN ('blood', 'rust', 'sql', 'extra') ORDER BY WatchID ASC",
+        "SELECT WatchID, UserID FROM hits WHERE UserID IN (10, 20, 30, 50) AND Amount NOT IN (0, -1, 99, 100) ORDER BY WatchID ASC",
+        "SELECT WatchID, EventDate FROM hits WHERE EventDate BETWEEN '2013-07-01' AND '2013-07-03' AND Amount NOT BETWEEN -5 AND 0 ORDER BY EventDate DESC, WatchID ASC",
+        "SELECT * FROM hits ORDER BY Amount DESC, WatchID ASC LIMIT 4 OFFSET 2",
+        "SELECT * FROM hits WHERE IsActive = 'true' LIMIT 3 OFFSET 1",
+        "SELECT * FROM hits LIMIT 0",
+        "SELECT * FROM hits ORDER BY Amount DESC LIMIT 0",
+        "SELECT 1 + 2 * 3, WatchID FROM hits WHERE WatchID = 101",
+    ] {
+        assert_sql_parity(data, "hits", sql)?
+    }
+}
+
+test "typed SQL executor matches reference on empty tables, unsigned columns and DISTINCT fallback" {
+    let empty = DataSet {
+        schema: Schema { fields: [
+            Field { name: "id", kind: .Int64 },
+            Field { name: "tag", kind: .Text },
+        ] }
+        batch: RecordBatch { columns: [.Signed([]), .Text([])] }
+    }
+    for sql in [
+        "SELECT COUNT(*), SUM(id), AVG(id), MIN(id), MAX(id), MIN(tag), MAX(tag), COUNT(DISTINCT id), COUNT(DISTINCT tag) FROM empty",
+        "SELECT COUNT(*) FROM empty HAVING COUNT(*) > 0",
+        "SELECT COUNT(*) FROM empty LIMIT 0",
+        "SELECT COUNT(*) FROM empty LIMIT 1 OFFSET 1",
+        "SELECT tag, COUNT(*) FROM empty GROUP BY tag",
+        "SELECT 1, COUNT(*) FROM empty GROUP BY 1",
+        "SELECT * FROM empty",
+        "SELECT * FROM empty ORDER BY id DESC LIMIT 5",
+        "SELECT 9223372036854775807 + 1 FROM empty",
+    ] {
+        assert_sql_parity(empty, "empty", sql)?
+    }
+
+    // UInt64 and Timestamp columns within i64 range
+    let typed = DataSet {
+        schema: Schema { fields: [
+            Field { name: "id", kind: .UInt64 },
+            Field { name: "ts", kind: .Timestamp },
+            Field { name: "active", kind: .Boolean },
+        ] }
+        batch: RecordBatch { columns: [
+            .Unsigned([9223372036854775807, 2, 2]),
+            .Timestamp([9007199254740993, 9007199254740992, 9007199254740993]),
+            .Boolean([true, false, true]),
+        ] }
+    }
+    assert_sql_parity(typed, "items", "SELECT * FROM items ORDER BY id ASC")?
+    assert_sql_parity(typed, "items", "SELECT id, COUNT(*), SUM(ts) FROM items GROUP BY id ORDER BY id DESC")?
+
+    // SELECT DISTINCT cleanly returns None so caller falls back to Statement.execute
+    let dist = parse_select("SELECT DISTINCT id FROM items ORDER BY id")?
+    assert typed.execute_typed("items", dist)?.is_none()
+
+    // Streaming runner with 0 batches pushed matches empty table semantics
+    let .Some(gplan) = typed_sql_compile(parse_select("SELECT COUNT(*), SUM(id), AVG(id) FROM empty")?, empty.schema)? else {
+        assert false
+        return
+    }
+    assert typed_sql_finish(typed_sql_runner(move gplan))? == [["0", "0", "nan"]]
+
+    // Early-done check for ungrouped unordered LIMIT
+    let .Some(lplan) = typed_sql_compile(parse_select("SELECT id FROM items LIMIT 2")?, typed.schema)? else {
+        assert false
+        return
+    }
+    let lrunner = typed_sql_runner(move lplan)
+    assert !typed_sql_is_done(lrunner)
+    typed_sql_push_batch(mut lrunner, typed.batch)?
+    assert typed_sql_is_done(lrunner)
+    assert typed_sql_finish(move lrunner)? == [["9223372036854775807"], ["2"]]
+}
+
+test "typed SQL executor preserves exact error semantics for overflow, div-by-zero, bounds and invalid SQL" {
+    let edges = DataSet {
+        schema: Schema { fields: [
+            Field { name: "n", kind: .Int64 },
+            Field { name: "d", kind: .Int64 },
+        ] }
+        batch: RecordBatch { columns: [
+            .Signed([9223372036854775807, -9223372036854775808]),
+            .Signed([0, 1]),
+        ] }
+    }
+
+    // Arithmetic overflow -> Error.Limit
+    for sql in [
+        "SELECT n + 1 FROM t",
+        "SELECT SUM(n + 1) FROM t",
+        "SELECT n, n - 1, COUNT(*) FROM t GROUP BY n, n - 1",
+        "SELECT -n FROM t WHERE n < 0",
+    ] {
+        let stmt = parse_select(sql)?
+        assert try { edges.execute_typed("t", stmt)?; false } catch { Error.Limit => true, _ => ? }
+    }
+
+    // Division / modulo by zero -> Error.Invalid
+    for sql in [
+        "SELECT n / d FROM t",
+        "SELECT n % d FROM t",
+        "SELECT SUM(1 / d) FROM t",
+    ] {
+        let stmt = parse_select(sql)?
+        assert try { edges.execute_typed("t", stmt)?; false } catch { Error.Invalid => true, _ => ? }
+    }
+
+    // Short-circuit CASE avoids div-by-zero
+    assert_sql_parity(edges, "t", "SELECT CASE WHEN d = 0 THEN 0 ELSE 10 / d END FROM t")?
+
+    // Table mismatch and invalid SQL -> Error.Invalid
+    let bad_table = parse_select("SELECT n FROM other")?
+    assert try { edges.execute_typed("t", bad_table)?; false } catch { Error.Invalid => true, _ => ? }
+    for sql in [
+        "SELECT missing FROM t",
+        "SELECT n, COUNT(*) FROM t",
+        "SELECT COUNT(*) FROM t HAVING SUM(n) > 0",
+        "SELECT COUNT(n + 1) FROM t",
+    ] {
+        let stmt = parse_select(sql)?
+        assert try { edges.execute_typed("t", stmt)?; false } catch { Error.Invalid => true, _ => ? }
+    }
+
+    // Unsigned > i64.MAX -> Error.Limit
+    let huge = DataSet {
+        schema: Schema { fields: [Field { name: "id", kind: .UInt64 }] }
+        batch: RecordBatch { columns: [.Unsigned([std.i64.MAX.to_u64() + 1])] }
+    }
+    assert try { huge.execute_typed("t", parse_select("SELECT id FROM t")?)?; false } catch { Error.Limit => true, _ => ? }
+
+    // Binary column -> Error.Invalid
+    let bin = DataSet {
+        schema: Schema { fields: [Field { name: "b", kind: .Binary }] }
+        batch: RecordBatch { columns: [.Binary([[1, 2]])] }
+    }
+    assert try { bin.execute_typed("t", parse_select("SELECT COUNT(*) FROM t")?)?; false } catch { Error.Invalid => true, _ => ? }
+}

@@ -1,0 +1,279 @@
+namespace microlytics.core
+
+@derive(Copy, Eq)
+pub enum PruneDecision { NoMatch, AllMatch, Maybe }
+
+@derive(Eq, Ord, std.Json)
+pub enum BoundValue {
+    Unsigned(u64)
+    Signed(i64)
+    Text(str)
+    Boolean(bool)
+    Timestamp(u64)
+    Binary(Vec<u8>)
+    Date(str)
+    DateTime(str)
+}
+
+@derive(Eq, std.Json)
+pub struct ColumnBounds {
+    pub low: BoundValue
+    pub high: BoundValue
+}
+
+pub fn BoundValue.from_scalar(value: Scalar) -> BoundValue {
+    match value {
+        .Unsigned(v) => .Unsigned(v)
+        .Signed(v) => .Signed(v)
+        .Text(v) => .Text(v.clone())
+        .Boolean(v) => .Boolean(v)
+        .Timestamp(v) => .Timestamp(v)
+        .Binary(v) => .Binary(v.clone())
+        .Date(v) => .Date(v.clone())
+        .DateTime(v) => .DateTime(v.clone())
+    }
+}
+
+pub fn BoundValue.to_scalar(value: BoundValue) -> Scalar {
+    match value {
+        .Unsigned(v) => .Unsigned(v)
+        .Signed(v) => .Signed(v)
+        .Text(v) => .Text(v.clone())
+        .Boolean(v) => .Boolean(v)
+        .Timestamp(v) => .Timestamp(v)
+        .Binary(v) => .Binary(v.clone())
+        .Date(v) => .Date(v.clone())
+        .DateTime(v) => .DateTime(v.clone())
+    }
+}
+
+pub fn BoundValue.kind(value: BoundValue) -> DataType {
+    match value {
+        .Unsigned(_) => .UInt64
+        .Signed(_) => .Int64
+        .Text(_) => .Text
+        .Boolean(_) => .Boolean
+        .Timestamp(_) => .Timestamp
+        .Binary(_) => .Binary
+        .Date(_) => .Date
+        .DateTime(_) => .DateTime
+    }
+}
+
+pub fn compute_column_bounds(column: Column) -> Option<ColumnBounds> {
+    let n = column.len()
+    if n == 0 { return .None }
+    match column {
+        .Unsigned(xs) => {
+            let low = xs[0]
+            let high = xs[0]
+            for i in 1..n {
+                let v = xs[i]
+                if v < low { low = v }
+                if v > high { high = v }
+            }
+            .Some(ColumnBounds { low: .Unsigned(low), high: .Unsigned(high) })
+        }
+        .Signed(xs) => {
+            let low = xs[0]
+            let high = xs[0]
+            for i in 1..n {
+                let v = xs[i]
+                if v < low { low = v }
+                if v > high { high = v }
+            }
+            .Some(ColumnBounds { low: .Signed(low), high: .Signed(high) })
+        }
+        .Timestamp(xs) => {
+            let low = xs[0]
+            let high = xs[0]
+            for i in 1..n {
+                let v = xs[i]
+                if v < low { low = v }
+                if v > high { high = v }
+            }
+            .Some(ColumnBounds { low: .Timestamp(low), high: .Timestamp(high) })
+        }
+        .Boolean(xs) => {
+            let has_false = false
+            let has_true = false
+            for i in 0..n {
+                if xs[i] { has_true = true } else { has_false = true }
+                if has_false && has_true { break }
+            }
+            .Some(ColumnBounds { low: .Boolean(!has_false), high: .Boolean(has_true) })
+        }
+        .Text(xs) => {
+            let low: u64 = 0
+            let high: u64 = 0
+            for i in 1..n {
+                if xs[i] < xs[low] { low = i }
+                if xs[i] > xs[high] { high = i }
+            }
+            .Some(ColumnBounds { low: .Text(xs[low].clone()), high: .Text(xs[high].clone()) })
+        }
+        .Date(xs) => {
+            let low: u64 = 0
+            let high: u64 = 0
+            for i in 1..n {
+                if xs[i] < xs[low] { low = i }
+                if xs[i] > xs[high] { high = i }
+            }
+            .Some(ColumnBounds { low: .Date(xs[low].clone()), high: .Date(xs[high].clone()) })
+        }
+        .DateTime(xs) => {
+            let low: u64 = 0
+            let high: u64 = 0
+            for i in 1..n {
+                if xs[i] < xs[low] { low = i }
+                if xs[i] > xs[high] { high = i }
+            }
+            .Some(ColumnBounds { low: .DateTime(xs[low].clone()), high: .DateTime(xs[high].clone()) })
+        }
+        .Binary(xs) => {
+            let low: u64 = 0
+            let high: u64 = 0
+            for i in 1..n {
+                if std.bytes.cmp(xs[i], xs[low]) == .Less { low = i }
+                if std.bytes.cmp(xs[i], xs[high]) == .Greater { high = i }
+            }
+            .Some(ColumnBounds { low: .Binary(xs[low].clone()), high: .Binary(xs[high].clone()) })
+        }
+    }
+}
+
+priv fn bound_cmp(a: BoundValue, b: BoundValue) -> Ordering {
+    match a {
+        .Binary(x) => {
+            if b is .Binary(y) { return std.bytes.cmp(x, y) }
+            a.cmp(b)
+        }
+        _ => a.cmp(b)
+    }
+}
+
+pub fn ColumnBounds.combine(a: ColumnBounds, b: ColumnBounds) -> ColumnBounds fails { Error } {
+    let kind = a.low.kind()
+    if a.high.kind() != kind || b.low.kind() != kind || b.high.kind() != kind { fail .Invalid }
+    if bound_cmp(a.low, a.high) == .Greater || bound_cmp(b.low, b.high) == .Greater { fail .Invalid }
+    let low = if bound_cmp(a.low, b.low) != .Greater { a.low.clone() } else { b.low.clone() }
+    let high = if bound_cmp(a.high, b.high) != .Less { a.high.clone() } else { b.high.clone() }
+    ColumnBounds { low: move low, high: move high }
+}
+
+priv fn scalar_cmp(a: Scalar, b: Scalar) -> Ordering {
+    match a {
+        .Binary(x) => {
+            if b is .Binary(y) { return std.bytes.cmp(x, y) }
+            a.cmp(b)
+        }
+        _ => a.cmp(b)
+    }
+}
+
+pub fn classify_bounds(bounds: ColumnBounds, op: SqlComparison, value: Scalar) -> PruneDecision {
+    let kind = bounds.low.kind()
+    if bounds.high.kind() != kind || index_type(value) != kind { return .Maybe }
+    let low = bounds.low.to_scalar()
+    let high = bounds.high.to_scalar()
+    if scalar_cmp(low, high) == .Greater { return .Maybe }
+    let lo_cmp = scalar_cmp(low, value)
+    let hi_cmp = scalar_cmp(high, value)
+    match op {
+        .Equal => {
+            if lo_cmp == .Greater || hi_cmp == .Less { .NoMatch }
+            else if lo_cmp == .Equal && hi_cmp == .Equal { .AllMatch }
+            else { .Maybe }
+        }
+        .Different => {
+            if lo_cmp == .Equal && hi_cmp == .Equal { .NoMatch }
+            else if lo_cmp == .Greater || hi_cmp == .Less { .AllMatch }
+            else { .Maybe }
+        }
+        .Less => {
+            if lo_cmp != .Less { .NoMatch }
+            else if hi_cmp == .Less { .AllMatch }
+            else { .Maybe }
+        }
+        .AtMost => {
+            if lo_cmp == .Greater { .NoMatch }
+            else if hi_cmp != .Greater { .AllMatch }
+            else { .Maybe }
+        }
+        .Greater => {
+            if hi_cmp != .Greater { .NoMatch }
+            else if lo_cmp == .Greater { .AllMatch }
+            else { .Maybe }
+        }
+        .AtLeast => {
+            if hi_cmp == .Less { .NoMatch }
+            else if lo_cmp != .Less { .AllMatch }
+            else { .Maybe }
+        }
+    }
+}
+
+priv fn invert_prune(decision: PruneDecision) -> PruneDecision {
+    match decision {
+        .NoMatch => .AllMatch
+        .AllMatch => .NoMatch
+        .Maybe => .Maybe
+    }
+}
+
+priv fn next_prefix_bytes(pattern: str) -> Vec<u8> {
+    let bytes: [u8] = pattern
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] < 255 {
+            let out = Vec.with_capacity<u8>(i + 1)
+            for j in 0..i { out.push(bytes[j]) }
+            out.push(bytes[i] + 1)
+            return move out
+        }
+    }
+    []
+}
+
+pub fn classify_like_bounds(bounds: ColumnBounds, mode: LikeMode, pattern: str, negated: bool) -> PruneDecision {
+    let .Text(low) = bounds.low else { return .Maybe }
+    let .Text(high) = bounds.high else { return .Maybe }
+    if low > high { return .Maybe }
+    match mode {
+        .Exact => {
+            let op: SqlComparison = if negated { .Different } else { .Equal }
+            classify_bounds(bounds, op, .Text(pattern.clone()))
+        }
+        .Prefix => {
+            if pattern.is_empty() {
+                return if negated { .NoMatch } else { .AllMatch }
+            }
+            let upper = next_prefix_bytes(pattern)
+            let has_upper = !upper.is_empty()
+            let no_match = std.bytes.cmp(high, pattern) == .Less ||
+                (has_upper && std.bytes.cmp(low, upper) != .Less)
+            let all_match = std.bytes.cmp(low, pattern) != .Less &&
+                (!has_upper || std.bytes.cmp(high, upper) == .Less)
+            let decision: PruneDecision = if no_match { .NoMatch }
+                else if all_match { .AllMatch }
+                else { .Maybe }
+            if negated { invert_prune(decision) } else { decision }
+        }
+        _ => .Maybe
+    }
+}
+
+pub fn prune_and(a: PruneDecision, b: PruneDecision) -> PruneDecision {
+    if a == .NoMatch || b == .NoMatch { return .NoMatch }
+    if a == .AllMatch { return b }
+    if b == .AllMatch { return a }
+    .Maybe
+}
+
+pub fn prune_or(a: PruneDecision, b: PruneDecision) -> PruneDecision {
+    if a == .AllMatch || b == .AllMatch { return .AllMatch }
+    if a == .NoMatch { return b }
+    if b == .NoMatch { return a }
+    .Maybe
+}
