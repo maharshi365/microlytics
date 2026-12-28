@@ -47,17 +47,19 @@ priv fn counter(mut db: kv.KvDb, key: str) -> u64 needs { std.sys.Fs } fails { k
     std.bytes.load_u64_le(data, 0)
 }
 
-priv fn read_session(mut db: kv.KvDb, key: str) -> Option<Session>
+priv fn read_session(mut db: kv.KvDb, key: [u8], mut data: std.bytes.Bytes) -> Option<Session>
     needs { std.sys.Fs } fails { kv.Error, Error } {
-    let .Some(data) = db.get(key)? else { return .None }
-    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail Error.Corrupt }
-    let .Ok(value) = try std.json.decode<Session>(text) else { fail Error.Corrupt }
+    data.clear()
+    if !db.get_into(key, mut data)? { return .None }
+    if !std.bytes.is_valid_utf8(data.view_of()) { fail Error.Corrupt }
+    let .Ok(value) = try std.json.decode_bytes<Session>(data.view_of()) else { fail Error.Corrupt }
     .Some(value)
 }
 
 pub fn session(mut db: kv.KvDb, s: Scope, id: u64) -> Session
     needs { std.sys.Fs } fails { kv.Error, Error } {
-    let .Some(value) = read_session(mut db, "${prefix(s)}s/$id")? else { fail .Missing }
+    let data = std.bytes.Bytes.new()
+    let .Some(value) = read_session(mut db, "${prefix(s)}s/$id", mut data)? else { fail .Missing }
     value
 }
 
@@ -131,10 +133,15 @@ pub fn ingest_group(mut db: kv.KvDb, s: Scope, batches: [Batch], times: [u64]) -
     needs { std.sys.Fs } fails { kv.Error, Error } {
     if batches.is_empty() || batches.len() != times.len() { fail .Invalid }
     if batches.len() > 20 { fail .Limit }
-    for batch in batches { validate_batch(s, batch)? }
+    let rows: u64 = 0
+    for batch in batches {
+        validate_batch(s, batch)?
+        rows += batch.events.len()
+    }
     let root = prefix(s)
     let current = counter(mut db, "${root}sequence")?
-    let tx = Ingestion { sequence: current }
+    let tx = Ingestion { sequence: current, seen: Map.with_capacity(rows),
+        pending: Map.with_capacity(rows), writes: kv.WriteBatch.with_capacity(rows * 224) }
     let receipts = Vec.with_capacity<Receipt>(batches.len())
     for i in 0..batches.len() {
         receipts.push(stage_batch(mut db, mut tx, root, batches[0..i], batches[i], times[i])?)
@@ -146,10 +153,20 @@ pub fn ingest_group(mut db: kv.KvDb, s: Scope, batches: [Batch], times: [u64]) -
     receipts
 }
 
+priv fn index_key(mut key: std.bytes.Bytes, root: str, kind: str, id: u64) {
+    key.clear()
+    key.push_str(root)
+    key.push_str(kind)
+    key.push_u64(id)
+}
+
 priv fn stage_batch(mut db: kv.KvDb, mut tx: Ingestion, root: str, prior_batches: [Batch],
     batch: Batch, now_ms: u64) -> Receipt needs { std.sys.Fs } fails { kv.Error, Error } {
     if tx.sequence == std.u64.MAX { fail .Limit }
     let indexes = Vec.with_capacity<u64>(batch.events.len())
+    let key = std.bytes.Bytes.with_capacity(root.len() + 2 + 20)
+    let old = std.bytes.Bytes.new()
+    let payload: [u8; 16384] = [0; 16384]
     let link = std.bytes.Bytes.with_capacity(root.len() + 3 + 20 + 16)
     let value = std.bytes.Bytes.with_capacity(16)
     for i in 0..batch.events.len() {
@@ -165,32 +182,40 @@ priv fn stage_batch(mut db: kv.KvDb, mut tx: Ingestion, root: str, prior_batches
             }
         }
         tx.seen.insert(e.id, EventPosition { batch: prior_batches.len(), index: i })
-        let payload = std.json.encode(e)
-        if payload.len() > 16384 { fail .Limit }
+        let size: u64 = 0
+        std.Json.to_json(e, mut payload, mut size)
+        if size > payload.len() { fail .Limit }
+        let encoded = payload[0..size]
         if seen is .Some(pos) {
             // A separate ingest would compare against the encoded ID index.
-            if std.json.encode(prior_batches[pos.batch].events[pos.index]) != payload { fail .Conflict }
+            if std.bytes.cmp(std.json.encode(prior_batches[pos.batch].events[pos.index]), encoded) != .Equal { fail .Conflict }
             continue
         }
-        let key = "${root}e/${e.id}"
-        if db.get(key)? is .Some(old) {
-            if std.bytes.cmp(old, payload) != .Equal { fail .Conflict }
+        index_key(mut key, root, "e/", e.id)
+        old.clear()
+        if db.get_into(key.view_of(), mut old)? {
+            if std.bytes.cmp(old.view_of(), encoded) != .Equal { fail .Conflict }
             continue
         }
-        let prior = tx.pending.lookup(e.session)
-        if prior.is_none() { prior = read_session(mut db, "${root}s/${e.session}")? }
-        let state = prior.unwrap_or(Session { actor: e.actor, session: e.session,
-            first_ms: e.occurred_ms, last_ms: e.occurred_ms })
+        let slot = tx.pending.index_of_opt(e.session)
+        let state = if slot is .Some(j) {
+            tx.pending.values_view()[j]
+        } else {
+            index_key(mut link, root, "s/", e.session)
+            let prior = read_session(mut db, link.view_of(), mut old)?
+            prior.unwrap_or(Session { actor: e.actor, session: e.session,
+                first_ms: e.occurred_ms, last_ms: e.occurred_ms })
+        }
         if state.actor != e.actor { fail .Conflict }
         state.events += 1
         state.first_ms = std.num.min(state.first_ms, e.occurred_ms)
         state.last_ms = std.num.max(state.last_ms, e.occurred_ms)
-        tx.pending.insert(e.session, state)
-        tx.writes.put(key, payload)
-        link.clear()
-        link.push_str(root)
-        link.push_str("t/")
-        link.push_u64(e.session)
+        if slot is .Some(j) {
+            let states = tx.pending.values_view_mut()
+            states[j] = state
+        } else { tx.pending.insert(e.session, state) }
+        tx.writes.put(key.view_of(), encoded)
+        index_key(mut link, root, "t/", e.session)
         link.push_byte('/')
         link.push_u64_be(e.occurred_ms)
         link.push_u64_be(e.id)
@@ -208,10 +233,15 @@ priv fn stage_batch(mut db: kv.KvDb, mut tx: Ingestion, root: str, prior_batches
 }
 
 priv fn finish_ingestion(mut tx: Ingestion, root: str) {
-    for id in tx.pending.keys_view() {
-        if tx.pending.lookup(id) is .Some(state) {
-            tx.writes.put("${root}s/$id", std.json.encode(state))
-        }
+    let key = std.bytes.Bytes.with_capacity(root.len() + 2 + 20)
+    let data: [u8; 256] = [0; 256]
+    for i in 0..tx.pending.len() {
+        let state = tx.pending.values_view()[i]
+        index_key(mut key, root, "s/", tx.pending.keys_view()[i])
+        let size: u64 = 0
+        std.Json.to_json(state, mut data, mut size)
+        if size <= data.len() { tx.writes.put(key.view_of(), data[0..size]) }
+        else { tx.writes.put(key.view_of(), std.json.encode(state)) }
     }
     let value = std.bytes.Bytes.with_capacity(8)
     value.push_u64_le(tx.sequence)

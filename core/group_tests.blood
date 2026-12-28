@@ -9,6 +9,62 @@ priv fn assert_group_rows(db: kv.KvDb, s: Scope, expected: [kv.Entry])
     }
 }
 
+test "group stores original event, session and timeline bytes for Unicode and click events" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("group_bytes")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: std.u64.MAX, environment: 2 }
+        let rich = Event { id: std.u64.MAX, actor: std.u64.MAX, session: std.u64.MAX,
+            occurred_ms: std.u64.MAX - 1, name: "購入🌍\n\"\\",
+            properties: std.json.decode<std.json.Value>(r#"{"é":[true,null,{"標題":"雪\t🌙"}]}"#)? }
+        let batches = [Batch { events: [rich.clone(), event(1, 0)] }, Batch { events: [rich.clone()] }]
+        let receipts = ingest_group(mut db, s, batches, [77, 88])?
+        assert receipts[0].accepted == 2 && receipts[1].duplicates == 1
+        for e in batches[0].events {
+            let root = prefix(s)
+            let state = Session { actor: e.actor, session: e.session, first_ms: e.occurred_ms,
+                last_ms: e.occurred_ms, events: 1 }
+            assert db.get("${root}e/${e.id}")? == .Some(std.bytes.of_str(std.json.encode(e)))
+            assert db.get("${root}s/${e.session}")? == .Some(std.bytes.of_str(std.json.encode(state)))
+            let key = std.bytes.Bytes.new()
+            key.push_str("${root}t/${e.session}/")
+            key.push_u64_be(e.occurred_ms)
+            key.push_u64_be(e.id)
+            let value = std.bytes.Bytes.new()
+            value.push_u64_le(e.id)
+            value.push_u64_le(77)
+            assert db.get(key.view_of())? == .Some(std.bytes.Bytes.into_vec(move value))
+        }
+    }
+}
+
+test "group checks the full encoded event size before writing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("group_size")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 0 }
+        let row = event(1, 1)
+        row.properties = std.json.decode<std.json.Value>(r#"{"text":""}"#)?
+        let text = ""
+        let limit = 16384 - std.json.encode(row).len()
+        while text.len() < limit { text.push("a") }
+        row.properties = std.json.decode<std.json.Value>("{\"text\":\"$text\"}")?
+        let batch = Batch { events: [row.clone()] }
+        row.properties = std.json.decode<std.json.Value>("{\"text\":\"${text}b\"}")?
+        let oversized = Batch { events: [move row] }
+        assert try { ingest_group(mut db, s, [batch.clone(), move oversized], [1, 2])?; false } catch { Error.Limit => true, _ => ? }
+        assert db.scan_prefix(prefix(s))?.is_empty()
+        let encoded = std.json.encode(batch.events[0])
+        assert encoded.len() == 16384
+        ingest_group(mut db, s, [move batch], [1])?
+        assert db.get("${prefix(s)}e/1")? == .Some(std.bytes.of_str(encoded))
+    }
+}
+
 test "group matches separate ingests byte for byte and replays after reopen" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("group")?
