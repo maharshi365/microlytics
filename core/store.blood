@@ -160,12 +160,31 @@ priv fn index_key(mut key: std.bytes.Bytes, root: str, kind: str, id: u64) {
     key.push_u64(id)
 }
 
+// A full block owns every ID in its range. Only an uninterrupted run of
+// dense commits proves that an absent block cannot overlap ordinary rows.
+priv fn dense_available(mut db: kv.KvDb, root: str, first: u64) -> bool
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    if first == 0 || first > std.u64.MAX - 499 || first % 500 != 1 { return false }
+    if db.get("${root}d/$first")?.is_some() { return false }
+    let sequence = counter(mut db, "${root}sequence")?
+    if sequence == 0 || counter(mut db, "${root}dense_sequence")? == sequence { return true }
+    let key = std.bytes.Bytes.with_capacity(root.len() + 22)
+    let data = std.bytes.Bytes.new()
+    for i in 0..500 {
+        index_key(mut key, root, "e/", first + i)
+        if db.get_into(key.view_of(), mut data)? { return false }
+    }
+    true
+}
+
 priv fn stage_batch(mut db: kv.KvDb, mut tx: Ingestion, root: str, prior_batches: [Batch],
     batch: Batch, now_ms: u64) -> Receipt needs { std.sys.Fs } fails { kv.Error, Error } {
     if tx.sequence == std.u64.MAX { fail .Limit }
     let indexes = Vec.with_capacity<u64>(batch.events.len())
     let key = std.bytes.Bytes.with_capacity(root.len() + 2 + 20)
     let old = std.bytes.Bytes.new()
+    let dense = std.bytes.Bytes.new()
+    let cached_first: u64 = 0
     let payload: [u8; 16384] = [0; 16384]
     let link = std.bytes.Bytes.with_capacity(root.len() + 3 + 20 + 16)
     let value = std.bytes.Bytes.with_capacity(16)
@@ -189,6 +208,17 @@ priv fn stage_batch(mut db: kv.KvDb, mut tx: Ingestion, root: str, prior_batches
         if seen is .Some(pos) {
             // A separate ingest would compare against the encoded ID index.
             if std.bytes.cmp(std.json.encode(prior_batches[pos.batch].events[pos.index]), encoded) != .Equal { fail .Conflict }
+            continue
+        }
+        let first = e.id - (e.id - 1) % 500
+        if first != cached_first {
+            cached_first = first
+            index_key(mut key, root, "d/", first)
+            dense.clear()
+            if db.get_into(key.view_of(), mut dense)? && dense.is_empty() { fail Error.Corrupt }
+        }
+        if !dense.is_empty() {
+            if dense_event(dense.view_of(), e.id)? != e { fail .Conflict }
             continue
         }
         index_key(mut key, root, "e/", e.id)

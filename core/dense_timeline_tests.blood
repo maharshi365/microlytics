@@ -1,0 +1,98 @@
+namespace microlytics.core
+
+priv fn seed_link(first: u64) -> Vec<u8> {
+    let link = std.bytes.Bytes.new()
+    link.push_u64_le(first)
+    link.push_u64_le(25)
+    std.bytes.Bytes.into_vec(move link)
+}
+
+priv fn seed_timeline(mut db: kv.KvDb, s: Scope) needs { std.sys.Fs, std.r#test.Asserts } fails { kv.Error, Error } {
+    let rows: Vec<Event> = []
+    for id in 501..1001 {
+        if id == 501 || id == 999 || id == 1000 {
+            rows.push(event(id, if id == 501 { 30 } else { 20 }))
+        } else {
+            rows.push(Event { id, actor: 8, session: 10, occurred_ms: 10, name: "click" })
+        }
+    }
+    let batches = [Batch { events: move rows }]
+    assert ingest_columns(mut db, s, batches, 25)?[0].accepted == 500
+    assert db.get("${prefix(s)}j/9")?.is_some()
+}
+
+test "dense timeline merges late arrivals and timestamp ties across exclusive pages" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dense-timeline")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 2 }
+        seed_timeline(mut db, s)?
+        let page = Page { session: 9, limit: 2, expected_events: .Some(3) }
+        let seed = timeline(mut db, s, page)?
+        assert seed.more && seed.events.len() == 2
+        assert seed.events[0].event.id == 999 && seed.events[1].event.id == 1000
+        assert append_chunk(mut db, s, 9, 0, "chunk")?.chunks == 1
+        let late = Batch { events: [event(1001, 20), event(1, 15), event(2, 20)] }
+        assert ingest(mut db, s, late, 50)?.accepted == 3
+        assert try { timeline(mut db, s, page)?; false } catch { Error.Conflict => true, _ => ? }
+        page.expected_events = .Some(6)
+        let a = timeline(mut db, s, page)?
+        assert a.session.chunks == 1 && a.more && a.events.len() == 2
+        assert a.events[0].event.id == 1 && a.events[1].event.id == 2
+        assert a.events[0].microlytics.received_ms == 50
+        page.after = .Some(Cursor { occurred_ms: 20, id: 2 })
+        let b = timeline(mut db, s, page)?
+        assert b.more && b.events[0].event.id == 999 && b.events[1].event.id == 1000
+        assert b.events[0].microlytics.received_ms == 25 && b.events[0].microlytics.ingest_delay_ms == .Some(5)
+        page.after = .Some(Cursor { occurred_ms: 20, id: 1000 })
+        assert erase_recording(mut db, s, 9)?.erased
+        let c = timeline(mut db, s, page)?
+        assert c.session.erased && !c.more && c.events.len() == 2
+        assert c.events[0].event.id == 1001 && c.events[1].event.id == 501
+        assert c.events[1].microlytics.ingest_delay_ms.is_none()
+        page.after = .Some(Cursor { occurred_ms: 30, id: 501 })
+        let end = timeline(mut db, s, page)?
+        assert !end.more && end.events.is_empty()
+        let other = Page { session: 10, limit: 100, after: .Some(Cursor { occurred_ms: 10, id: 898 }) }
+        let tail = timeline(mut db, s, other)?
+        assert !tail.more && tail.events.len() == 100
+        assert tail.events[0].event.id == 899 && tail.events[99].event.id == 998
+    }
+}
+
+test "dense timeline rejects broken links and mismatched session ownership" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("broken-timeline")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 2 }
+        seed_timeline(mut db, s)?
+        let root = prefix(s)
+        let page = Page { session: 9 }
+        let links = [std.bytes.of_str("bad"), seed_link(1), seed_link(502), seed_link(std.u64.MAX - 114)]
+        for link in links {
+            let writes = kv.WriteBatch.new()
+            writes.put("${root}j/9", link)
+            db.write_batch(writes)?
+            assert try { timeline(mut db, s, page)?; false } catch { Error.Corrupt => true, _ => ? }
+        }
+        let broken = kv.WriteBatch.new()
+        broken.put("${root}j/9", seed_link(1))
+        broken.put("${root}d/1", "truncated")
+        db.write_batch(broken)?
+        assert try { timeline(mut db, s, page)?; false } catch { Error.Corrupt => true, _ => ? }
+        let sessions: Vec<u64> = [9, 11]
+        for id in sessions {
+            let writes = kv.WriteBatch.new()
+            writes.put("${root}j/$id", seed_link(501))
+            writes.put("${root}s/$id", std.json.encode(Session {
+                session: id, actor: 8, first_ms: 20, last_ms: 30, events: 3 }))
+            db.write_batch(writes)?
+            page.session = id
+            assert try { timeline(mut db, s, page)?; false } catch { Error.Corrupt => true, _ => ? }
+        }
+    }
+}

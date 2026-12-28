@@ -56,6 +56,38 @@ priv fn serve_reader(snapshot: Capture) needs { http.ClientStubCtrl } fails { ht
     }
 }
 
+test "full restore retains dense identity and timeline links after compaction" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("dense-restore")?
+        defer std.r#test.TempDir.close(move dir)?
+        let source = kv.KvDb.open("${dir.path()}/source")?
+        defer kv.KvDb.close(move source)?
+        let copy = kv.KvDb.open("${dir.path()}/copy")?
+        defer kv.KvDb.close(move copy)?
+        let s = microlytics.core.Scope { project: 93, environment: 2 }
+        let b = test_bucket()
+        for i in 0..64 {
+            let events = Vec.with_capacity<microlytics.core.Event>(500)
+            for j in 1..=500 {
+                events.push(microlytics.core.Event { id: i * 500 + j, actor: 9, session: i + 1,
+                    occurred_ms: 501 - j, name: "open" })
+            }
+            let receipts = microlytics.core.ingest_columns(mut source, s,
+                [microlytics.core.Batch { events }], 1000 + i)?
+            assert receipts[0].accepted == 500
+        }
+        assert microlytics.core.compact(mut source, s, 1)?.through == 64
+        serve_reader(capture(mut source, s, b)?)?
+        assert restore(mut copy, s, b)?.sequence == 64
+        assert copy.get("${prefix(s)}d/31501")?.is_some()
+        let page = microlytics.core.timeline(mut copy, s, microlytics.core.Page { session: 64, limit: 1 })?
+        assert page.more && page.events[0].event.id == 32000 && page.events[0].microlytics.received_ms == 1063
+        let replay = microlytics.core.Batch { events: [page.events[0].event.clone()] }
+        let receipt = microlytics.core.ingest(mut copy, s, replay, 2000)?
+        assert receipt.duplicates == 1 && receipt.accepted == 0 && receipt.sequence == 64
+    }
+}
+
 test "part head distinguishes absent indexes from damaged or mismatched bindings" {
     provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         let b = test_bucket()
