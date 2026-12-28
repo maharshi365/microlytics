@@ -165,7 +165,8 @@ async function verify(db: Database, checkpoint: { sequence: number; generation: 
     assert(full.bytes_supplied > 0);
     const purchases = (start: number, end: number) =>
         group(`name = 'purchase' AND occurred_ms >= ${start} AND occurred_ms < ${end}`);
-    const broad = await compare(purchases(epoch, epoch + sequence * minute));
+    // Cut into the first batch so both plans need the timestamp column.
+    const broad = await compare(purchases(epoch + 1, epoch + sequence * minute));
     assert.equal(broad.scanned, rows);
     assert.equal(broad.blocks_skipped, 0);
     const start = epoch + 70 * minute + 5000;
@@ -173,7 +174,7 @@ async function verify(db: Database, checkpoint: { sequence: number; generation: 
     const window = await compare(purchases(start, end));
     assert(window.blocks_skipped >= 2);
     assert(window.scanned > 0 && window.scanned < rows);
-    assert(window.bytes_supplied > 0 && window.bytes_supplied < broad.bytes_supplied);
+    assert(window.bytes_supplied > 0 && window.bytes_supplied < broad.bytes_supplied, JSON.stringify({window, broad}));
     const outside = await compare(purchases(epoch - minute, epoch));
     assert(outside.blocks_skipped >= 3);
     assert.equal(outside.scanned, 0);
