@@ -1,0 +1,229 @@
+namespace microlytics.lab.column
+
+priv const HEALTH: u32 = 1
+priv const APPEND: u32 = 2
+priv const COUNT: u32 = 3
+priv const DISTINCT: u32 = 4
+priv const TOP: u32 = 5
+priv const FILTERED: u32 = 6
+priv const STATS: u32 = 7
+priv const AVERAGE: u32 = 8
+priv const GROUPS: u32 = 9
+priv const LOOKUP: u32 = 10
+priv const LOOKUP_ID: u64 = 435090932899640449
+priv const MAX_LOOKUP_BYTES: u64 = 1048576
+priv const TABLE: str = "bench"
+priv const NUMERIC: str = "numeric"
+
+priv fn sum_column(mut db: kv.KvDb, column: u64) -> std.bigint.BigInt
+    needs { std.sys.Fs } fails { kv.Error, microlytics.storage.Error } {
+    let sum = std.bigint.BigInt.zero()
+    microlytics.storage.visit_column(mut db, NUMERIC, column) { values =>
+        for value in values {
+            sum = sum.add(std.bigint.BigInt.from_i64(value.cast_signed()))
+        }
+    }?
+    move sum
+}
+
+priv fn average(mut db: kv.KvDb, column: u64, rows: u64) -> str
+    needs { std.sys.Fs } fails { kv.Error, microlytics.storage.Error } {
+    if rows == 0 { return "nan" }
+    let total = sum_column(mut db, column)?
+    let text = ""
+    std.text.push_f64_shortest(mut text, total.to_f64() / rows.to_f64())
+    move text
+}
+
+priv fn numeric_query(mut db: kv.KvDb, route: u32) -> http.Response
+    needs { std.sys.Fs } fails { kv.Error, microlytics.storage.Error } {
+    if route == FILTERED {
+        let n: u64 = 0
+        microlytics.storage.visit_column(mut db, NUMERIC, 1) { values =>
+            for value in values { if value != 0 { n += 1 } }
+        }?
+        return http.Response.text(200, "$n\n")
+    }
+    if route == STATS || route == AVERAGE {
+        let rows = microlytics.storage.count(mut db, NUMERIC)?
+        if route == AVERAGE {
+            let users = average(mut db, 0, rows)?
+            return http.Response.text(200, "$users\n")
+        }
+        let engines = sum_column(mut db, 1)?
+        let width = average(mut db, 2, rows)?
+        return http.Response.text(200, "$engines\t$rows\t$width\n")
+    }
+    if route == LOOKUP {
+        let matches: u64 = 0
+        microlytics.storage.visit_column(mut db, NUMERIC, 0) { values =>
+            for value in values { if value == LOOKUP_ID { matches += 1 } }
+        }?
+        let line = "${LOOKUP_ID}\n"
+        if matches > MAX_LOOKUP_BYTES / line.len() {
+            return http.Response.text(413, "Lookup result too large\n")
+        }
+        let text = ""
+        for _ in 0..matches { text.push(line) }
+        return http.Response.text(200, move text)
+    }
+    http.Response.text(404, "Unknown route\n")
+}
+
+priv fn respond(mut db: kv.KvDb, route: u32, body: [u8], numeric: bool = false) -> http.Response
+    needs { std.sys.Fs } fails { kv.Error, microlytics.storage.Error } {
+    let table = if numeric { NUMERIC } else { TABLE }
+    if route == APPEND {
+        let stride: u64 = if numeric { 24 } else { 8 }
+        if body.len() == 0 || body.len() > 10000 * stride || body.len() % stride != 0 {
+            return http.Response.text(400, "Expected 1 to 10000 rows of $stride bytes\n")
+        }
+        let rows = body.len() / stride
+        let columns: Vec<Vec<u64>> = []
+        for column in 0..(stride / 8) {
+            let values = Vec.with_capacity<u64>(rows)
+            for i in 0..rows {
+                values.push(std.bytes.load_u64_le(body, i * stride + column * 8))
+            }
+            columns.push(move values)
+        }
+        microlytics.storage.append(mut db, table, columns)?
+        return http.Response.text(200, "")
+    }
+    if body.len() != 0 { return http.Response.text(400, "Expected an empty body\n") }
+    if route == COUNT {
+        let rows = microlytics.storage.count(mut db, table)?
+        return http.Response.text(200, "$rows\n")
+    }
+    if route == DISTINCT {
+        let unique = microlytics.storage.distinct(mut db, table, 0)?
+        return http.Response.text(200, "$unique\n")
+    }
+    if route == TOP || (numeric && route == GROUPS) {
+        let groups = if route == TOP { microlytics.storage.top(mut db, table, 0, 10)? }
+            else { microlytics.storage.top(mut db, table, 1, std.u64.MAX)? }
+        let text = ""
+        for group in groups {
+            if route == GROUPS && group.value == 0 { continue }
+            text.push("${group.value.cast_signed()}\t${group.count}\n")
+        }
+        return http.Response.text(200, move text)
+    }
+    if numeric { return numeric_query(mut db, route)? }
+    http.Response.text(404, "Unknown route\n")
+}
+
+priv layer App(store: view std.sync.Mutex<kv.KvDb>, numeric: bool): http.App needs { std.sys.Fs, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", HEALTH)?
+        b.add(.Post, "/append", APPEND)?
+        b.add(.Post, "/count", COUNT)?
+        b.add(.Post, "/distinct", DISTINCT)?
+        b.add(.Post, "/top", TOP)?
+        if numeric {
+            b.add(.Post, "/filtered", FILTERED)?
+            b.add(.Post, "/stats", STATS)?
+            b.add(.Post, "/average", AVERAGE)?
+            b.add(.Post, "/groups", GROUPS)?
+            b.add(.Post, "/lookup", LOOKUP)?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id == HEALTH { return http.Response.text(200, "ok\n") }
+        try {
+            store.with { mut db => respond(mut db, req.route_id, req.body_bytes(), numeric)? }
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("column: storage failure on route ${req.route_id}")
+                http.Response.text(500, "Storage failure\n")
+            }
+        }
+    }
+}
+
+priv fn close(move store: std.sync.Mutex<kv.KvDb>) needs { std.sys.Fs } fails { kv.Error } {
+    kv.KvDb.close(std.sync.Mutex.into_inner(move store))?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, kv.Error, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let numeric = args.len() == 2 && args[1] == "numeric"
+        if (args.len() != 1 && !numeric) || args[0].is_empty() {
+            std.sys.Stdio.eprintln("usage: column DB_PATH [numeric]")
+            return 2
+        }
+        let signals = std.sys.Signals.open([.Term, .Int])?
+        defer std.sys.Signals.close(move signals)?
+        let store = std.sync.Mutex.new(kv.KvDb.open(args[0])?)
+        defer close(move store)?
+        let listener = http.listen(8080)?
+        defer std.sys.Net.close(move listener)?
+        let config = http.Config { max_body: if numeric { 240000 } else { 80000 } }
+        provide { App(store, numeric) } {
+            http.serve_on_signals(listener, signals, http.ServeOptions { config }) { _now => .Continue }?
+        }
+        0
+    }
+}
+
+test "column bridge rejects malformed batches and retains signed IDs across restart" {
+    provide { std.sys.MemFs } {
+        {
+            let db = kv.KvDb.open("column")?
+            defer kv.KvDb.close(move db)?
+            assert respond(mut db, APPEND, "")?.status == 400
+            assert respond(mut db, APPEND, "123456789")?.status == 400
+            assert respond(mut db, APPEND, Vec.filled<u8>(80008, 0))?.status == 400
+            let batch = std.bytes.Bytes.new()
+            batch.push_u64_le(9223372036854775808)
+            batch.push_u64_le(9223372036854775808)
+            batch.push_u64_le(9007199254740993)
+            assert respond(mut db, APPEND, batch.view_of())?.status == 200
+        }
+        let db = kv.KvDb.open("column")?
+        defer kv.KvDb.close(move db)?
+        assert respond(mut db, COUNT, "")?.body is .Text(rows) && rows == "3\n"
+        assert respond(mut db, DISTINCT, "")?.body is .Text(ids) && ids == "2\n"
+        let result = respond(mut db, TOP, "")?
+        assert result.body is .Text(tsv) && tsv == "-9223372036854775808\t2\n9007199254740993\t1\n"
+    }
+}
+
+test "numeric rows retain signed sums, fractional averages and exact lookup matches" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("numeric")?
+        defer kv.KvDb.close(move db)?
+        assert respond(mut db, APPEND, "12345678", true)?.status == 400
+        assert respond(mut db, APPEND, Vec.filled<u8>(240024, 0), true)?.status == 400
+        assert respond(mut db, STATS, "x", true)?.status == 400
+        assert respond(mut db, FILTERED, "")?.status == 404
+        let min: u64 = 9223372036854775808
+        let batch = std.bytes.Bytes.new()
+        let words: Vec<u64> = [min, min, 2, min - 1, min, 3, std.u64.MAX, 1, 4, 0, 0, 5]
+        for word in words { batch.push_u64_le(word) }
+        assert respond(mut db, APPEND, batch.view_of(), true)?.status == 200
+        assert respond(mut db, FILTERED, "", true)?.body is .Text(n) && n == "3\n"
+        let stats = respond(mut db, STATS, "", true)?
+        assert stats.body is .Text(s) && s == "-18446744073709551615\t4\t3.5\n"
+        assert respond(mut db, AVERAGE, "", true)?.body is .Text(avg) && avg == "-0.5\n"
+        let groups = respond(mut db, GROUPS, "", true)?
+        assert groups.body is .Text(g) && g == "-9223372036854775808\t2\n1\t1\n"
+        assert respond(mut db, LOOKUP, "", true)?.body is .Text(empty) && empty.is_empty()
+        batch.clear()
+        for id in [LOOKUP_ID, LOOKUP_ID + 1, LOOKUP_ID] {
+            batch.push_u64_le(id)
+            batch.push_u64_le(0)
+            batch.push_u64_le(0)
+        }
+        assert respond(mut db, APPEND, batch.view_of(), true)?.status == 200
+        let found = respond(mut db, LOOKUP, "", true)?
+        assert found.body is .Text(ids) && ids == "435090932899640449\n435090932899640449\n"
+        assert respond(mut db, COUNT, "", true)?.body is .Text(rows) && rows == "7\n"
+        assert respond(mut db, DISTINCT, "", true)?.body is .Text(unique) && unique == "6\n"
+        let top = respond(mut db, TOP, "", true)?
+        assert top.body is .Text(t) && t.starts_with("435090932899640449\t2\n")
+    }
+}

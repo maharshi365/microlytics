@@ -1,0 +1,4 @@
+#!/bin/bash
+set -e
+CLICKHOUSE_WATCHDOG_ENABLE=0 clickhouse-server --config-file=/etc/clickhouse-server/config.xml >>server.log 2>&1 </dev/null &
+echo "$!" > server.pid

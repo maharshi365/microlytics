@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+if [ "${NUMERIC:-0}" = 1 ]; then set -- numeric; fi
+column /data/db "$@" </dev/null >>server.log 2>&1 &
+echo "$!" > server.pid

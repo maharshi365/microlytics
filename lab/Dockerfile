@@ -20,6 +20,8 @@ COPY remote/ ./remote/
 COPY server/ ./server/
 RUN blood --frozen check && blood --frozen test && blood --frozen build microlytics.lab.main -o /usr/local/bin/lab \
     && blood --frozen build microlytics.lab.archive.main -o /usr/local/bin/archive \
+    && blood --frozen build microlytics.lab.column.main -o /usr/local/bin/column \
+    && blood --frozen build microlytics.lab.analytics.main -o /usr/local/bin/analytics \
     && blood --frozen build microlytics.main -o /usr/local/bin/microlytics \
     && blood --frozen build microlytics.lab.sender.main -o /usr/local/bin/sender \
     && blood --frozen build microlytics.lab.actors.main -o /usr/local/bin/actors \
@@ -47,6 +49,8 @@ FROM oven/bun:1.5.0-slim AS lab
 RUN apt-get update && apt-get install -y --no-install-recommends iproute2 && rm -rf /var/lib/apt/lists/*
 COPY --from=compiler /usr/local/bin/lab /usr/local/bin/lab
 COPY --from=compiler /usr/local/bin/archive /usr/local/bin/archive
+COPY --from=compiler /usr/local/bin/column /usr/local/bin/column
+COPY --from=compiler /usr/local/bin/analytics /usr/local/bin/analytics
 COPY --from=compiler /usr/local/bin/microlytics /usr/local/bin/sender /usr/local/bin/
 COPY --from=compiler /usr/local/bin/log-parity /usr/local/bin/log-parity
 COPY --from=compiler /usr/local/bin/actors /usr/local/bin/actors
