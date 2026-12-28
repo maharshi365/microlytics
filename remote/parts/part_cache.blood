@@ -18,7 +18,7 @@ priv fn part_object(mut cache: PartCache, b: Bucket, s: microlytics.core.Scope, 
 
     let reply = request(b, path, .None, .None)?
     let size = reply.body.len()
-    if reply.status != 200 || size == 0 || size > microlytics.core.MAX_OBJECT_BYTES ||
+    if reply.status != 200 || size == 0 || size > microlytics.product.MAX_OBJECT_BYTES ||
         digest(reply.body) != key { fail .Damaged }
 
     while cache.entries.len() >= 128 || cache.retained + size > 8388608 {

@@ -1,0 +1,42 @@
+namespace microlytics.product
+
+test "pending windows skip late commits and clip across a sealed boundary" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bounds")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 75, environment: 2 }
+        binary_writes(mut db, s, true)?
+        for block in 0..5 {
+            let batches: Vec<Batch> = []
+            for i in 0..20 {
+                let time = if block == 4 { 0 } else { block * 100 + i }
+                batches.push(Batch { events: [event(1 + block * 20 + i, time)] })
+            }
+            ingest_group(mut db, s, batches, Vec.filled<u64>(20, 1))?
+        }
+        let q = ActorQuery { start_ms: 303, end_ms: 309 }
+        let before = actor_counts(mut db, s, q)?
+        assert before.blocks_skipped == 4 && before.groups[0].count == 6
+        assert compact(mut db, s, 1)?.through == 64
+        let root = microlytics.core.prefix(s)
+        assert !db.contains("${root}w/60")? && db.contains("${root}w/80")?
+        let after = actor_counts(mut db, s, q)?
+        assert after.blocks_skipped == 1 && after.groups == before.groups
+        q.at_sequence = .Some(67)
+        assert actor_counts(mut db, s, q)?.groups[0].count == 4
+        q.at_sequence = .None
+        q.start_ms = 0
+        q.end_ms = 1
+        assert actor_counts(mut db, s, q)?.groups[0].count == 21
+        let bad = kv.WriteBatch.new()
+        bad.put("${root}w/100", "bad")
+        db.write_batch(bad)?
+        assert try { actor_counts(mut db, s, q)?; false } catch { microlytics.core.Error.Corrupt => true, _ => ? }
+        let missing = kv.WriteBatch.new()
+        missing.delete("${root}w/100")
+        db.write_batch(missing)?
+        assert actor_counts(mut db, s, q)?.groups[0].count == 21
+    }
+}

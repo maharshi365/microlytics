@@ -4,15 +4,15 @@ priv struct Journey {
     seed: u64
     id: u64
     start: u64
-    events: microlytics.core.Batch
+    events: microlytics.product.Batch
     otlp: str
-    native: microlytics.core.LogRecord
+    native: microlytics.logs.LogRecord
     chunks: Vec<str>
     fingerprint: u64 = 0
 }
 
 priv fn native_payload(j: Journey) -> str {
-    std.json.encode(microlytics.core.LogBatch { logs: [j.native.clone()] })
+    std.json.encode(microlytics.logs.LogBatch { logs: [j.native.clone()] })
 }
 
 priv fn fingerprint(j: Journey) -> u64 {
@@ -33,12 +33,12 @@ priv fn journey(seed: u64, index: u64) -> Journey fails { std.json.Bad } {
     let purchased = hash % 3 != 0
     let outcome = if purchased { "order_confirmed" } else { "checkout_failed" }
     let names = ["product_viewed", "cart_added", "checkout_started", outcome.clone()]
-    let events: Vec<microlytics.core.Event> = []
+    let events: Vec<microlytics.product.Event> = []
     for i in 0..names.len() {
         let client_ms = 1704067200000 + std.hash.xxh64("client/$index/$i", seed) % 86400000
         let properties: std.json.Value = std.json.decode(
             "{\"product\":{\"sku\":\"$sku\",\"price_cents\":$price,\"currency\":\"USD\"},\"mobile\":$mobile,\"step\":$i,\"channel\":\"search\",\"received_ms\":$client_ms}")?
-        events.push(microlytics.core.Event { id: id * 4 + i, actor: id, session: id,
+        events.push(microlytics.product.Event { id: id * 4 + i, actor: id, session: id,
             occurred_ms: start + i * 3000, name: names[i].clone(), properties: move properties })
     }
     let span = "${1000000000000000 + id}"
@@ -48,12 +48,12 @@ priv fn journey(seed: u64, index: u64) -> Journey fails { std.json.Bad } {
     let status: u64 = if purchased { 201 } else { 504 }
     let attributes: std.json.Value = std.json.decode(
         "{\"http.request.method\":\"POST\",\"http.response.status_code\":$status,\"duration_ms\":$duration,\"product.sku\":\"$sku\",\"amount_cents\":$price}")?
-    let native = microlytics.core.LogRecord { occurred_ms: start + 9000, service: "checkout",
+    let native = microlytics.logs.LogRecord { occurred_ms: start + 9000, service: "checkout",
         severity: if purchased { 9 } else { 17 }, severity_text: if purchased { "INFO" } else { "ERROR" },
         body: .Str("POST /orders $outcome status=$status duration_ms=$duration"), session: .Some(id),
         trace_id: trace, span_id: "${3000000000000000 + id}", attributes: move attributes }
     let chunks = microlytics.lab.fixtures.recording(seed, id, start, sku, outcome)
-    let j = Journey { seed, id, start, events: microlytics.core.Batch { events: move events },
+    let j = Journey { seed, id, start, events: microlytics.product.Batch { events: move events },
         otlp, native: move native, chunks: move chunks }
     j.fingerprint = fingerprint(j)
     move j
@@ -118,7 +118,7 @@ priv fn upload(c: Client, j: Journey) -> Option<u64>
     original
 }
 
-priv fn logs_match(j: Journey, result: microlytics.core.LogResult) -> bool {
+priv fn logs_match(j: Journey, result: microlytics.logs.LogResult) -> bool {
     if result.matched != 2 || result.logs.len() != 2 { return false }
     let .Ok(expected) = try microlytics.otlp.decode_otlp(j.otlp, 0) else { return false }
     if expected.logs.len() != 1 { return false }
@@ -132,7 +132,7 @@ priv fn logs_match(j: Journey, result: microlytics.core.LogResult) -> bool {
     catalog && checkout
 }
 
-priv fn event_matches(item: microlytics.core.Item, expected: microlytics.core.Event, original: Option<u64>) -> bool {
+priv fn event_matches(item: microlytics.product.Item, expected: microlytics.product.Event, original: Option<u64>) -> bool {
     if item.event != expected { return false }
     let .Ok(client) = try expected.properties.get("received_ms") else { return false }
     let .Some(client_ms) = client.as_u64() else { return false }
@@ -149,11 +149,11 @@ priv fn verify_session(c: Client, j: Journey, original: Option<u64>)
     let filter = "\"start_ms\":${j.start},\"end_ms\":${j.start + 10000},\"session\":$id"
     let counts = request(c, j, "query", .Post, "/v1/query", "{$filter}", "")?
     let n = j.events.events.len()
-    if std.json.decode<microlytics.core.Counts>(counts)?.events != n {
+    if std.json.decode<microlytics.product.Counts>(counts)?.events != n {
         fail std.sys.io(.Invalid, "event count mismatch")
     }
     let page = request(c, j, "timeline", .Post, "/v1/timeline", "{\"session\":$id}", "")?
-    let timeline = std.json.decode<microlytics.core.Timeline>(page)?
+    let timeline = std.json.decode<microlytics.product.Timeline>(page)?
     if timeline.more || timeline.events.len() != n || timeline.session.events != n ||
         timeline.session.session != id || timeline.session.chunks != j.chunks.len() || timeline.session.erased {
         fail std.sys.io(.Invalid, "session mismatch")
@@ -164,7 +164,7 @@ priv fn verify_session(c: Client, j: Journey, original: Option<u64>)
         }
     }
     let logs = request(c, j, "logs_query", .Post, "/v1/logs/query", "{$filter,\"limit\":10}", "")?
-    if !logs_match(j, std.json.decode<microlytics.core.LogResult>(logs)?) {
+    if !logs_match(j, std.json.decode<microlytics.logs.LogResult>(logs)?) {
         fail std.sys.io(.Invalid, "log mismatch")
     }
     let bytes: u64 = 0

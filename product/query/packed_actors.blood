@@ -1,0 +1,152 @@
+namespace microlytics.product
+
+priv fn packed_actor_column_end(data: [u8], pos: u64) -> u64 fails { microlytics.core.Error } {
+    let end = dense_stream_end(data, pos)?
+    let width = data[pos + 2].to_u64()
+    if width == 64 {
+        if end != pos + 3 + 500 * 8 { fail .Corrupt }
+    } else {
+        if width > 56 || end != pos + 11 + (500 * width + 7) / 8 { fail .Corrupt }
+        if width % 2 != 0 && data[end - 1] & 240 != 0 { fail .Corrupt }
+    }
+    end
+}
+
+priv fn packed_actor_run(mut state: ActorScan, filtered: bool, actor: u64, run: Multiplicity)
+    fails { microlytics.core.Error } {
+    if state.single is .Some(id) {
+        if actor == id {
+            state.hits.left += run.left
+            state.hits.right += run.right
+        }
+        return
+    }
+    let slot = if filtered {
+        if state.actor_mask & actor_bit(actor) == 0 { return }
+        let .Some(index) = state.counts.index_of_opt(actor) else { return }
+        index
+    } else {
+        let index = state.counts.ensure(actor, Multiplicity {})
+        if index >= MAX_ACTORS { fail .Limit }
+        index
+    }
+    state.counts.with_value_mut(slot) { mut hits =>
+        hits.left += run.left
+        hits.right += run.right
+    }
+}
+
+// Read up to 56 useful bits per word at any bit offset. The validated
+// session stream follows the actor column and supplies the final lookahead.
+priv fn narrow_actor_runs(mut state: ActorScan, dense: [u8], pos: u64,
+    filtered: bool, left: bool, right: bool) fails { microlytics.core.Error } {
+    let width = dense[pos].to_u64()
+    let base = std.bytes.load_u64_le(dense, pos + 1)
+    if base == 0 { fail .Corrupt }
+    if width == 0 {
+        return packed_actor_run(mut state, filtered, base, Multiplicity {
+            left: if left { 500 } else { 0 }, right: if right { 500 } else { 0 }
+        })?
+    }
+    let one: u64 = 1
+    let mask = (one << width) - 1
+    let lanes = 56 / width
+    let span = (one << (lanes * width)) - 1
+    let repeat = span / mask
+    let found_base = false
+    let i: u64 = 0
+    while i < 500 {
+        let start = i
+        let offset = i * width
+        let word = std.bytes.load_u64_le(dense, pos + 9 + offset / 8) >> (offset % 8)
+        let delta = word & mask
+        if delta == 0 { found_base = true }
+        if delta > std.u64.MAX - base { fail .Corrupt }
+        let pattern = repeat * delta
+        loop {
+            let diff = (word ^ pattern) & span
+            if diff != 0 {
+                i += std.num.min(500 - i, diff.trailing_zeros() / width)
+                break
+            }
+            i += std.num.min(500 - i, lanes)
+            if i == 500 { break }
+            let bit = i * width
+            word = std.bytes.load_u64_le(dense, pos + 9 + bit / 8) >> (bit % 8)
+        }
+        let count = (i - start).to_u32()
+        packed_actor_run(mut state, filtered, base + delta, Multiplicity {
+            left: if left { count } else { 0 }, right: if right { count } else { 0 }
+        })?
+    }
+    if !found_base { fail .Corrupt }
+}
+
+priv fn packed_actor_part(mut state: ActorScan, q: ActorQuery, data: [u8]) fails { microlytics.core.Error } {
+    if !packed_projection(data) || data.len() < 9 || data[8] != 2 { fail .Corrupt }
+    if q.full_scan {
+        let supplied = state.result.bytes_supplied
+        actor_part(mut state, q, unpack_projection(data)?)?
+        state.result.bytes_supplied = supplied + data.len()
+        return
+    }
+    let dense = data[8..data.len()]
+    let header = dense_header_size(dense)?
+    let a = packed_actor_column_end(dense, header)?
+    let s = packed_actor_column_end(dense, a)?
+    if packed_actor_column_end(dense, s)? != dense.len() { fail .Corrupt }
+    state.parts += 1
+    if state.parts > state.result.sequence { fail .Corrupt }
+    state.result.bytes_supplied += data.len()
+    let left = if q.name is .Some(name) { microlytics.core.same(dense[10..header], name) } else { true }
+    let right = if q.join_name is .Some(name) { microlytics.core.same(dense[10..header], name) } else { false }
+    if !left && !right { return }
+    let partial = q.start_ms != 0 || q.end_ms != std.u64.MAX
+    let width = dense[s + 2].to_u64()
+    if partial && width != 64 {
+        let base = std.bytes.load_u64_le(dense, s + 3)
+        if base == std.u64.MAX { fail .Corrupt }
+        if base >= q.end_ms { return }
+        // Compare deltas so the inclusive upper bound cannot overflow.
+        let mask: u64 = (1 << width) - 1
+        if base < q.start_ms && mask < q.start_ms - base { return }
+        partial = base < q.start_ms || mask >= q.end_ms - base
+    }
+    let times: Vec<u64> = []
+    if partial {
+        times = decode_times(dense[s + 2..dense.len()], 500)?
+        // Charge the block on exact range overlap, even for gaps between rows.
+        let below_end = width != 64
+        let above_start = false
+        for t in times {
+            if t < q.end_ms { below_end = true }
+            if t >= q.start_ms { above_start = true }
+            if below_end && above_start { break }
+        }
+        if !below_end || !above_start { return }
+    }
+    if state.result.scanned + 500 > 10000000 { fail .Limit }
+    state.result.scanned += 500
+    if !partial && dense[header + 2] <= 16 {
+        return narrow_actor_runs(mut state, dense, header + 2, q.actors.is_some(), left, right)?
+    }
+    let actors = decode_actors(dense[header + 2..a], 500)?
+    let start: u64 = 0
+    while start < 500 {
+        let actor = actors[start]
+        let end = start + 1
+        while end < 500 && actors[end] == actor { end += 1 }
+        let count = (end - start).to_u32()
+        if partial {
+            count = 0
+            for i in start..end {
+                if times[i] >= q.start_ms && times[i] < q.end_ms { count += 1 }
+            }
+        }
+        start = end
+        if count == 0 { continue }
+        packed_actor_run(mut state, q.actors.is_some(), actor, Multiplicity {
+            left: if left { count } else { 0 }, right: if right { count } else { 0 }
+        })?
+    }
+}

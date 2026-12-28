@@ -1,0 +1,209 @@
+namespace microlytics.product
+
+@derive(std.Json)
+pub struct Query {
+    pub start_ms: u64
+    pub end_ms: u64
+    pub name: Option<str> = .None
+    pub actor: Option<u64> = .None
+    pub session: Option<u64> = .None
+    pub bucket_ms: u64 = 0
+    pub distinct: bool = false
+    pub max_rows: u64 = 10000000
+    pub min_sequence: u64 = 0
+    pub at_sequence: Option<u64> = .None
+    pub full_scan: bool = false
+}
+
+@derive(std.Json)
+pub struct Counts {
+    pub sequence: u64
+    pub events: u64 = 0
+    pub users: Option<u64> = .None
+    pub sessions: Option<u64> = .None
+    pub buckets: Vec<u64> = []
+    pub scanned: u64 = 0
+    pub parts: u64 = 0
+    pub skipped: u64 = 0
+    // Logical part bytes supplied, not physical KV I/O.
+    pub bytes_supplied: u64 = 0
+    // Header, dictionary lengths, compared names and loaded column values.
+    pub bytes_examined: u64 = 0
+    // Rows passing name and time filters, excluding metadata-only counts.
+    pub prewhere_rows: u64 = 0
+    pub kv_payload_bytes: u64 = 0
+    // Returned optional block-bound values; excludes scalar store counters.
+    pub kv_index_bytes: u64 = 0
+    pub blocks_skipped: u64 = 0
+    pub blocks_loaded: u64 = 0
+}
+
+priv struct Accumulator {
+    counts: Counts
+    actors: Set<u64> = Set.new<u64>()
+    sessions: Set<u64> = Set.new<u64>()
+}
+
+
+priv fn consume(mut state: Accumulator, q: Query, data: [u8]) fails { microlytics.core.Error } {
+    if packed_projection(data) { return consume(mut state, q, unpack_projection(data)?)? }
+    state.counts.bytes_supplied += data.len()
+    if data.len() < 24 { fail .Corrupt }
+    state.counts.bytes_examined += 24
+    let lo = std.bytes.load_u64_le(data, 0)
+    let hi = std.bytes.load_u64_le(data, 8)
+    let n = std.bytes.load_u32_le(data, 16).to_u64()
+    let names = std.bytes.load_u32_le(data, 20).to_u64()
+    if n == 0 || n > 500 || names == 0 || names > n || lo > hi { fail .Corrupt }
+    state.counts.parts += 1
+    if !q.full_scan && (lo >= q.end_ms || hi < q.start_ms) {
+        state.counts.skipped += 1
+        return
+    }
+    let pos: u64 = 24
+    let code = names
+    for j in 0..names {
+        if pos >= data.len() { fail .Corrupt }
+        let len = data[pos].to_u64()
+        state.counts.bytes_examined += 1
+        pos += 1
+        if len == 0 || pos + len > data.len() { fail .Corrupt }
+        if q.name is .Some(name) {
+            state.counts.bytes_examined += len
+            if microlytics.core.same(data[pos..pos + len], name) { code = j }
+        }
+        pos += len
+    }
+    if data.len() != pos + n * 26 { fail .Corrupt }
+    if !q.full_scan && q.name.is_some() && code == names {
+        state.counts.skipped += 1
+        return
+    }
+    let all_times = lo >= q.start_ms && hi < q.end_ms
+    if !q.full_scan && all_times && !q.distinct && q.bucket_ms == 0 && q.actor.is_none() &&
+        q.session.is_none() && (q.name.is_none() || names == 1) {
+        state.counts.events += n
+        return
+    }
+    if state.counts.scanned + n > q.max_rows { fail .Limit }
+    state.counts.scanned += n
+    let times = pos + n * 2
+    let actors = times + n * 8
+    let sessions = actors + n * 8
+    let read_time = q.full_scan || !all_times
+    for i in 0..n {
+        if q.name.is_some() {
+            state.counts.bytes_examined += 2
+            if std.bytes.load_u16_le(data, pos + i * 2).to_u64() != code { continue }
+        }
+        let t: u64 = 0
+        if read_time {
+            state.counts.bytes_examined += 8
+            t = std.bytes.load_u64_le(data, times + i * 8)
+            if t < q.start_ms || t >= q.end_ms { continue }
+        }
+        state.counts.prewhere_rows += 1
+        let actor: u64 = 0
+        if q.actor is .Some(a) {
+            state.counts.bytes_examined += 8
+            actor = std.bytes.load_u64_le(data, actors + i * 8)
+            if a != actor { continue }
+        }
+        let session: u64 = 0
+        if q.session is .Some(s) {
+            state.counts.bytes_examined += 8
+            session = std.bytes.load_u64_le(data, sessions + i * 8)
+            if s != session { continue }
+        }
+        state.counts.events += 1
+        if q.bucket_ms > 0 {
+            if !read_time {
+                state.counts.bytes_examined += 8
+                t = std.bytes.load_u64_le(data, times + i * 8)
+            }
+            state.counts.buckets[(t - q.start_ms) / q.bucket_ms] += 1
+        }
+        if q.distinct {
+            if q.actor.is_none() {
+                state.counts.bytes_examined += 8
+                actor = std.bytes.load_u64_le(data, actors + i * 8)
+            }
+            if q.session.is_none() {
+                state.counts.bytes_examined += 8
+                session = std.bytes.load_u64_le(data, sessions + i * 8)
+            }
+            state.actors.insert(actor)
+            state.sessions.insert(session)
+            if state.actors.len() + state.sessions.len() > 1000000 { fail .Limit }
+        }
+    }
+}
+
+priv fn prepare(q: Query, available: u64) -> Accumulator fails { microlytics.core.Error } {
+    if q.start_ms >= q.end_ms || q.max_rows > 10000000 || q.max_rows == 0 { fail .Invalid }
+    let sequence = q.at_sequence ?? available
+    if sequence < q.min_sequence { if q.at_sequence.is_some() { fail .Invalid } else { fail .Behind } }
+    if sequence > available { fail .Behind }
+    if sequence > 6400000 { fail .Limit }
+    let state = Accumulator { counts: Counts { sequence } }
+    if q.bucket_ms != 0 {
+        let n = (q.end_ms - q.start_ms - 1) / q.bucket_ms + 1
+        if n > 4096 { fail .Limit }
+        state.counts.buckets = Vec.filled<u64>(n, 0)
+    }
+    state
+}
+
+priv fn finish(move state: Accumulator, q: Query) -> Counts fails { microlytics.core.Error } {
+    if state.counts.parts != state.counts.sequence { fail .Corrupt }
+    if q.distinct {
+        state.counts.users = .Some(state.actors.len())
+        state.counts.sessions = .Some(state.sessions.len())
+    }
+    move state.counts
+}
+
+pub fn query(mut db: kv.KvDb, scope: microlytics.core.Scope, q: Query) -> Counts
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    let root = microlytics.core.prefix(scope)
+    let current = microlytics.core.counter(mut db, "${root}sequence")?
+    let state = prepare(q, current)?
+    let sealed = microlytics.core.counter(mut db, "${root}sealed")?
+    if sealed > current || sealed % WIDTH != 0 { fail microlytics.core.Error.Corrupt }
+    let cut = state.counts.sequence
+    let packed = std.num.min(cut, sealed)
+    if packed / WIDTH + (cut - packed) > 100000 { fail .Limit }
+    let index: u64 = 0
+    while index < sealed && index < cut {
+        let take = std.num.min(WIDTH, cut - index)
+        if !q.full_scan {
+            if microlytics.storage.block_bounds(mut db, root, index + WIDTH)? is .Some(bounds) {
+                state.counts.kv_index_bytes += bounds.len()
+                if bounds.len() != 16 { fail microlytics.core.Error.Corrupt }
+                let lo = std.bytes.load_u64_le(bounds, 0)
+                let hi = std.bytes.load_u64_le(bounds, 8)
+                if lo > hi { fail microlytics.core.Error.Corrupt }
+                if lo >= q.end_ms || hi < q.start_ms {
+                    state.counts.blocks_skipped += 1
+                    state.counts.parts += take
+                    state.counts.skipped += take
+                    index += WIDTH
+                    continue
+                }
+            }
+        }
+        let block = load_block(mut db, root, index, sealed)?
+        state.counts.blocks_loaded += 1
+        state.counts.kv_payload_bytes += block.len()
+        for i in 0..take {
+            consume(mut state, q, part_at(block, i)?)?
+        }
+        index += WIDTH
+    }
+    let fault = microlytics.storage.visit_pending(mut db, root, packed, cut, current, microlytics.core.Error.Corrupt) { data =>
+        state.counts.kv_payload_bytes += data.len()
+        try consume(mut state, q, data)
+    }?
+    if fault is .Some(err) { fail err }
+    finish(move state, q)?
+}

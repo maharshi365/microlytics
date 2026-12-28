@@ -1,0 +1,86 @@
+namespace microlytics.product
+
+// The store lock pins the sequence while the index catches up. Stage the
+// entire suffix before changing counts so a failed read can be retried.
+priv fn actor_suffix(mut db: kv.KvDb, root: str, through: u64, current: u64, sealed: u64)
+    -> ActorResult needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    let state = ActorScan { result: ActorResult { sequence: current }, parts: through }
+    let q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX }
+    let i = through
+    while i < sealed {
+        let block = load_block(mut db, root, i, sealed)?
+        for j in (i % WIDTH)..WIDTH { actor_part(mut state, q, part_at(block, j)?)? }
+        i += WIDTH - i % WIDTH
+    }
+    for j in i..current {
+        let .Some(data) = db.get("${root}p/${j + 1}")? else { fail microlytics.core.Error.Corrupt }
+        actor_part(mut state, q, data)?
+    }
+    finish_actors(move state, false)?
+}
+
+pub fn live_actors(mut db: kv.KvDb, mut reader: ReadView, q: ActorQuery) -> ActorResult
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    if reader.actor_index.bypass || q.at_sequence.is_some() || q.full_scan || q.name.is_some() ||
+        q.join_name.is_some() || q.start_ms != 0 || q.end_ms != std.u64.MAX {
+        return actor_counts(mut db, reader.scope, q)?
+    }
+    let root = microlytics.core.prefix(reader.scope)
+    let current = microlytics.core.counter(mut db, "${root}sequence")?
+    if reader.actor_index.through > current { fail microlytics.core.Error.Corrupt }
+    let result = ActorResult { sequence: current }
+    if q.actors is .Some(ids) {
+        if ids.is_empty() { return move result }
+        if ids.len() > MAX_ACTORS { fail .Limit }
+    }
+    if reader.actor_index.through == 0 && current != 0 {
+        if db.get("${root}actor_totals")? is .Some(data) {
+            reader.actor_index = read_totals(data, current)?
+            result.bytes_supplied = data.len()
+        }
+    }
+    if reader.actor_index.projected_rows != 0 && reader.actor_index.through < current {
+        result.bytes_supplied += load_segments(mut db, root, current, mut reader.actor_index)?
+        if reader.actor_index.bypass { return actor_counts(mut db, reader.scope, q)? }
+    }
+    let through = reader.actor_index.through
+    if through < current {
+        let sealed = microlytics.core.counter(mut db, "${root}sealed")?
+        if sealed > current || sealed % WIDTH != 0 { fail microlytics.core.Error.Corrupt }
+        if sealed / WIDTH + (current - sealed) > 100000 { fail .Limit }
+        let all = ActorQuery { start_ms: 0, end_ms: std.u64.MAX }
+        let delta = try {
+            if through == 0 { actor_counts(mut db, reader.scope, all)? }
+            else { actor_suffix(mut db, root, through, current, sealed)? }
+        } catch {
+            microlytics.core.Error.Limit => {
+                if q.actors.is_none() { fail microlytics.core.Error.Limit }
+                reader.actor_index = ActorIndex { bypass: true }
+                return actor_counts(mut db, reader.scope, q)?
+            }
+            _ => ?
+        }
+        if reader.actor_index.rows - reader.actor_index.projected_rows + delta.scanned > 10000000 { fail .Limit }
+        for group in delta.groups {
+            let slot = reader.actor_index.counts.ensure(group.actor, 0)
+            if slot >= MAX_INDEX_ACTORS {
+                reader.actor_index = ActorIndex { bypass: true }
+                if through == 0 && q.actors.is_none() { return move delta }
+                return actor_counts(mut db, reader.scope, q)?
+            }
+            reader.actor_index.counts.with_value_mut(slot) { mut n => n += group.count }
+        }
+        reader.actor_index.rows += delta.scanned
+        reader.actor_index.through = current
+        if through == 0 && q.actors.is_none() { return move delta }
+        result.scanned = delta.scanned
+        result.bytes_supplied += delta.bytes_supplied
+    }
+    if q.actors is .Some(ids) { select_ids(reader.actor_index, ids, mut result) }
+    else {
+        result.groups.reserve(reader.actor_index.counts.len())
+        reader.actor_index.counts.for_each { actor, count => result.groups.push(ActorGroup { actor, count }) }
+        result.groups.sort_by_key { group => group.actor }
+    }
+    move result
+}

@@ -1,0 +1,146 @@
+namespace microlytics.product
+
+pub const MAX_OBJECT_BYTES: u64 = 6291456
+
+priv const WIDTH: u64 = microlytics.storage.BLOCK_WIDTH
+priv const MAX_BATCH_BYTES: u64 = 77524
+priv const MAX_LOCAL_BLOCK: u64 = WIDTH * (MAX_BATCH_BYTES + 4)
+priv const MAX_LOCAL_ROWS: u64 = WIDTH * 500
+
+@derive(Copy, std.Json)
+pub struct Compaction {
+    pub sequence: u64
+    pub through: u64
+    pub blocks: u64
+    pub bytes: u64
+    pub max_block_bytes: u64 = 0
+    pub elapsed_ns: u64 = 0
+}
+
+priv fn decode_compaction_part(move data: Vec<u8>) -> Option<microlytics.storage.BlockPart> {
+    if packed_projection(data) {
+        let .Ok(raw) = try unpack_projection(data) else { return .None }
+        data = move raw
+    }
+    let .Ok(_) = try projection_rows(data) else { return .None }
+    let lower = std.bytes.load_u64_le(data, 0)
+    let upper = std.bytes.load_u64_le(data, 8)
+    .Some(microlytics.storage.BlockPart { payload: move data, lower, upper })
+}
+
+pub fn compact(mut db: kv.KvDb, scope: microlytics.core.Scope, limit: u64) -> Compaction
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    let start = std.perf.now_ns()
+    let stats = microlytics.storage.compact(mut db, microlytics.core.prefix(scope), limit, MAX_LOCAL_BLOCK, decode_compaction_part) catch {
+        microlytics.storage.Error.Limit => fail microlytics.core.Error.Limit
+        microlytics.storage.Error.Corrupt => fail microlytics.core.Error.Corrupt
+        microlytics.storage.Error.Invalid => fail microlytics.core.Error.Invalid
+        _ => ?
+    }
+    Compaction {
+        sequence: stats.sequence, through: stats.through, blocks: stats.blocks, bytes: stats.bytes,
+        max_block_bytes: stats.max_block_bytes, elapsed_ns: std.perf.now_ns() - start
+    }
+}
+
+@derive(std.Json)
+pub struct Progress {
+    pub sequence: u64
+    pub sealed_batches: u64
+    pub pending_batches: u64
+    pub eligible_blocks: u64
+    pub sealed_rows: u64 = 0
+    pub pending_rows: u64 = 0
+    pub sealed_payload_bytes: u64 = 0
+    pub pending_payload_bytes: u64 = 0
+    pub largest_block_bytes: u64 = 0
+    pub batch_percent: f64 = 0.0
+    pub row_percent: f64 = 0.0
+    pub byte_percent: f64 = 0.0
+    pub max_block_bytes: u64 = MAX_LOCAL_BLOCK
+    pub max_block_rows: u64 = MAX_LOCAL_ROWS
+    pub max_object_bytes: u64 = MAX_OBJECT_BYTES
+}
+
+priv fn percent(done: u64, all: u64) -> f64 {
+    if all == 0 { 0.0 } else { 100.0 * done.to_f64() / all.to_f64() }
+}
+
+priv fn projection_rows(data: [u8]) -> u64 fails { microlytics.core.Error } {
+    if data.len() < 24 || data.len() > MAX_BATCH_BYTES { fail .Corrupt }
+    let rows = std.bytes.load_u32_le(data, 16).to_u64()
+    let names = std.bytes.load_u32_le(data, 20).to_u64()
+    if rows == 0 || rows > 500 || names == 0 || names > rows ||
+        std.bytes.load_u64_le(data, 0) > std.bytes.load_u64_le(data, 8) { fail .Corrupt }
+    let pos: u64 = 24
+    for i in 0..names {
+        if pos >= data.len() { fail .Corrupt }
+        let len = data[pos].to_u64()
+        if len == 0 || len > 128 || pos + 1 + len > data.len() { fail .Corrupt }
+        pos += 1 + len
+    }
+    if data.len() != pos + rows * 26 { fail .Corrupt }
+    rows
+}
+
+// Explicit diagnostic scan. Compare logical bytes so the offset directory
+// cannot inflate progress. Never run this on the ingest path.
+pub fn progress(mut db: kv.KvDb, scope: microlytics.core.Scope) -> Progress
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    let root = microlytics.core.prefix(scope)
+    let position = microlytics.storage.block_position(mut db, root) catch {
+        microlytics.storage.Error.Corrupt => fail microlytics.core.Error.Corrupt
+        microlytics.storage.Error.Invalid => fail microlytics.core.Error.Invalid
+        microlytics.storage.Error.Limit => fail microlytics.core.Error.Limit
+        _ => ?
+    }
+    let sequence = position.sequence
+    let sealed = position.through
+    let pending = sequence - sealed
+    if sealed / WIDTH + pending > 100000 { fail .Limit }
+    let p = Progress { sequence, sealed_batches: sealed, pending_batches: pending, eligible_blocks: pending / WIDTH }
+    let i: u64 = 0
+    while i < sequence {
+        let block = load_block(mut db, root, i, sealed)?
+        if i < sealed {
+            p.largest_block_bytes = std.num.max(p.largest_block_bytes, block.len())
+            for j in 0..WIDTH {
+                let part = part_at(block, j)?
+                p.sealed_rows += projection_rows(part)?
+                p.sealed_payload_bytes += part.len()
+            }
+            i += WIDTH
+        } else {
+            p.pending_rows += projection_rows(block)?
+            p.pending_payload_bytes += block.len()
+            i += 1
+        }
+    }
+    p.batch_percent = percent(sealed, sequence)
+    p.row_percent = percent(p.sealed_rows, p.sealed_rows + p.pending_rows)
+    p.byte_percent = percent(p.sealed_payload_bytes, p.sealed_payload_bytes + p.pending_payload_bytes)
+    p
+}
+
+priv fn part_offset(block: [u8], i: u64) -> u64 {
+    microlytics.storage.part_offset(block, i)
+}
+
+pub fn part_at(block: [u8], i: u64) -> [u8] from { block } fails { microlytics.core.Error } {
+    if block.len() > MAX_LOCAL_BLOCK { fail .Corrupt }
+    let part = microlytics.storage.part_at(block, i) catch { _ => fail microlytics.core.Error.Corrupt }
+    if part.len() < 24 || part.len() > MAX_BATCH_BYTES { fail .Corrupt }
+    part
+}
+
+priv fn load_block(mut db: kv.KvDb, root: str, index: u64, sealed: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    let bytes = microlytics.storage.load_block(mut db, root, index, sealed) catch {
+        microlytics.storage.Error.Corrupt => fail microlytics.core.Error.Corrupt
+        microlytics.storage.Error.Invalid => fail microlytics.core.Error.Invalid
+        microlytics.storage.Error.Limit => fail microlytics.core.Error.Limit
+        _ => ?
+    }
+    if index >= sealed && packed_projection(bytes) { return unpack_projection(bytes)? }
+    move bytes
+}

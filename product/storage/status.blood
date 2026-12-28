@@ -1,0 +1,25 @@
+namespace microlytics.product
+
+@derive(std.Json)
+pub struct LocalStatus {
+    pub durability: str
+    pub sequence: u64
+    pub sealed_batches: u64
+    pub pending_batches: u64
+    pub log_sequence: u64
+    pub recording_revision: u64
+}
+
+pub fn status(mut db: kv.KvDb, s: microlytics.core.Scope) -> LocalStatus
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    let root = microlytics.core.prefix(s)
+    let sequence = microlytics.core.counter(mut db, "${root}sequence")?
+    let sealed = microlytics.core.counter(mut db, "${root}sealed")?
+    if sealed > sequence || sealed % WIDTH != 0 { fail microlytics.core.Error.Corrupt }
+    LocalStatus {
+        durability: "local_wal",
+        sequence, sealed_batches: sealed, pending_batches: sequence - sealed,
+        log_sequence: microlytics.core.counter(mut db, "${root}l/sequence")?,
+        recording_revision: recording_revision(mut db, s)?
+    }
+}

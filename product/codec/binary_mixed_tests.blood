@@ -1,0 +1,40 @@
+namespace microlytics.product
+
+test "binary writes coexist with unchanged JSON IDs across reopen and policy changes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mixed-records")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = microlytics.core.Scope { project: 4, environment: 5 }
+        let root = microlytics.core.prefix(s)
+        let old = event(1, 100)
+        let next = event(2, 50)
+        next.properties = std.json.decode<std.json.Value>(r#"{"price":1.00,"nested":[null,"雪",true]}"#)?
+        {
+            let db = kv.KvDb.open(dir.path())?
+            defer kv.KvDb.close(move db)?
+            ingest(mut db, s, Batch { events: [old.clone()] }, 100)?
+            binary_writes(mut db, s, true)?
+            let got = ingest(mut db, s, Batch { events: [old.clone(), next.clone()] }, 102)?
+            assert got.accepted == 1 && got.duplicates == 1
+            assert db.get("${root}e/1")? == .Some(std.bytes.of_str(std.json.encode(old)))
+            let saved = db.get("${root}e/2")?.unwrap_or([])
+            assert !saved.is_empty() && saved[0] == 255
+            assert db.get("${root}s/9")?.unwrap_or([]).len() == 60
+            assert !binary_enabled(mut db, microlytics.core.prefix(microlytics.core.Scope { project: 4, environment: 6 }))?
+        }
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        binary_writes(mut db, s, false)?
+        let retry = ingest(mut db, s, Batch { events: [next.clone(), old.clone()] }, 200)?
+        assert retry.duplicates == 2 && retry.sequence == 2
+        let changed = next.clone()
+        changed.properties = std.json.decode<std.json.Value>(r#"{"price":1,"nested":[null,"雪",true]}"#)?
+        assert try { ingest(mut db, s, Batch { events: [event(3, 90), move changed] }, 300)?; false }
+            catch { microlytics.core.Error.Conflict => true, _ => ? }
+        let page = timeline(mut db, s, Page { session: 9, expected_events: .Some(2) })?
+        assert page.events.len() == 2 && page.events[0].event == next && page.events[1].event == old
+        assert page.events[0].microlytics.received_ms == 102
+        assert ingest(mut db, s, Batch { events: [event(3, 90)] }, 301)?.accepted == 1
+        assert session(mut db, s, 9)?.events == 3
+    }
+}

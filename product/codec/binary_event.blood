@@ -1,0 +1,148 @@
+namespace microlytics.product
+
+// V1: FF 01, four little-endian u64 fields, byte-sized name length, name,
+// then one value. Property lengths and member counts are little-endian u16.
+priv const PROPERTY_LIMIT: u64 = 16384
+priv const PROPERTY_DEPTH: u64 = 32
+
+priv fn put_property_text(mut out: std.bytes.Bytes, text: str) fails { microlytics.core.Error } {
+    if text.len() > PROPERTY_LIMIT { fail .Limit }
+    out.push_u16_le(text.len().to_u16())
+    out.push_str(text)
+}
+
+priv fn put_property(mut out: std.bytes.Bytes, v: std.json.Value, depth: u64) fails { microlytics.core.Error } {
+    if depth > PROPERTY_DEPTH || out.len() > PROPERTY_LIMIT + 35 + 128 { fail .Limit }
+    match v {
+        .Null => out.push_byte(0)
+        .Bool(value) => out.push_byte(if value { 2 } else { 1 })
+        .Number(n) => {
+            out.push_byte(3)
+            put_property_text(mut out, n.text)?
+        }
+        .Str(text) => {
+            out.push_byte(4)
+            put_property_text(mut out, text)?
+        }
+        .List(items) => {
+            if items.len() > PROPERTY_LIMIT { fail .Limit }
+            out.push_byte(5)
+            out.push_u16_le(items.len().to_u16())
+            for i in 0..items.len() { put_property(mut out, items[i], depth + 1)? }
+        }
+        .Object { keys, values } => {
+            if keys.len() > PROPERTY_LIMIT { fail .Limit }
+            out.push_byte(6)
+            out.push_u16_le(keys.len().to_u16())
+            for i in 0..keys.len() {
+                put_property_text(mut out, keys[i])?
+                put_property(mut out, values[i], depth + 1)?
+            }
+        }
+    }
+}
+
+priv fn encode_event_record(e: Event) -> Vec<u8> fails { microlytics.core.Error } {
+    if e.name.is_empty() || e.name.len() > 128 { fail .Invalid }
+    let out = std.bytes.Bytes.with_capacity(36 + e.name.len())
+    out.push_byte(255)
+    out.push_byte(1)
+    out.push_u64_le(e.id)
+    out.push_u64_le(e.actor)
+    out.push_u64_le(e.session)
+    out.push_u64_le(e.occurred_ms)
+    out.push_byte(e.name.len().to_u8())
+    out.push_str(e.name)
+    let start = out.len()
+    if (try put_property(mut out, e.properties, 0)).is_err() || out.len() - start > PROPERTY_LIMIT {
+        // Keep accepted JSON even when the tagged tree is too deep or expands.
+        let raw = std.json.encode(e.properties)
+        if raw.len() > PROPERTY_LIMIT { fail .Limit }
+        let fallback = std.bytes.Bytes.with_capacity(start + 1 + raw.len())
+        fallback.push_bytes(out.view_of()[0..start])
+        fallback.push_byte(7)
+        fallback.push_str(raw)
+        return std.bytes.Bytes.into_vec(move fallback)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn property_length(data: [u8], mut pos: u64) -> u64 fails { microlytics.core.Error } {
+    if data.len() - pos < 2 { fail .Corrupt }
+    let size = std.bytes.load_u16_le(data, pos).to_u64()
+    pos += 2
+    if size > data.len() - pos { fail .Corrupt }
+    size
+}
+
+priv fn property_text(data: [u8], mut pos: u64) -> str fails { microlytics.core.Error } {
+    let size = property_length(data, mut pos)?
+    let start = pos
+    pos += size
+    let .Ok(text) = try std.text.from_utf8_slice(data[start..pos]) else { fail .Corrupt }
+    text
+}
+
+priv fn read_property(data: [u8], mut pos: u64, depth: u64) -> std.json.Value fails { microlytics.core.Error } {
+    if depth > PROPERTY_DEPTH || pos >= data.len() { fail .Corrupt }
+    let tag = data[pos]
+    pos += 1
+    match tag {
+        0 => .Null
+        1 => .Bool(false)
+        2 => .Bool(true)
+        3 => {
+            let text = property_text(data, mut pos)?
+            let .Ok(n) = try std.json.decode<std.json.Number>(text) else { fail .Corrupt }
+            if n.text != text { fail .Corrupt }
+            .Number(n)
+        }
+        4 => .Str(property_text(data, mut pos)?)
+        5 => {
+            let count = property_length(data, mut pos)?
+            let items = std.buf.new<std.json.Value>()
+            for i in 0..count { items.push(read_property(data, mut pos, depth + 1)?) }
+            .List(items)
+        }
+        6 => {
+            let count = property_length(data, mut pos)?
+            if count > (data.len() - pos) / 3 { fail .Corrupt }
+            let keys = std.buf.new<str>()
+            let values = std.buf.new<std.json.Value>()
+            for i in 0..count {
+                keys.push(property_text(data, mut pos)?)
+                values.push(read_property(data, mut pos, depth + 1)?)
+            }
+            .Object { keys: move keys, values: move values }
+        }
+        _ => fail .Corrupt
+    }
+}
+
+priv fn decode_event_record(data: [u8]) -> Event fails { microlytics.core.Error } {
+    if data.is_empty() { fail .Corrupt }
+    if data[0] != 255 {
+        if data.len() > 16384 || !std.bytes.is_valid_utf8(data) { fail .Corrupt }
+        let .Ok(e) = try std.json.decode_bytes<Event>(data) else { fail .Corrupt }
+        return e
+    }
+    if data.len() < 36 || data[1] != 1 { fail .Corrupt }
+    let size = data[34].to_u64()
+    let pos = 35 + size
+    if size == 0 || size > 128 || pos >= data.len() { fail .Corrupt }
+    let .Ok(name) = try std.text.from_utf8_slice(data[35..pos]) else { fail .Corrupt }
+    let properties = if data[pos] == 7 {
+        let raw = data[pos + 1..data.len()]
+        if raw.len() > PROPERTY_LIMIT || !std.bytes.is_valid_utf8(raw) { fail .Corrupt }
+        let .Ok(v) = try std.json.decode_bytes<std.json.Value>(raw) else { fail .Corrupt }
+        v
+    } else {
+        if data.len() - pos > PROPERTY_LIMIT { fail .Corrupt }
+        let v = read_property(data, mut pos, 0)?
+        if pos != data.len() { fail .Corrupt }
+        v
+    }
+    Event { id: std.bytes.load_u64_le(data, 2), actor: std.bytes.load_u64_le(data, 10),
+        session: std.bytes.load_u64_le(data, 18), occurred_ms: std.bytes.load_u64_le(data, 26),
+        name: move name, properties: move properties }
+}

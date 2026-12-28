@@ -16,7 +16,7 @@ priv fn close_store(move store: std.sync.Mutex<kv.KvDb>) needs { std.sys.Fs } fa
     kv.KvDb.close(std.sync.Mutex.into_inner(move store))?
 }
 
-priv fn close_cache(move cache: std.sync.Mutex<microlytics.core.ReadView>) {
+priv fn close_cache(move cache: std.sync.Mutex<microlytics.product.ReadView>) {
     let _ = std.sync.Mutex.into_inner(move cache)
 }
 
@@ -27,7 +27,7 @@ test "only GET healthz is anonymous and exposes only local health" {
         let scope = microlytics.core.Scope { project: 1, environment: 1 }
         let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
         defer close_store(move store)?
-        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        let cache = std.sync.Mutex.new(microlytics.product.reader_for(scope))
         defer close_cache(move cache)
         let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus { enabled: true, last_error: "Transport" })
         defer microlytics.maintenance.drop_backup(move backup)
@@ -60,7 +60,7 @@ test "poisoned WAL makes health and authenticated data unavailable even with rea
         let scope = microlytics.core.Scope { project: 1, environment: 1 }
         let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
         defer close_store(move store)?
-        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        let cache = std.sync.Mutex.new(microlytics.product.reader_for(scope))
         defer close_cache(move cache)
         let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus {})
         defer microlytics.maintenance.drop_backup(move backup)
@@ -119,7 +119,7 @@ test "event ingestion rejects spoofed metadata and duplicate fields before stori
         let scope = microlytics.core.Scope { project: 1, environment: 1 }
         let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
         defer close_store(move store)?
-        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        let cache = std.sync.Mutex.new(microlytics.product.reader_for(scope))
         defer close_cache(move cache)
         let token = "admin-01234567890123456789"
         let auth = "Authorization: Bearer $token\r\n"
@@ -162,7 +162,7 @@ test "bulk events commit atomically and return ordered receipts to writers" {
         let scope = microlytics.core.Scope { project: 1, environment: 1 }
         let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
         defer close_store(move store)?
-        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        let cache = std.sync.Mutex.new(microlytics.product.reader_for(scope))
         defer close_cache(move cache)
         let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus {})
         defer microlytics.maintenance.drop_backup(move backup)
@@ -214,7 +214,7 @@ test "native events require a writer and an uncompressed binary body within the 
         let scope = microlytics.core.Scope { project: 1, environment: 1 }
         let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
         defer close_store(move store)?
-        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        let cache = std.sync.Mutex.new(microlytics.product.reader_for(scope))
         defer close_cache(move cache)
         let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus {})
         defer microlytics.maintenance.drop_backup(move backup)
@@ -252,7 +252,7 @@ test "native events require a writer and an uncompressed binary body within the 
             assert receipts.len() == 2
             assert receipts[0].sequence == 1 && receipts[0].accepted == 500
             assert receipts[1].sequence == 2 && receipts[1].accepted == 1
-            let last = microlytics.core.EventColumns {
+            let last = microlytics.product.EventColumns {
                 ids: [501], sessions: [3], actors: [2], occurred_ms: [4], name: "click"
             }
             let retry = send(router, "POST /v1/events/columns", auth, std.json.encode(last))?
@@ -270,7 +270,7 @@ test "event columns validate before commit and share event IDs with ordinary wri
         let scope = microlytics.core.Scope { project: 1, environment: 1 }
         let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
         defer close_store(move store)?
-        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        let cache = std.sync.Mutex.new(microlytics.product.reader_for(scope))
         defer close_cache(move cache)
         let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus {})
         defer microlytics.maintenance.drop_backup(move backup)
@@ -297,7 +297,7 @@ test "event columns validate before commit and share event IDs with ordinary wri
             assert send(router, "POST /v1/events", auth, ordinary)?.status == 200
             let ids = Vec.with_capacity<u64>(501)
             for i in 1..=501 { ids.push(i) }
-            let columns = microlytics.core.EventColumns {
+            let columns = microlytics.product.EventColumns {
                 ids, sessions: Vec.filled<u64>(501, 3), actors: Vec.filled<u64>(501, 2),
                 occurred_ms: Vec.filled<u64>(501, 4), name: "click"
             }
@@ -326,12 +326,12 @@ test "event columns validate before commit and share event IDs with ordinary wri
     }
 }
 
-priv fn sql_result(router: http.Router, auth: str, query: str) -> microlytics.core.ActorResult
+priv fn sql_result(router: http.Router, auth: str, query: str) -> microlytics.product.ActorResult
     needs { http.App } fails { microlytics.core.Error, std.json.Bad } {
     let response = send(router, "POST /v1/sql", auth, query)?
     assert response.status == 200
     let .Text(body) = response.body else { fail microlytics.core.Error.Invalid }
-    std.json.decode<microlytics.core.ActorResult>(body)?
+    std.json.decode<microlytics.product.ActorResult>(body)?
 }
 
 test "admin SQL filters and joins ingested events by actor" {
@@ -341,7 +341,7 @@ test "admin SQL filters and joins ingested events by actor" {
         let scope = microlytics.core.Scope { project: 1, environment: 1 }
         let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
         defer close_store(move store)?
-        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        let cache = std.sync.Mutex.new(microlytics.product.reader_for(scope))
         defer close_cache(move cache)
         let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus {})
         defer microlytics.maintenance.drop_backup(move backup)
@@ -357,12 +357,12 @@ test "admin SQL filters and joins ingested events by actor" {
                 "{\"sql\":\"$sql\",\"sql\":\"$sql\"}", "{\"sql\":\"DELETE FROM events\"}"] {
                 assert send(router, path, auth, bad)?.status == 400
             }
-            let events = microlytics.core.Batch { events: [
-                microlytics.core.Event { id: 1, actor: 1, session: 1, occurred_ms: 1, name: "view" },
-                microlytics.core.Event { id: 2, actor: 1, session: 1, occurred_ms: 2, name: "view" },
-                microlytics.core.Event { id: 3, actor: 1, session: 1, occurred_ms: 3, name: "purchase" },
-                microlytics.core.Event { id: 4, actor: 2, session: 2, occurred_ms: 4, name: "view" },
-                microlytics.core.Event { id: 5, actor: 3, session: 3, occurred_ms: 5, name: "purchase" }
+            let events = microlytics.product.Batch { events: [
+                microlytics.product.Event { id: 1, actor: 1, session: 1, occurred_ms: 1, name: "view" },
+                microlytics.product.Event { id: 2, actor: 1, session: 1, occurred_ms: 2, name: "view" },
+                microlytics.product.Event { id: 3, actor: 1, session: 1, occurred_ms: 3, name: "purchase" },
+                microlytics.product.Event { id: 4, actor: 2, session: 2, occurred_ms: 4, name: "view" },
+                microlytics.product.Event { id: 5, actor: 3, session: 3, occurred_ms: 5, name: "purchase" }
             ] }
             assert send(router, "POST /v1/events", auth, std.json.encode(events))?.status == 200
             let result = sql_result(router, auth, query)?
@@ -379,8 +379,8 @@ test "admin SQL filters and joins ingested events by actor" {
             let pairs = sql_result(router, auth, "{\"sql\":\"$join\"}")?
             assert pairs.sequence == 1 && pairs.groups.len() == 1
             assert pairs.groups[0].actor == 1 && pairs.groups[0].count == 2
-            let next = microlytics.core.Event { id: 6, actor: 2, session: 2, occurred_ms: 6, name: "purchase" }
-            let data = std.json.encode(microlytics.core.Batch { events: [next] })
+            let next = microlytics.product.Event { id: 6, actor: 2, session: 2, occurred_ms: 6, name: "purchase" }
+            let data = std.json.encode(microlytics.product.Batch { events: [next] })
             assert send(router, "POST /v1/events", auth, data)?.status == 200
             let delta = sql_result(router, auth, all)?
             assert delta.sequence == 2 && delta.scanned == 1 && delta.groups[1].count == 2
@@ -402,7 +402,7 @@ test "write token can ingest and upload but cannot read, erase or compact" {
         let scope = microlytics.core.Scope { project: 1, environment: 1 }
         let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
         defer close_store(move store)?
-        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        let cache = std.sync.Mutex.new(microlytics.product.reader_for(scope))
         defer close_cache(move cache)
         let admin = "admin-01234567890123456789"
         let writer = "write-01234567890123456789"
@@ -415,8 +415,8 @@ test "write token can ingest and upload but cannot read, erase or compact" {
             assert send(router, "GET /v1/status", "", "")?.status == 401
             assert send(router, "POST /v1/events", "", "{}")?.status == 401
             assert send(router, "GET /v1/scope", "Authorization: Bearer invalid\r\n", "")?.status == 401
-            let event = microlytics.core.Event { id: 1, actor: 2, session: 3, occurred_ms: 4, name: "click" }
-            let data = std.json.encode(microlytics.core.Batch { events: [event] })
+            let event = microlytics.product.Event { id: 1, actor: 2, session: 3, occurred_ms: 4, name: "click" }
+            let data = std.json.encode(microlytics.product.Batch { events: [event] })
             assert send(router, "POST /v1/events", write, data)?.status == 200
             let upload = send(router, "PUT /v1/recordings/3/0", write, "chunk")?
             assert upload.status == 200
@@ -430,7 +430,7 @@ test "write token can ingest and upload but cannot read, erase or compact" {
             assert read.status == 200 && read.body is .Bytes(bytes) && bytes == std.bytes.of_str("chunk")
             let state = send(router, "PUT /v1/recordings/3/0", full, "chunk")?
             assert state.body is .Text(json) && json.contains("recording_bytes")
-            let logs = std.json.encode(microlytics.core.LogBatch { logs: [microlytics.core.LogRecord { occurred_ms: 5 }] })
+            let logs = std.json.encode(microlytics.logs.LogBatch { logs: [microlytics.logs.LogRecord { occurred_ms: 5 }] })
             assert send(router, "POST /v1/logs/batch", write, logs)?.status == 200
             let report = send(router, "GET /v1/status", full, "")?
             assert report.status == 200
@@ -449,10 +449,10 @@ test "write token can ingest and upload but cannot read, erase or compact" {
                 let result = send(router, "POST /v1/logs", keyed, export)?
                 assert result.status == 200 && result.body is .Text(acknowledged) && acknowledged == "{}"
             }
-            let query = std.json.encode(microlytics.core.LogQuery { start_ms: 0, end_ms: 1 })
+            let query = std.json.encode(microlytics.logs.LogQuery { start_ms: 0, end_ms: 1 })
             let response = send(router, "POST /v1/logs/query", full, query)?
             let .Text(answer) = response.body else { fail microlytics.core.Error.Invalid }
-            assert std.json.decode<microlytics.core.LogResult>(answer)?.matched == 1
+            assert std.json.decode<microlytics.logs.LogResult>(answer)?.matched == 1
             let bad = send(router, "POST /v1/logs", write, "{}")?
             assert bad.status == 415 && bad.body is .Text(error) && error.contains("message")
             assert send(router, "POST /v1/logs", "${otlp}Content-Encoding: gzip\r\n", "{}")?.status == 415
@@ -472,7 +472,7 @@ test "writer role denies admin analytics and keeps ingestion and maintenance gra
         let scope = microlytics.core.Scope { project: 1, environment: 1 }
         let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
         defer close_store(move store)?
-        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        let cache = std.sync.Mutex.new(microlytics.product.reader_for(scope))
         defer close_cache(move cache)
         let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus {})
         defer microlytics.maintenance.drop_backup(move backup)
@@ -483,11 +483,11 @@ test "writer role denies admin analytics and keeps ingestion and maintenance gra
         provide { Api(store, cache, scope, move admin, .Some(move writer), true, backup, "deploy-1", true, false, false) } {
             let router = http.compile_app()?
             assert send(router, "GET /healthz", "", "")?.status == 200
-            let event = microlytics.core.Event { id: 1, actor: 2, session: 3, occurred_ms: 4, name: "click" }
-            let data = std.json.encode(microlytics.core.Batch { events: [event] })
+            let event = microlytics.product.Event { id: 1, actor: 2, session: 3, occurred_ms: 4, name: "click" }
+            let data = std.json.encode(microlytics.product.Batch { events: [event] })
             assert send(router, "POST /v1/events", write, data)?.status == 200
             assert send(router, "PUT /v1/recordings/3/0", write, "chunk")?.status == 200
-            let logs = std.json.encode(microlytics.core.LogBatch { logs: [microlytics.core.LogRecord { occurred_ms: 5 }] })
+            let logs = std.json.encode(microlytics.logs.LogBatch { logs: [microlytics.logs.LogRecord { occurred_ms: 5 }] })
             assert send(router, "POST /v1/logs/batch", full, logs)?.status == 200
             assert send(router, "POST /v1/logs", "${write}Content-Type: application/json\r\n", "{}")?.status == 200
             for target in ["POST /v1/query", "POST /v1/sql", "POST /v1/timeline", "GET /v1/sessions/3",

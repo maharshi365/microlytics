@@ -1,0 +1,28 @@
+namespace microlytics.core
+
+@derive(Copy, Eq, std.Json)
+pub struct Scope { pub project: u64, pub environment: u64 }
+
+@derive(std.Json, Copy)
+pub struct Receipt {
+    pub sequence: u64
+    pub accepted: u64
+    pub duplicates: u64
+    pub received_ms: u64
+}
+
+@derive(Copy)
+pub enum Error { Invalid, Conflict, Missing, Limit, Corrupt, Disabled, Behind }
+
+pub fn prefix(s: Scope) -> str { "v1/${s.project}/${s.environment}/" }
+
+pub fn counter(mut db: kv.KvDb, key: str) -> u64 needs { std.sys.Fs } fails { kv.Error, Error } {
+    microlytics.storage.counter(mut db, key) catch {
+        microlytics.storage.Error.Corrupt => fail Error.Corrupt
+        microlytics.storage.Error.Invalid => fail Error.Invalid
+        microlytics.storage.Error.Limit => fail Error.Limit
+        _ => ?
+    }
+}
+
+pub fn same(a: [u8], b: [u8]) -> bool { a == b }

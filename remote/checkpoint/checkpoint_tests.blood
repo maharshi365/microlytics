@@ -66,31 +66,31 @@ test "full restore retains dense identity and timeline links after compaction" {
         defer kv.KvDb.close(move copy)?
         let s = microlytics.core.Scope { project: 93, environment: 2 }
         let b = test_bucket()
-        microlytics.core.binary_writes(mut source, s, true)?
+        microlytics.product.binary_writes(mut source, s, true)?
         for i in 0..64 {
-            let events = Vec.with_capacity<microlytics.core.Event>(500)
+            let events = Vec.with_capacity<microlytics.product.Event>(500)
             for j in 1..=500 {
-                events.push(microlytics.core.Event { id: i * 500 + j, actor: 9, session: i + 1,
+                events.push(microlytics.product.Event { id: i * 500 + j, actor: 9, session: i + 1,
                     occurred_ms: 501 - j, name: "open" })
             }
-            let receipts = microlytics.core.ingest_columns(mut source, s,
-                [microlytics.core.Batch { events }], 1000 + i)?
+            let receipts = microlytics.product.ingest_columns(mut source, s,
+                [microlytics.product.Batch { events }], 1000 + i)?
             assert receipts[0].accepted == 500
         }
-        assert microlytics.core.compact(mut source, s, 1)?.through == 64
+        assert microlytics.product.compact(mut source, s, 1)?.through == 64
         serve_reader(capture(mut source, s, b)?)?
         assert restore(mut copy, s, b)?.sequence == 64
-        let reader = microlytics.core.reader_for(s)
-        let q = microlytics.core.ActorQuery { start_ms: 0, end_ms: std.u64.MAX }
-        let grouped = microlytics.core.live_actors(mut copy, mut reader, q)?
+        let reader = microlytics.product.reader_for(s)
+        let q = microlytics.product.ActorQuery { start_ms: 0, end_ms: std.u64.MAX }
+        let grouped = microlytics.product.live_actors(mut copy, mut reader, q)?
         assert grouped.sequence == 64 && grouped.scanned == 0 &&
-            grouped.groups == [microlytics.core.ActorGroup { actor: 9, count: 32000 }]
+            grouped.groups == [microlytics.product.ActorGroup { actor: 9, count: 32000 }]
         let block = copy.get("${prefix(s)}d/31501")?.unwrap_or([])
         assert !block.is_empty() && block[0] == 2 && block.len() < 12000
-        let page = microlytics.core.timeline(mut copy, s, microlytics.core.Page { session: 64, limit: 1 })?
+        let page = microlytics.product.timeline(mut copy, s, microlytics.product.Page { session: 64, limit: 1 })?
         assert page.more && page.events[0].event.id == 32000 && page.events[0].microlytics.received_ms == 1063
-        let replay = microlytics.core.Batch { events: [page.events[0].event.clone()] }
-        let receipt = microlytics.core.ingest(mut copy, s, replay, 2000)?
+        let replay = microlytics.product.Batch { events: [page.events[0].event.clone()] }
+        let receipt = microlytics.product.ingest(mut copy, s, replay, 2000)?
         assert receipt.duplicates == 1 && receipt.accepted == 0 && receipt.sequence == 64
     }
 }
@@ -176,13 +176,13 @@ test "parts precede latest and unchanged restart verifies immutable objects afte
         {
             let db = kv.KvDb.open(dir.path())?
             defer kv.KvDb.close(move db)?
-            let row = microlytics.core.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
-            microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 13)?
-            microlytics.core.append_chunk(mut db, s, 9, 0, "recording")?
-            let logs = microlytics.core.LogBatch { logs: [
-                microlytics.core.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") },
+            let row = microlytics.product.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
+            microlytics.product.ingest(mut db, s, microlytics.product.Batch { events: [move row] }, 13)?
+            microlytics.product.append_chunk(mut db, s, 9, 0, "recording")?
+            let logs = microlytics.logs.LogBatch { logs: [
+                microlytics.logs.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") },
             ] }
-            microlytics.core.ingest_logs(mut db, s, logs, .Some("one"), 14)?
+            microlytics.logs.ingest_logs(mut db, s, logs, .Some("one"), 14)?
             let snapshot = capture(mut db, s, test_bucket())?
             generation = snapshot.generation.clone()
             provide { http.Client.Stub(.empty()) } {
@@ -288,15 +288,15 @@ test "reader refuses writer and rollback and atomically removes erased chunks af
         defer kv.KvDb.close(move copy)?
         let s = microlytics.core.Scope { project: 56, environment: 1 }
         let b = test_bucket()
-        let row = microlytics.core.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
-        microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 13)?
-        microlytics.core.append_chunk(mut db, s, 9, 0, "recording")?
+        let row = microlytics.product.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
+        microlytics.product.ingest(mut db, s, microlytics.product.Batch { events: [move row] }, 13)?
+        microlytics.product.append_chunk(mut db, s, 9, 0, "recording")?
         assert try { refresh_reader(mut db, s, b)?; false } catch { Remote.Occupied => true, _ => ? }
         let events = capture(mut db, s, b)?
-        let batch = microlytics.core.LogBatch { logs: [
-            microlytics.core.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") },
+        let batch = microlytics.logs.LogBatch { logs: [
+            microlytics.logs.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") },
         ] }
-        microlytics.core.ingest_logs(mut db, s, batch, .Some("one"), 14)?
+        microlytics.logs.ingest_logs(mut db, s, batch, .Some("one"), 14)?
         let original = capture(mut db, s, b)?
         serve_reader(original)?
         let first = refresh_reader(mut copy, s, b)?
@@ -312,20 +312,20 @@ test "reader refuses writer and rollback and atomically removes erased chunks af
         assert try { refresh_reader(mut copy, s, b)?; false } catch { Remote.Stale => true, _ => ? }
         serve_reader(events)?
         assert try { refresh_reader(mut copy, s, b)?; false } catch { Remote.Stale => true, _ => ? }
-        microlytics.core.erase_recording(mut db, s, 9)?
+        microlytics.product.erase_recording(mut db, s, 9)?
         let erased = capture(mut db, s, b)?
         http.ClientStubCtrl.clear_routes()
         checkpoint_head_route(s, std.json.encode(erased.manifest))?
         http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 404 }))
         assert try { refresh_reader(mut copy, s, b)?; false } catch { Remote.Damaged => true, _ => ? }
-        assert microlytics.core.chunk(mut copy, s, 9, 0)? == std.bytes.of_str("recording")
+        assert microlytics.product.chunk(mut copy, s, 9, 0)? == std.bytes.of_str("recording")
         serve_reader(erased)?
         assert refresh_reader(mut copy, s, b)?.recording_revision == 2
         assert copy.get("${prefix(s)}r/9/0")?.is_none()
         serve_reader(original)?
         assert try { refresh_reader(mut copy, s, b)?; false } catch { Remote.Stale => true, _ => ? }
         assert copy.get("${prefix(s)}r/9/0")?.is_none()
-        assert microlytics.core.recording_revision(mut copy, s)? == 2
+        assert microlytics.product.recording_revision(mut copy, s)? == 2
         for req in http.ClientStubCtrl.requests() { assert req.method == .Get }
     }
 }
@@ -341,16 +341,16 @@ test "analytics reader queries compacted and pending events and logs without raw
         let s = microlytics.core.Scope { project: 57, environment: 1 }
         let b = test_bucket()
         for id in 1..=64 {
-            let row = microlytics.core.Event { id, actor: 7, session: 9, occurred_ms: id, name: "click" }
-            microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 100)?
+            let row = microlytics.product.Event { id, actor: 7, session: 9, occurred_ms: id, name: "click" }
+            microlytics.product.ingest(mut db, s, microlytics.product.Batch { events: [move row] }, 100)?
         }
-        microlytics.core.compact(mut db, s, 1)?
-        microlytics.core.append_chunk(mut db, s, 9, 0, "recording")?
-        let logs = microlytics.core.LogBatch { logs: [
-            microlytics.core.LogRecord { occurred_ms: 61, service: "api", body: .Str("ok") },
-            microlytics.core.LogRecord { occurred_ms: 62, service: "api", body: .Str("later") },
+        microlytics.product.compact(mut db, s, 1)?
+        microlytics.product.append_chunk(mut db, s, 9, 0, "recording")?
+        let logs = microlytics.logs.LogBatch { logs: [
+            microlytics.logs.LogRecord { occurred_ms: 61, service: "api", body: .Str("ok") },
+            microlytics.logs.LogRecord { occurred_ms: 62, service: "api", body: .Str("later") },
         ] }
-        microlytics.core.ingest_logs(mut db, s, logs, .Some("first"), 100)?
+        microlytics.logs.ingest_logs(mut db, s, logs, .Some("first"), 100)?
         let snapshot = capture(mut db, s, b)?
         serve_reader(snapshot)?
         let first = refresh_analytics(mut copy, s, b)?
@@ -360,12 +360,12 @@ test "analytics reader queries compacted and pending events and logs without raw
         let before = http.ClientStubCtrl.requests().len()
         assert refresh_analytics(mut copy, s, b)?.generation == first.generation
         assert http.ClientStubCtrl.requests().len() == before + 1
-        let plan = microlytics.core.plan_actor_sql(
+        let plan = microlytics.product.plan_actor_sql(
             "select actor,count(*) from events where occurred_ms>=63 and occurred_ms<66 group by actor")?
-        let counts = microlytics.core.actor_counts(mut copy, s, plan)?
+        let counts = microlytics.product.actor_counts(mut copy, s, plan)?
         assert counts.groups.len() == 1 && counts.groups[0].actor == 7 && counts.groups[0].count == 2
-        let row = microlytics.core.Event { id: 65, actor: 7, session: 9, occurred_ms: 65, name: "click" }
-        microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 101)?
+        let row = microlytics.product.Event { id: 65, actor: 7, session: 9, occurred_ms: 65, name: "click" }
+        microlytics.product.ingest(mut db, s, microlytics.product.Batch { events: [move row] }, 101)?
         let updated = capture(mut db, s, b)?
         http.ClientStubCtrl.clear_routes()
         checkpoint_head_route(s, std.json.encode(updated.manifest))?
@@ -379,13 +379,13 @@ test "analytics reader queries compacted and pending events and logs without raw
             }
         }
         assert try { refresh_analytics(mut copy, s, b)?; false } catch { Remote.Damaged => true, _ => ? }
-        assert microlytics.core.actor_counts(mut copy, s, plan)?.groups[0].count == 2
+        assert microlytics.product.actor_counts(mut copy, s, plan)?.groups[0].count == 2
         serve_reader(updated)?
         assert refresh_analytics(mut copy, s, b)?.sequence == 65
-        assert microlytics.core.actor_counts(mut copy, s, plan)?.groups[0].count == 3
-        let tail = microlytics.core.query(mut copy, s, microlytics.core.Query { start_ms: 65, end_ms: 66 })?
+        assert microlytics.product.actor_counts(mut copy, s, plan)?.groups[0].count == 3
+        let tail = microlytics.product.query(mut copy, s, microlytics.product.Query { start_ms: 65, end_ms: 66 })?
         assert tail.events == 1 && tail.blocks_skipped == 1
-        let result = microlytics.core.query_logs(mut copy, s, microlytics.core.LogQuery { start_ms: 61, end_ms: 62 })?
+        let result = microlytics.logs.query_logs(mut copy, s, microlytics.logs.LogQuery { start_ms: 61, end_ms: 62 })?
         assert result.matched == 1 && result.logs[0].body == .Str("ok")
         for family in ["e/", "s/", "t/", "r/"] {
             let key = "${prefix(s)}$family"
@@ -560,17 +560,17 @@ test "checkpoint lost acknowledgement survives newer writes and an interrupted r
         let s = microlytics.core.Scope { project: 52, environment: 1 }
         let b = test_bucket()
         let root = prefix(s)
-        let batch = microlytics.core.LogBatch { logs: [
-            microlytics.core.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") },
+        let batch = microlytics.logs.LogBatch { logs: [
+            microlytics.logs.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") },
         ] }
         http.ClientStubCtrl.on_get("/tests/${root}latest", 404, "")
         http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
         {
             let db = kv.KvDb.open(dir.path())?
             defer kv.KvDb.close(move db)?
-            microlytics.core.ingest_logs(mut db, s, batch, .Some("one"), 11)?
+            microlytics.logs.ingest_logs(mut db, s, batch, .Some("one"), 11)?
             let snapshot = capture(mut db, s, b)?
-            microlytics.core.ingest_logs(mut db, s, batch, .Some("two"), 12)?
+            microlytics.logs.ingest_logs(mut db, s, batch, .Some("two"), 12)?
             let published = publish(move snapshot, b)?
             assert published.log_sequence == 1 && published.recording_revision == 0
             assert db.get(catalog(b, s))?.is_none()
@@ -578,7 +578,7 @@ test "checkpoint lost acknowledgement survives newer writes and an interrupted r
         let db = kv.KvDb.open(dir.path())?
         defer kv.KvDb.close(move db)?
         let _ = capture(mut db, s, b)?
-        microlytics.core.ingest_logs(mut db, s, batch, .Some("three"), 13)?
+        microlytics.logs.ingest_logs(mut db, s, batch, .Some("three"), 13)?
         serve_publication(s)?
         let saved = checkpoint(mut db, s, b)?
         assert saved.log_sequence == 3
@@ -603,18 +603,18 @@ test "checkpoint recording erase replaces a lost publication and rejects repeate
         defer kv.KvDb.close(move copy)?
         let s = microlytics.core.Scope { project: 53, environment: 1 }
         let b = test_bucket()
-        let row = microlytics.core.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
-        microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 13)?
-        microlytics.core.append_chunk(mut db, s, 9, 0, "recording")?
+        let row = microlytics.product.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
+        microlytics.product.ingest(mut db, s, microlytics.product.Batch { events: [move row] }, 13)?
+        microlytics.product.append_chunk(mut db, s, 9, 0, "recording")?
         http.ClientStubCtrl.on_get("/tests/${prefix(s)}latest", 404, "")
         http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
         let snapshot = capture(mut db, s, b)?
-        microlytics.core.erase_recording(mut db, s, 9)?
+        microlytics.product.erase_recording(mut db, s, 9)?
         let original = publish(move snapshot, b)?
         assert original.recording_revision == 1
         serve_publication(s)?
         let restored = restore(mut copy, s, b)?
-        assert restored.recording_revision == 1 && microlytics.core.recording_revision(mut copy, s)? == 1
+        assert restored.recording_revision == 1 && microlytics.product.recording_revision(mut copy, s)? == 1
         let erased = checkpoint(mut db, s, b)?
         assert erased.sequence == original.sequence && erased.recording_revision == 2
         assert erased.generation != original.generation
@@ -627,7 +627,7 @@ test "checkpoint recording erase replaces a lost publication and rejects repeate
             }
         }
         for i in 1..3 {
-            microlytics.core.append_chunk(mut copy, s, 9, i, "more")?
+            microlytics.product.append_chunk(mut copy, s, 9, i, "more")?
             assert try { checkpoint(mut copy, s, b)?; false } catch { Remote.Stale => true, _ => ? }
             assert db.get(catalog(b, s))? == .Some(std.bytes.of_str(erased.generation))
             assert copy.get(catalog(b, s))? == .Some(std.bytes.of_str(original.generation))
@@ -726,14 +726,14 @@ test "checkpoint restores keyed logs with and without events" {
         for events in 0..2 {
             provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
                 let s = microlytics.core.Scope { project: 50, environment: events + 1 }
-                let batch = microlytics.core.LogBatch { logs: [
-                    microlytics.core.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") },
+                let batch = microlytics.logs.LogBatch { logs: [
+                    microlytics.logs.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") },
                 ] }
-                microlytics.core.ingest_logs(mut db, s, batch, .Some("first"), 11)?
-                microlytics.core.ingest_logs(mut db, s, batch, .Some("second"), 12)?
+                microlytics.logs.ingest_logs(mut db, s, batch, .Some("first"), 11)?
+                microlytics.logs.ingest_logs(mut db, s, batch, .Some("second"), 12)?
                 if events == 1 {
-                    let row = microlytics.core.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
-                    microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 13)?
+                    let row = microlytics.product.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
+                    microlytics.product.ingest(mut db, s, microlytics.product.Batch { events: [move row] }, 13)?
                 }
                 http.ClientStubCtrl.on_get("/tests/${prefix(s)}latest", 404, "")
                 http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
@@ -753,12 +753,12 @@ test "checkpoint restores keyed logs with and without events" {
                 let restored = restore(mut copy, s, test_bucket())?
                 assert restored.sequence == events && restored.log_sequence == 2
                 assert restored.generation == saved.generation
-                let retry = microlytics.core.ingest_logs(mut copy, s, batch, .Some("first"), 14)?
+                let retry = microlytics.logs.ingest_logs(mut copy, s, batch, .Some("first"), 14)?
                 assert retry.sequence == 1 && retry.accepted == 0 && retry.duplicates == 1
-                let result = microlytics.core.query_logs(mut copy, s, microlytics.core.LogQuery { start_ms: 0, end_ms: 20 })?
+                let result = microlytics.logs.query_logs(mut copy, s, microlytics.logs.LogQuery { start_ms: 0, end_ms: 20 })?
                 assert result.matched == 2 && result.logs.len() == 2 && result.logs[0].body == .Str("ok")
-                assert microlytics.core.query(mut copy, s, microlytics.core.Query { start_ms: 0, end_ms: 20 })?.events == events
-                assert microlytics.core.ingest_logs(mut copy, s, batch, .Some("third"), 15)?.sequence == 3
+                assert microlytics.product.query(mut copy, s, microlytics.product.Query { start_ms: 0, end_ms: 20 })?.events == events
+                assert microlytics.logs.ingest_logs(mut copy, s, batch, .Some("third"), 15)?.sequence == 3
             }
         }
     }

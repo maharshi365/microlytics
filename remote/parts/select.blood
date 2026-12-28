@@ -55,7 +55,7 @@ priv fn validate_index(index: PartIndex, s: microlytics.core.Scope, sequence: u6
 priv struct Matches { left: u64 = 0, right: u64 = 0 }
 
 priv struct Selection {
-    result: microlytics.core.ActorResult
+    result: microlytics.product.ActorResult
     ids: Vec<u64> = []
     groups: Map<u64, Matches> = Map.new<u64, Matches>()
 }
@@ -119,17 +119,17 @@ priv fn check_range(values: [u64], low: u64, high: u64) fails { Remote } {
     if smallest != low || largest != high { fail .Damaged }
 }
 
-priv fn scan_span(mut state: Selection, q: microlytics.core.ActorQuery, span: ColumnSpan,
+priv fn scan_span(mut state: Selection, q: microlytics.product.ActorQuery, span: ColumnSpan,
     actors: [u8], times: [u8], names: [u8]) fails { Remote, microlytics.core.Error } {
-    let ids = microlytics.core.decode_actors(actors, span.rows)?
+    let ids = microlytics.product.decode_actors(actors, span.rows)?
     check_range(ids, span.min_actor, span.max_actor)?
     let stamps: Vec<u64> = []
     if times.len() != 0 {
-        stamps = microlytics.core.decode_times(times, span.rows)?
+        stamps = microlytics.product.decode_times(times, span.rows)?
         check_range(stamps, span.lo, span.hi)?
     }
     let labels: Vec<str> = []
-    if names.len() != 0 { labels = microlytics.core.decode_names(names, span.rows)? }
+    if names.len() != 0 { labels = microlytics.product.decode_names(names, span.rows)? }
     for i in 0..span.rows {
         if !stamps.is_empty() && (stamps[i] < q.start_ms || stamps[i] >= q.end_ms) { continue }
         let left = true
@@ -143,7 +143,7 @@ priv fn scan_span(mut state: Selection, q: microlytics.core.ActorQuery, span: Co
 }
 
 priv fn select_part(mut state: Selection, b: Bucket, s: microlytics.core.Scope, part: ColumnPart,
-    take: u64, q: microlytics.core.ActorQuery, mut cache: PartCache)
+    take: u64, q: microlytics.product.ActorQuery, mut cache: PartCache)
     needs { http.Client, std.sys.Clock } fails { Remote, microlytics.core.Error } {
     let selected: Vec<bool> = []
     let need_names = q.name.is_some() || q.join_name.is_some()
@@ -212,12 +212,12 @@ priv fn select_part(mut state: Selection, b: Bucket, s: microlytics.core.Scope, 
 }
 
 pub fn select_actors(b: Bucket, s: microlytics.core.Scope, sequence: u64, index_key: str,
-    q: microlytics.core.ActorQuery, mut cache: PartCache) -> microlytics.core.ActorResult
+    q: microlytics.product.ActorQuery, mut cache: PartCache) -> microlytics.product.ActorResult
     needs { http.Client, std.sys.Clock } fails { Remote, microlytics.core.Error } {
     if q.start_ms >= q.end_ms { fail microlytics.core.Error.Invalid }
     let cut = q.at_sequence ?? sequence
     if cut > sequence { fail .Behind }
-    let state = Selection { result: microlytics.core.ActorResult { sequence: cut } }
+    let state = Selection { result: microlytics.product.ActorResult { sequence: cut } }
     if q.actors is .Some(ids) {
         if ids.len() > 1000000 { fail .Limit }
         if ids.is_empty() { return move state.result }
@@ -240,7 +240,7 @@ pub fn select_actors(b: Bucket, s: microlytics.core.Scope, sequence: u64, index_
     let join = q.join_name.is_some()
     state.groups.for_each { actor, hits =>
         let count = if join { hits.left * hits.right } else { hits.left }
-        if count != 0 { state.result.groups.push(microlytics.core.ActorGroup { actor, count }) }
+        if count != 0 { state.result.groups.push(microlytics.product.ActorGroup { actor, count }) }
     }
     state.result.groups.sort_by { a, b => a.actor.cmp(b.actor) }
     move state.result

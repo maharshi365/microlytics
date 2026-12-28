@@ -6,6 +6,8 @@ Package {
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty]
     deps: [
         Dep { name: "microlytics.core", caps: [.Fs] }
+        Dep { name: "microlytics.product", caps: [.Fs] }
+        Dep { name: "microlytics.logs", caps: [.Fs] }
         Dep { name: "microlytics.otlp", caps: [.Fs] }
         Dep { name: "microlytics.remote", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "kv", source: .Blood, caps: [.Fs] }

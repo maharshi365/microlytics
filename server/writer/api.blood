@@ -60,7 +60,7 @@ priv fn param(req: http.Request, i: u64) -> u64 fails { microlytics.core.Error }
     id
 }
 
-priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<microlytics.core.ReadView>,
+priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<microlytics.product.ReadView>,
     scope: microlytics.core.Scope, req: http.Request, recordings: bool, admin: bool, dense: bool) -> http.Response
     needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, microlytics.core.Error } {
     let route = req.route_id
@@ -69,48 +69,48 @@ priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<micro
     }
     if route == SCOPE { return http.Response.json(200, scope) }
     if route == 2 {
-        let .Ok(q) = try req.json<microlytics.core.Query>() else { fail .Invalid }
+        let .Ok(q) = try req.json<microlytics.product.Query>() else { fail .Invalid }
         let counts = view_cache.with { mut reader => run_query(store, mut reader, scope, q)? }
         return http.Response.json(200, counts)
     }
     if route == SQL {
         let .Ok(input) = try req.json<microlytics.contracts.SqlInput>() else { fail .Invalid }
-        let plan = microlytics.core.plan_sql(input.sql)?
+        let plan = microlytics.product.plan_sql(input.sql)?
         let raw = run_actor_query(store, view_cache, plan.query)?
-        if plan.scalar { return http.Response.json(200, microlytics.core.scalar_sql(plan, raw)?) }
-        let result = microlytics.core.finish_sql(plan, move raw)?
+        if plan.scalar { return http.Response.json(200, microlytics.product.scalar_sql(plan, raw)?) }
+        let result = microlytics.product.finish_sql(plan, move raw)?
         // Each group uses at most 60 JSON bytes including its comma. Stay below the gateway's 32 MiB limit.
         if result.groups.len() > 500000 { fail .Limit }
         return http.Response.json(200, result)
     }
     if route == LOG_QUERY {
-        let .Ok(q) = try req.json<microlytics.core.LogQuery>() else { fail .Invalid }
-        let result = store.with { mut db => microlytics.core.query_logs(mut db, scope, q)? }
+        let .Ok(q) = try req.json<microlytics.logs.LogQuery>() else { fail .Invalid }
+        let result = store.with { mut db => microlytics.logs.query_logs(mut db, scope, q)? }
         return http.Response.json(200, result)
     }
     if route == 3 {
-        let .Ok(page) = try req.json<microlytics.core.Page>() else { fail .Invalid }
-        let result = store.with { mut db => microlytics.core.timeline(mut db, scope, page)? }
+        let .Ok(page) = try req.json<microlytics.product.Page>() else { fail .Invalid }
+        let result = store.with { mut db => microlytics.product.timeline(mut db, scope, page)? }
         return http.Response.json(200, result)
     }
     store.with { mut db =>
-        if route == COMPACT { return http.Response.json(200, microlytics.core.compact(mut db, scope, 1)?) }
-        if route == COMPACTION { return http.Response.json(200, microlytics.core.progress(mut db, scope)?) }
+        if route == COMPACT { return http.Response.json(200, microlytics.product.compact(mut db, scope, 1)?) }
+        if route == COMPACTION { return http.Response.json(200, microlytics.product.progress(mut db, scope)?) }
         let id = param(req, 0)?
-        if route == 4 { return http.Response.json(200, microlytics.core.session(mut db, scope, id)?) }
-        if route == ERASE { return http.Response.json(200, microlytics.core.erase_recording(mut db, scope, id)?) }
+        if route == 4 { return http.Response.json(200, microlytics.product.session(mut db, scope, id)?) }
+        if route == ERASE { return http.Response.json(200, microlytics.product.erase_recording(mut db, scope, id)?) }
         if !recordings { fail microlytics.core.Error.Disabled }
         let index = param(req, 1)?
         if route == UPLOAD {
-            let state = microlytics.core.append_chunk(mut db, scope, id, index, req.body_bytes())?
+            let state = microlytics.product.append_chunk(mut db, scope, id, index, req.body_bytes())?
             if !admin { return ack() }
             return http.Response.json(200, state)
         }
-        http.Response.bytes(200, microlytics.core.chunk(mut db, scope, id, index)?)
+        http.Response.bytes(200, microlytics.product.chunk(mut db, scope, id, index)?)
     }
 }
 
-priv layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mutex<microlytics.core.ReadView>,
+priv layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mutex<microlytics.product.ReadView>,
     scope: microlytics.core.Scope, move token: str, move write_token: Option<str>, recordings: bool,
     backup: view std.sync.Mutex<microlytics.maintenance.BackupStatus>, move deployment_id: str, writer_only: bool, bulk: bool,
     dense: bool):

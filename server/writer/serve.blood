@@ -32,9 +32,9 @@ pub fn serve(path: str, scope: microlytics.core.Scope, port: u16, addr: u32, mov
     defer std.sys.Signals.close(move signals)?
     let store = std.sync.Mutex.new(kv.KvDb.open_with(path, db_config)?)
     defer close(move store)?
-    let _ = store.with { mut db => microlytics.core.status(mut db, scope)? }
-    store.with { mut db => microlytics.core.binary_writes(mut db, scope, binary)? }
-    let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+    let _ = store.with { mut db => microlytics.product.status(mut db, scope)? }
+    store.with { mut db => microlytics.product.binary_writes(mut db, scope, binary)? }
+    let cache = std.sync.Mutex.new(microlytics.product.reader_for(scope))
     defer drop_cache(move cache)
     let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus { enabled: checkpoint_ms != 0 })
     defer microlytics.maintenance.drop_backup(move backup)
@@ -62,7 +62,7 @@ priv fn run(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, liste
     http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms, config }) { now_ms =>
         if !schedule.due(now_ms) { return .Continue }
         let _ = try {
-            store.try_with { mut db => microlytics.core.compact(mut db, scope, 1)? }
+            store.try_with { mut db => microlytics.product.compact(mut db, scope, 1)? }
         } catch {
             _ => {
                 std.sys.Stdio.eprintln("microlytics: periodic local compaction failed; stopping server")
@@ -75,7 +75,7 @@ priv fn run(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, liste
     if maintenance_failed { 1 } else { 0 }
 }
 
-priv fn drop_cache(move cache: std.sync.Mutex<microlytics.core.ReadView>) {
+priv fn drop_cache(move cache: std.sync.Mutex<microlytics.product.ReadView>) {
     let _ = std.sync.Mutex.into_inner(move cache)
 }
 

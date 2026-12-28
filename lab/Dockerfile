@@ -8,13 +8,17 @@ WORKDIR /work
 COPY workspace.blood package.blood package.lock ./
 COPY storage/package.blood ./storage/
 COPY core/package.blood ./core/
+COPY product/package.blood ./product/
+COPY logs/package.blood ./logs/
 COPY otlp/package.blood ./otlp/
 COPY remote/package.blood ./remote/
 COPY lab/package.blood ./lab/
 RUN blood pkg fetch
 COPY lab/ ./lab/
 COPY storage/*.blood ./storage/
-COPY core/ ./core/
+COPY core/*.blood ./core/
+COPY product/ ./product/
+COPY logs/ ./logs/
 COPY otlp/*.blood ./otlp/
 COPY remote/ ./remote/
 COPY server/ ./server/

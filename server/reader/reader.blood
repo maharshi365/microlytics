@@ -16,7 +16,7 @@ priv struct ReaderStatus {
 priv struct ReaderSqlResult {
     sql: str
     generation: str
-    result: microlytics.core.ActorResult
+    result: microlytics.product.ActorResult
 }
 
 priv linear struct ReaderState {
@@ -53,12 +53,12 @@ priv fn reader_query(mut state: ReaderState, s: microlytics.core.Scope, req: htt
     b: microlytics.remote.Bucket, cp: microlytics.remote.Checkpoint, index: Option<str>) -> http.Response
     needs { std.sys.Fs, http.Client, std.sys.Clock } fails { kv.Error, microlytics.core.Error, microlytics.remote.Remote } {
     if req.route_id == READER_QUERY {
-        let .Ok(q) = try req.json<microlytics.core.Query>() else { fail .Invalid }
-        return http.Response.json(200, microlytics.core.query(mut state.db, s, q)?)
+        let .Ok(q) = try req.json<microlytics.product.Query>() else { fail .Invalid }
+        return http.Response.json(200, microlytics.product.query(mut state.db, s, q)?)
     }
     if req.route_id == READER_LOGS {
-        let .Ok(q) = try req.json<microlytics.core.LogQuery>() else { fail .Invalid }
-        return http.Response.json(200, microlytics.core.query_logs(mut state.db, s, q)?)
+        let .Ok(q) = try req.json<microlytics.logs.LogQuery>() else { fail .Invalid }
+        return http.Response.json(200, microlytics.logs.query_logs(mut state.db, s, q)?)
     }
     let .Ok(input) = try req.json<microlytics.contracts.SqlInput>() else { fail .Invalid }
     if state.last is .Some(last) {
@@ -68,19 +68,19 @@ priv fn reader_query(mut state: ReaderState, s: microlytics.core.Scope, req: htt
             return move response
         }
     }
-    let plan = microlytics.core.plan_sql(input.sql)?
+    let plan = microlytics.product.plan_sql(input.sql)?
     let raw = if index is .Some(key) {
         microlytics.remote.select_actors(b, s, cp.sequence, key, plan.query, mut state.parts)?
     } else {
-        let view = microlytics.core.reader_for(s)
-        microlytics.core.live_actors(mut state.db, mut view, plan.query)?
+        let view = microlytics.product.reader_for(s)
+        microlytics.product.live_actors(mut state.db, mut view, plan.query)?
     }
     if plan.scalar {
-        let response = http.Response.json(200, microlytics.core.scalar_sql(plan, raw)?)
+        let response = http.Response.json(200, microlytics.product.scalar_sql(plan, raw)?)
         response.headers.push("X-Microlytics-Cache: miss\r\n")
         return move response
     }
-    let result = microlytics.core.finish_sql(plan, move raw)?
+    let result = microlytics.product.finish_sql(plan, move raw)?
     if result.groups.len() > 500000 { fail .Limit }
     let response = http.Response.json(200, result)
     response.headers.push("X-Microlytics-Cache: miss\r\n")

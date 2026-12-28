@@ -1,0 +1,113 @@
+namespace microlytics.product
+
+@derive(std.Json, Copy)
+pub struct Cursor { pub occurred_ms: u64, pub id: u64 }
+
+@derive(std.Json, Copy)
+pub struct Page {
+    pub session: u64
+    pub after: Option<Cursor> = .None
+    pub limit: u64 = 50
+    pub expected_events: Option<u64> = .None
+}
+
+@derive(std.Json, Copy)
+pub struct EventMetadata {
+    pub project: u64
+    pub environment: u64
+    pub received_ms: u64
+    pub ingest_delay_ms: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct Item { pub event: Event, pub microlytics: EventMetadata }
+
+@derive(std.Json)
+pub struct Timeline { pub session: Session, pub events: Vec<Item>, pub more: bool }
+
+@derive(Copy)
+priv struct TimelineRow { occurred_ms: u64, id: u64, received_ms: u64, dense: bool }
+
+priv fn timeline_seed(mut db: kv.KvDb, root: str, state: Session, page: Page, mut rows: Vec<TimelineRow>)
+    -> Vec<u8> needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    let .Some(link) = db.get("${root}j/${page.session}")? else { return [] }
+    if link.len() != 16 { fail microlytics.core.Error.Corrupt }
+    let first = std.bytes.load_u64_le(link, 0)
+    if !dense_start(first) { fail microlytics.core.Error.Corrupt }
+    let received_ms = std.bytes.load_u64_le(link, 8)
+    let .Some(data) = db.get("${root}d/$first")? else { fail microlytics.core.Error.Corrupt }
+    if !data.is_empty() && data[0] == 2 { data = expand_dense(data)? }
+    let matched = false
+    for offset in 0..500 {
+        let id = first + offset
+        let e = dense_event(data, id)?
+        if e.session != page.session { continue }
+        if e.actor != state.actor { fail microlytics.core.Error.Corrupt }
+        matched = true
+        if page.after is .Some(cursor) {
+            if e.occurred_ms < cursor.occurred_ms || (e.occurred_ms == cursor.occurred_ms && id <= cursor.id) { continue }
+        }
+        rows.push(TimelineRow { occurred_ms: e.occurred_ms, id, received_ms, dense: true })
+    }
+    if !matched { fail microlytics.core.Error.Corrupt }
+    move data
+}
+
+pub fn timeline(mut db: kv.KvDb, s: microlytics.core.Scope, page: Page) -> Timeline
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    if page.limit == 0 || page.limit > 100 { fail .Limit }
+    let state = session(mut db, s, page.session)?
+    if page.expected_events is .Some(n) { if n != state.events { fail .Conflict } }
+    let root = microlytics.core.prefix(s)
+    let base = "${root}t/${page.session}"
+    let lower = std.bytes.Bytes.new()
+    lower.push_str("$base/")
+    if page.after is .Some(cursor) {
+        lower.push_u64_be(cursor.occurred_ms)
+        lower.push_u64_be(cursor.id)
+        lower.push_byte(0)
+    }
+    let upper = std.bytes.of_str("${base}0")
+    let rows: Vec<TimelineRow> = []
+    let damaged = false
+    db.scan_each_while(.Some(lower.view_of()), .Some(upper.view_of())) { key, value =>
+        if value.len() != 16 || key.len() != base.len() + 17 ||
+            std.bytes.load_u64_be(key, base.len() + 9) != std.bytes.load_u64_le(value, 0) {
+            damaged = true
+            false
+        } else {
+            rows.push(TimelineRow { occurred_ms: std.bytes.load_u64_be(key, base.len() + 1),
+                id: std.bytes.load_u64_le(value, 0), received_ms: std.bytes.load_u64_le(value, 8), dense: false })
+            rows.len() <= page.limit
+        }
+    }?
+    if damaged { fail microlytics.core.Error.Corrupt }
+    // Only the first limit + 1 ordinary rows can affect this page or its more flag.
+    let seed = timeline_seed(mut db, root, state, page, mut rows)?
+    if !seed.is_empty() {
+        rows.sort_by { a, b =>
+            if a.occurred_ms == b.occurred_ms { a.id.cmp(b.id) } else { a.occurred_ms.cmp(b.occurred_ms) }
+        }
+    }
+    let count = std.num.min(rows.len(), page.limit)
+    let events = Vec.with_capacity<Item>(count)
+    for i in 0..count {
+        let row = rows[i]
+        let event = if row.dense {
+            dense_event(seed, row.id)?
+        } else {
+            let .Some(data) = db.get("${root}e/${row.id}")? else { fail microlytics.core.Error.Corrupt }
+            let e = decode_event_record(data)?
+            if e.session != page.session || e.actor != state.actor || e.id != row.id ||
+                e.occurred_ms != row.occurred_ms { fail microlytics.core.Error.Corrupt }
+            move e
+        }
+        let received_ms = row.received_ms
+        let microlytics = EventMetadata { project: s.project, environment: s.environment, received_ms }
+        if received_ms >= event.occurred_ms {
+            microlytics.ingest_delay_ms = .Some(received_ms - event.occurred_ms)
+        }
+        events.push(Item { event: move event, microlytics })
+    }
+    Timeline { session: state, events: move events, more: rows.len() > page.limit }
+}

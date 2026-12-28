@@ -1,0 +1,114 @@
+namespace microlytics.product
+
+priv fn column_batch(first: u64, base: u64) -> Batch {
+    let events = Vec.with_capacity<Event>(500)
+    for i in 0..500 {
+        events.push(Event { id: first + i, actor: 7, session: base + i % 250,
+            occurred_ms: 500 - i, name: "click" })
+    }
+    Batch { events: move events }
+}
+
+test "dense groups replay through ordinary ingestion and merge timeline entries" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dense_replay")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = microlytics.core.Scope { project: 4, environment: 2 }
+        let root = microlytics.core.prefix(s)
+        let batches = [column_batch(501, 501), column_batch(1, 9)]
+        {
+            let db = kv.KvDb.open(dir.path())?
+            defer kv.KvDb.close(move db)?
+            let got = ingest_columns(mut db, s, batches, 600)?
+            assert got.len() == 2 && got[0].sequence == 1 && got[1].sequence == 2
+            assert got[1].accepted == 500 && got[1].duplicates == 0 && got[1].received_ms == 600
+            assert db.scan_prefix("${root}d/")?.len() == 2 && db.scan_prefix("${root}p/")?.len() == 2
+            assert db.scan_prefix("${root}e/")?.is_empty() && db.scan_prefix("${root}t/")?.is_empty()
+            assert db.scan_prefix("${root}j/")?.len() == 500
+            assert microlytics.core.counter(mut db, "${root}dense_sequence")? == 2
+        }
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let retry = ingest(mut db, s, batches[1], 700)?
+        assert retry.duplicates == 500 && retry.accepted == 0 && retry.sequence == 2
+        let again = ingest_columns(mut db, s, batches, 750)?
+        assert again[0].duplicates == 500 && again[1].duplicates == 500 && again[1].sequence == 2
+        ingest_columns(mut db, s, [column_batch(1001, 1001)], 760)?
+        assert microlytics.core.counter(mut db, "${root}dense_sequence")? == 3
+        ingest(mut db, s, Batch { events: [event(1501, 300)] }, 800)?
+        let page = timeline(mut db, s, Page { session: 9 })?
+        assert page.session.events == 3 && page.session.first_ms == 250 && page.session.last_ms == 500
+        assert page.events.len() == 3 && page.events[0].event == batches[1].events[250]
+        assert page.events[1].event.id == 1501 && page.events[2].event == batches[1].events[0]
+        assert page.events[0].microlytics.received_ms == 600 && page.events[1].microlytics.received_ms == 800
+        ingest_columns(mut db, s, [column_batch(2001, 2001)], 900)?
+        assert db.get("${root}d/2001")?.is_some() && microlytics.core.counter(mut db, "${root}dense_sequence")? == 3
+    }
+}
+
+test "malformed dense sequence fails without ordinary fallback or commit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dense_corrupt")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 1, environment: 0 }
+        ingest_columns(mut db, s, [column_batch(1, 1)], 600)?
+        let writes = kv.WriteBatch.new()
+        writes.put("${microlytics.core.prefix(s)}dense_sequence", "bad")
+        db.write_batch_with(writes, .Stable)?
+        let before = db.scan_prefix(microlytics.core.prefix(s))?
+        let batches = [column_batch(501, 501)]
+        assert try { ingest_columns(mut db, s, batches, 700)?; false } catch { microlytics.core.Error.Corrupt => true, _ => ? }
+        assert_group_rows(db, s, before)?
+    }
+}
+
+test "ordinary IDs and actor conflicts reject the whole dense group" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dense_conflicts")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 1, environment: 0 }
+        ingest(mut db, s, Batch { events: [event(999, 1)] }, 5)?
+        let before = db.scan_prefix(microlytics.core.prefix(s))?
+        let batches = [column_batch(1, 100), column_batch(501, 501)]
+        assert try { ingest_columns(mut db, s, batches, 6)?; false } catch { microlytics.core.Error.Conflict => true, _ => ? }
+        assert_group_rows(db, s, before)?
+        let bad = column_batch(1001, 1001)
+        bad.events[499].actor = 8
+        assert try { ingest_columns(mut db, s, [move bad], 7)?; false } catch { microlytics.core.Error.Conflict => true, _ => ? }
+        assert_group_rows(db, s, before)?
+        ingest_columns(mut db, s, batches[0..1], 8)?
+        let changed = batches[0].events[499].clone()
+        changed.name = "open"
+        assert try { ingest(mut db, s, Batch { events: [move changed] }, 9)?; false } catch { microlytics.core.Error.Conflict => true, _ => ? }
+        assert microlytics.core.counter(mut db, "${microlytics.core.prefix(s)}sequence")? == 2
+    }
+}
+
+test "shared and existing sessions send the whole group through ordinary ingestion" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dense_sessions")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 1, environment: 0 }
+        let root = microlytics.core.prefix(s)
+        let batches = [column_batch(1, 9), column_batch(501, 9)]
+        let got = ingest_columns(mut db, s, batches, 100)?
+        assert got[0].received_ms == 100 && got[1].received_ms == 100
+        ingest_columns(mut db, s, [column_batch(1001, 9)], 200)?
+        assert session(mut db, s, 9)?.events == 6
+        assert db.scan_prefix("${root}d/")?.is_empty() && db.scan_prefix("${root}j/")?.is_empty()
+        assert db.get("${root}dense_sequence")?.is_none()
+        assert db.get("${root}e/1500")?.is_some()
+        let retry = ingest_columns(mut db, s, batches, 300)?
+        assert retry[0].duplicates == 500 && retry[1].duplicates == 500 && retry[1].sequence == 3
+        let repeated = column_batch(1501, 1501)
+        let pair = ingest_columns(mut db, s, [repeated.clone(), move repeated], 400)?
+        assert pair[0].accepted == 500 && pair[1].duplicates == 500 && pair[1].sequence == 4
+        assert db.get("${root}d/1501")?.is_none() && db.get("${root}e/1501")?.is_some()
+    }
+}

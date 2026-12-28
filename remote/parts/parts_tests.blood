@@ -43,8 +43,8 @@ test "identical parts issue one PUT per digest on each publication" {
         defer kv.KvDb.close(move db)?
         let s = microlytics.core.Scope { project: 84, environment: 1 }
         let b = test_bucket()
-        let row = microlytics.core.Event { id: 1, actor: 7, session: 9, occurred_ms: 11, name: "click" }
-        microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 100)?
+        let row = microlytics.product.Event { id: 1, actor: 7, session: 9, occurred_ms: 11, name: "click" }
+        microlytics.product.ingest(mut db, s, microlytics.product.Batch { events: [move row] }, 100)?
         let packed = db.get("${prefix(s)}p/1")?.unwrap_or([])
         let page = std.bytes.Bytes.new()
         for i in 1..=128 { checkpoint_row(mut page, "${prefix(s)}p/$i", packed) }
@@ -76,8 +76,8 @@ test "parts preserve logical order, immutable digests and a partial tail across 
         let s = microlytics.core.Scope { project: 83, environment: 1 }
         let b = test_bucket()
         for i in 1..=65 {
-            let row = microlytics.core.Event { id: i, actor: 7, session: 9, occurred_ms: i, name: "event/$i" }
-            microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 100)?
+            let row = microlytics.product.Event { id: i, actor: 7, session: 9, occurred_ms: i, name: "event/$i" }
+            microlytics.product.ingest(mut db, s, microlytics.product.Batch { events: [move row] }, 100)?
         }
         http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
         let before = capture(mut db, s, b)?
@@ -103,11 +103,11 @@ test "parts preserve logical order, immutable digests and a partial tail across 
         for i in 0..64 {
             let span = index.parts[0].spans[i]
             assert span.min_actor == 7 && span.max_actor == 7 && span.lo == i + 1 && span.hi == i + 1
-            assert microlytics.core.decode_times(times[offset..offset + span.times], span.rows)? == [i + 1]
+            assert microlytics.product.decode_times(times[offset..offset + span.times], span.rows)? == [i + 1]
             offset += span.times
         }
         assert offset == times.len()
-        assert microlytics.core.compact(mut db, s, 1)?.through == 64
+        assert microlytics.product.compact(mut db, s, 1)?.through == 64
         let after = capture(mut db, s, b)?
         assert publish_parts(b, s, 65, after.pages)? == key
     }

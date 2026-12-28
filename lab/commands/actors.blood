@@ -2,7 +2,7 @@ namespace microlytics.lab.actors
 
 priv struct Case {
     scenario: str
-    query: microlytics.core.ActorQuery
+    query: microlytics.product.ActorQuery
     expected: Map<u64, u64> = Map.new<u64, u64>()
 }
 
@@ -27,22 +27,22 @@ priv struct Measurement {
 priv fn cases(rows: u64) -> Vec<Case> {
     let middle = rows / 2
     [
-        Case { scenario: "group_by_actor", query: microlytics.core.ActorQuery {
+        Case { scenario: "group_by_actor", query: microlytics.product.ActorQuery {
             start_ms: 0, end_ms: rows } },
-        Case { scenario: "one_actor", query: microlytics.core.ActorQuery {
+        Case { scenario: "one_actor", query: microlytics.product.ActorQuery {
             start_ms: 0, end_ms: std.u64.MAX, actors: .Some([1]) } },
-        Case { scenario: "in_list", query: microlytics.core.ActorQuery {
+        Case { scenario: "in_list", query: microlytics.product.ActorQuery {
             start_ms: 0, end_ms: std.u64.MAX, actors: .Some([2, 5, 11, 17, 43, 89, 233, 997]) } },
-        Case { scenario: "event_join", query: microlytics.core.ActorQuery {
+        Case { scenario: "event_join", query: microlytics.product.ActorQuery {
             start_ms: 0, end_ms: rows, name: .Some("view"), join_name: .Some("add_to_cart") } },
-        Case { scenario: "narrow_time", query: microlytics.core.ActorQuery {
+        Case { scenario: "narrow_time", query: microlytics.product.ActorQuery {
             start_ms: middle, end_ms: middle + 1 + rows / 1000 } },
-        Case { scenario: "high_cardinality", query: microlytics.core.ActorQuery {
+        Case { scenario: "high_cardinality", query: microlytics.product.ActorQuery {
             start_ms: 0, end_ms: rows, name: .Some("landing") } },
     ]
 }
 
-priv fn generate(i: u64, rows: u64, seed: u64) -> microlytics.core.Event {
+priv fn generate(i: u64, rows: u64, seed: u64) -> microlytics.product.Event {
     let hash = std.hash.blake3("actors:$seed:$i")
     // Keep landing-only visitors disjoint from the hot and returning users.
     // Two views and two cart additions guarantee a many-to-many join.
@@ -54,7 +54,7 @@ priv fn generate(i: u64, rows: u64, seed: u64) -> microlytics.core.Event {
         else if i < 4 { "add_to_cart" } else if hash[3] < 160 { "view" }
         else if hash[3] < 210 { "search" } else if hash[3] < 245 { "add_to_cart" }
         else { "purchase" }
-    microlytics.core.Event { id: i + 1, actor, session: actor + (i / 10000) * (2 * rows + 16),
+    microlytics.product.Event { id: i + 1, actor, session: actor + (i / 10000) * (2 * rows + 16),
         occurred_ms: i, name: move name }
 }
 
@@ -74,7 +74,7 @@ priv fn populate(mut db: kv.KvDb, scope: microlytics.core.Scope, rows: u64, seed
     let offset: u64 = 0
     while offset < rows {
         let end = std.num.min(rows, offset + size)
-        let events = Vec.with_capacity<microlytics.core.Event>(end - offset)
+        let events = Vec.with_capacity<microlytics.product.Event>(end - offset)
         for i in offset..end {
             let e = generate(i, rows, seed)
             for c in mut checks {
@@ -92,8 +92,8 @@ priv fn populate(mut db: kv.KvDb, scope: microlytics.core.Scope, rows: u64, seed
             if e.name == "add_to_cart" { increment(mut carts, e.actor) }
             events.push(move e)
         }
-        let batch = microlytics.core.Batch { events: move events }
-        let receipt = microlytics.core.ingest(mut db, scope, batch, end)?
+        let batch = microlytics.product.Batch { events: move events }
+        let receipt = microlytics.product.ingest(mut db, scope, batch, end)?
         sequence += 1
         if receipt.accepted != end - offset || receipt.duplicates != 0 || receipt.sequence != sequence {
             fail std.sys.io(.Invalid, "actor fixture ingest mismatch")
@@ -112,7 +112,7 @@ priv fn populate(mut db: kv.KvDb, scope: microlytics.core.Scope, rows: u64, seed
     sequence
 }
 
-priv fn validate(c: Case, result: microlytics.core.ActorResult, sequence: u64) -> u64
+priv fn validate(c: Case, result: microlytics.product.ActorResult, sequence: u64) -> u64
     fails { std.sys.IoError } {
     if result.sequence != sequence || result.groups.len() != c.expected.len() {
         fail std.sys.io(.Invalid, "${c.scenario}: sequence or group count mismatch")
@@ -137,7 +137,7 @@ priv fn indexed(mut db: kv.KvDb, scope: microlytics.core.Scope, checks: [Case],
     for c in checks {
         if c.scenario == "group_by_actor" && c.expected.len() > 200000 { return }
     }
-    let reader = microlytics.core.reader_for(scope)
+    let reader = microlytics.product.reader_for(scope)
     for pass in 0..=iterations {
         let cold = pass == 0
         for c in checks {
@@ -147,8 +147,8 @@ priv fn indexed(mut db: kv.KvDb, scope: microlytics.core.Scope, checks: [Case],
             let allocs = std.perf.heap_allocs()
             let bytes = std.perf.heap_bytes()
             let start = std.perf.now_ns()
-            if !microlytics.core.refresh(mut db, mut reader)? { return }
-            let answer = microlytics.core.lookup_actors(mut reader, query)?
+            if !microlytics.product.refresh(mut db, mut reader)? { return }
+            let answer = microlytics.product.lookup_actors(mut reader, query)?
             let elapsed_ns = std.perf.now_ns() - start
             let allocations = std.perf.heap_allocs() - allocs
             let allocated_bytes = std.perf.heap_bytes() - bytes
@@ -188,7 +188,7 @@ pub fn main() fails { std.sys.IoError, kv.Error, microlytics.core.Error, std.Mal
         let sequence = populate(mut db, scope, rows, seed, mut checks)?
         for phase in ["before", "after"] {
             if phase == "after" {
-                let stats = microlytics.core.compact(mut db, scope, sequence / 64)?
+                let stats = microlytics.product.compact(mut db, scope, sequence / 64)?
                 if stats.blocks != sequence / 64 || stats.through != sequence / 64 * 64 {
                     fail std.sys.io(.Invalid, "actor fixture compaction mismatch")
                 }
@@ -201,7 +201,7 @@ pub fn main() fails { std.sys.IoError, kv.Error, microlytics.core.Error, std.Mal
                         let allocs = std.perf.heap_allocs()
                         let bytes = std.perf.heap_bytes()
                         let start = std.perf.now_ns()
-                        let result = microlytics.core.actor_counts(mut db, scope, c.query)?
+                        let result = microlytics.product.actor_counts(mut db, scope, c.query)?
                         let elapsed_ns = std.perf.now_ns() - start
                         let allocations = std.perf.heap_allocs() - allocs
                         let allocated_bytes = std.perf.heap_bytes() - bytes

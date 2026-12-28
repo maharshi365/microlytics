@@ -1,18 +1,18 @@
 namespace microlytics.writer
 
-priv fn run_query(store: std.sync.Mutex<kv.KvDb>, mut reader: microlytics.core.ReadView,
-    scope: microlytics.core.Scope, q: microlytics.core.Query) -> microlytics.core.Counts
+priv fn run_query(store: std.sync.Mutex<kv.KvDb>, mut reader: microlytics.product.ReadView,
+    scope: microlytics.core.Scope, q: microlytics.product.Query) -> microlytics.product.Counts
     needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
-    let ready = store.with { mut db => microlytics.core.refresh(mut db, mut reader)? }
-    if ready { microlytics.core.read(reader, q)? } else {
-        store.with { mut db => microlytics.core.query(mut db, scope, q)? }
+    let ready = store.with { mut db => microlytics.product.refresh(mut db, mut reader)? }
+    if ready { microlytics.product.read(reader, q)? } else {
+        store.with { mut db => microlytics.product.query(mut db, scope, q)? }
     }
 }
 
-priv fn run_actor_query(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<microlytics.core.ReadView>,
-    q: microlytics.core.ActorQuery) -> microlytics.core.ActorResult
+priv fn run_actor_query(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<microlytics.product.ReadView>,
+    q: microlytics.product.ActorQuery) -> microlytics.product.ActorResult
     needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
     view_cache.with { mut reader =>
-        store.with { mut db => microlytics.core.live_actors(mut db, mut reader, q)? }
+        store.with { mut db => microlytics.product.live_actors(mut db, mut reader, q)? }
     }
 }

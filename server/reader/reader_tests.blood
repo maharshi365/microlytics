@@ -64,13 +64,13 @@ priv fn reader_snapshot(root: str, publication: Vec<http.ClientRequest>, suffix:
     }
 }
 
-priv fn reader_sql_result(auth: str, body: str, cache: str) -> microlytics.core.ActorResult
+priv fn reader_sql_result(auth: str, body: str, cache: str) -> microlytics.product.ActorResult
     needs { http.App } fails { microlytics.core.Error, std.json.Bad } {
     let answer = http.call(.Post, "/v1/sql", auth, body)
     assert answer.status == 200
     assert answer.headers.contains("X-Microlytics-Cache: $cache\r\n")
     let .Text(text) = answer.body else { fail microlytics.core.Error.Invalid }
-    std.json.decode<microlytics.core.ActorResult>(text)?
+    std.json.decode<microlytics.product.ActorResult>(text)?
 }
 
 test "reader binds every result to the refreshed checkpoint and refuses stale or unavailable snapshots" {
@@ -83,10 +83,10 @@ test "reader binds every result to the refreshed checkpoint and refuses stale or
         defer close_reader(move store)?
         let s = microlytics.core.Scope { project: 3, environment: 1 }
         let b = reader_bucket()
-        let row = microlytics.core.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
-        microlytics.core.ingest(mut source, s, microlytics.core.Batch { events: [move row] }, 13)?
-        let log = microlytics.core.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") }
-        microlytics.core.ingest_logs(mut source, s, microlytics.core.LogBatch { logs: [move log] }, .None, 14)?
+        let row = microlytics.product.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
+        microlytics.product.ingest(mut source, s, microlytics.product.Batch { events: [move row] }, 13)?
+        let log = microlytics.logs.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") }
+        microlytics.logs.ingest_logs(mut source, s, microlytics.logs.LogBatch { logs: [move log] }, .None, 14)?
         let root = "/tests/${microlytics.core.prefix(s)}"
         http.ClientStubCtrl.on_get("${root}latest", 404, "")
         http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
@@ -116,11 +116,11 @@ test "reader binds every result to the refreshed checkpoint and refuses stale or
                 assert answer.headers.contains("X-Microlytics-Sequence: 1\r\n")
                 assert answer.headers.contains("X-Microlytics-Log-Sequence: 1\r\n")
                 let .Text(result) = answer.body else { fail microlytics.core.Error.Invalid }
-                if path == "/v1/query" { assert std.json.decode<microlytics.core.Counts>(result)?.events == 1 }
-                if path == "/v1/logs/query" { assert std.json.decode<microlytics.core.LogResult>(result)?.matched == 1 }
+                if path == "/v1/query" { assert std.json.decode<microlytics.product.Counts>(result)?.events == 1 }
+                if path == "/v1/logs/query" { assert std.json.decode<microlytics.logs.LogResult>(result)?.matched == 1 }
                 if path == "/v1/sql" {
                     assert answer.headers.contains("X-Microlytics-Cache: miss\r\n")
-                    let first = std.json.decode<microlytics.core.ActorResult>(result)?
+                    let first = std.json.decode<microlytics.product.ActorResult>(result)?
                     assert first.groups[0].actor == 7 && first.scanned == 1 && first.bytes_supplied > 0
                     let hit = reader_sql_result(minimum, sql, "hit")?
                     assert hit.groups == first.groups && hit.sequence == first.sequence
@@ -183,16 +183,16 @@ test "parts SQL verifies latest even on hits and refuses regressions across loca
         let root = "/tests/${microlytics.core.prefix(s)}"
         let b = reader_bucket()
         b.parts = true
-        let row = microlytics.core.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
-        microlytics.core.ingest(mut source, s, microlytics.core.Batch { events: [row.clone()] }, 13)?
+        let row = microlytics.product.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
+        microlytics.product.ingest(mut source, s, microlytics.product.Batch { events: [row.clone()] }, 13)?
         let first = reader_publication(mut source, s, b)?
         row.id = 2
-        microlytics.core.ingest(mut source, s, microlytics.core.Batch { events: [move row] }, 14)?
+        microlytics.product.ingest(mut source, s, microlytics.product.Batch { events: [move row] }, 14)?
         let second = reader_publication(mut source, s, b)?
-        let log = microlytics.core.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") }
-        microlytics.core.ingest_logs(mut source, s, microlytics.core.LogBatch { logs: [move log] }, .None, 15)?
+        let log = microlytics.logs.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") }
+        microlytics.logs.ingest_logs(mut source, s, microlytics.logs.LogBatch { logs: [move log] }, .None, 15)?
         let logged = reader_publication(mut source, s, b)?
-        microlytics.core.append_chunk(mut source, s, 9, 0, "recording")?
+        microlytics.product.append_chunk(mut source, s, 9, 0, "recording")?
         let recorded = reader_publication(mut source, s, b)?
         let sql = "{\"sql\":\"SELECT actor, count(*) FROM events GROUP BY actor\"}"
         let auth = "Authorization: Bearer reader\r\nContent-Type: application/json\r\n"
@@ -211,9 +211,9 @@ test "parts SQL verifies latest even on hits and refuses regressions across loca
             assert bytes > 0 && cold.headers.contains("X-Microlytics-Part-Bytes: $bytes\r\n")
             assert objects > 0 && cold.headers.contains("X-Microlytics-Part-Objects: $objects\r\n")
             let .Text(body) = cold.body else { fail microlytics.core.Error.Invalid }
-            let result = std.json.decode<microlytics.core.ActorResult>(body)?
+            let result = std.json.decode<microlytics.product.ActorResult>(body)?
             assert result.groups[0].count == 2 && result.bytes_supplied > 0
-            let local = store.with { mut state => microlytics.core.status(mut state.db, s)? }
+            let local = store.with { mut state => microlytics.product.status(mut state.db, s)? }
             assert local.sequence == 0
             let hit = http.call(.Post, "/v1/sql", auth, sql)
             assert hit.status == 200 && hit.headers.contains("X-Microlytics-Cache: hit\r\n")

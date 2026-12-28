@@ -21,7 +21,7 @@ priv struct CompactionObservation {
     committed_batches: u64
     committed_rows: u64
     committed_payload_bytes: u64
-    coverage: microlytics.core.Progress
+    coverage: microlytics.product.Progress
     eligible_batches: u64
     eligible_rows: u64
     eligible_payload_bytes: u64
@@ -48,7 +48,7 @@ priv fn wait_percentile(sorted: [u64], percent: u64) -> Option<u64> {
     .Some(sorted[(sorted.len() * percent + 99) / 100 - 1])
 }
 
-priv fn valid_coverage_indices(p: microlytics.core.Progress, point_count: u64) -> bool {
+priv fn valid_coverage_indices(p: microlytics.product.Progress, point_count: u64) -> bool {
     if point_count == 0 || p.sequence != point_count - 1 || p.sealed_batches > p.sequence {
         return false
     }
@@ -58,10 +58,10 @@ priv fn valid_coverage_indices(p: microlytics.core.Progress, point_count: u64) -
 
 priv fn observe_compaction(mut db: kv.KvDb, scope: microlytics.core.Scope,
     run: Run, phase: str, started: u64, step_duration_ns: u64, compaction_duration_ns: u64,
-    before_scan_elapsed_ns: u64, points: [CommitPoint], waits: [u64]) -> microlytics.core.Progress
+    before_scan_elapsed_ns: u64, points: [CommitPoint], waits: [u64]) -> microlytics.product.Progress
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, kv.Error, microlytics.core.Error } {
     let progress_start = std.perf.now_ns()
-    let p = microlytics.core.progress(mut db, scope)?
+    let p = microlytics.product.progress(mut db, scope)?
     let now = std.perf.now_ns()
     let progress_scan_elapsed_ns = now - progress_start
     if !valid_coverage_indices(p, points.len()) {
@@ -126,7 +126,7 @@ priv fn compaction_series(run: Run, path: str)
         // batches at the CLI's one-million-row limit. No timer or polling.
         let size = std.num.min(run.rows - rows, 251 + (run.seed % 250 + sequence * 73) % 250)
         let source = fixture_batch(rows, size, run.seed)
-        let events = Vec.with_capacity<microlytics.core.Event>(size)
+        let events = Vec.with_capacity<microlytics.product.Event>(size)
         // Reverse only this batch: input arrives out of order, but successive
         // physical blocks still cover different time ranges.
         while !source.events.is_empty() {
@@ -135,9 +135,9 @@ priv fn compaction_series(run: Run, path: str)
             }
             events.push(move event)
         }
-        let batch = microlytics.core.Batch { events: move events }
+        let batch = microlytics.product.Batch { events: move events }
         let start = std.perf.now_ns()
-        let receipt = microlytics.core.ingest(mut db, scope, batch, 1700001000000 + sequence)?
+        let receipt = microlytics.product.ingest(mut db, scope, batch, 1700001000000 + sequence)?
         let committed = std.perf.now_ns()
         step_duration_ns = committed - start
         sequence += 1
@@ -164,7 +164,7 @@ priv fn compaction_series(run: Run, path: str)
     let compaction_duration_ns: u64 = 0
     while sequence - through >= 64 {
         let start = std.perf.now_ns()
-        let result = microlytics.core.compact(mut db, scope, 1)?
+        let result = microlytics.product.compact(mut db, scope, 1)?
         let completed = std.perf.now_ns()
         step_duration_ns = completed - start
         compaction_duration_ns += result.elapsed_ns
@@ -198,7 +198,7 @@ test "compaction wait percentiles use completed batch nearest ranks" {
 }
 
 test "compaction coverage rejects unsafe indices before indexing" {
-    let p = microlytics.core.Progress { sequence: 65, sealed_batches: 64,
+    let p = microlytics.product.Progress { sequence: 65, sealed_batches: 64,
         pending_batches: 1, eligible_blocks: 0 }
     assert valid_coverage_indices(p, 66)
     assert !valid_coverage_indices(p, 0)

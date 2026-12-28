@@ -99,7 +99,7 @@ priv fn session_id(attrs: std.json.Value) -> Option<u64> {
     id.as_u64()
 }
 
-priv fn record(v: std.json.Value, now_ms: u64) -> microlytics.core.LogRecord fails { microlytics.core.Error } {
+priv fn record(v: std.json.Value, now_ms: u64) -> microlytics.logs.LogRecord fails { microlytics.core.Error } {
     let attrs = attributes(v, "attributes")?
     let time = nanos(v, "timeUnixNano")?
     let observed = nanos(v, "observedTimeUnixNano")?
@@ -111,7 +111,7 @@ priv fn record(v: std.json.Value, now_ms: u64) -> microlytics.core.LogRecord fai
         severity = n
     }
     let body: std.json.Value = if v.get_view("body") is .Some(b) { any_value(b)? } else { .Null }
-    microlytics.core.LogRecord {
+    microlytics.logs.LogRecord {
         occurred_ms: if stamp == 0 { now_ms } else { stamp / 1000000 },
         time_unix_nano: if stamp == 0 { "" } else { "$stamp" },
         severity, severity_text: text(v, "severityText")?,
@@ -120,11 +120,11 @@ priv fn record(v: std.json.Value, now_ms: u64) -> microlytics.core.LogRecord fai
     }
 }
 
-pub fn decode_otlp(data: [u8], now_ms: u64) -> microlytics.core.LogBatch fails { microlytics.core.Error } {
+pub fn decode_otlp(data: [u8], now_ms: u64) -> microlytics.logs.LogBatch fails { microlytics.core.Error } {
     if data.len() > 1048576 { fail .Limit }
     let .Ok(root) = try std.json.decode_value_bytes(data, 32) else { fail .Invalid }
     if root.len() > 0 && root.get_view("resourceLogs").is_none() { fail .Invalid }
-    let logs: Vec<microlytics.core.LogRecord> = []
+    let logs: Vec<microlytics.logs.LogRecord> = []
     let remaining: u64 = 4194304
     for group in entries(root, "resourceLogs")? {
         let resource = group.get("resource") ?? std.json.Value.Null
@@ -158,5 +158,5 @@ pub fn decode_otlp(data: [u8], now_ms: u64) -> microlytics.core.LogBatch fails {
             }
         }
     }
-    microlytics.core.LogBatch { logs }
+    microlytics.logs.LogBatch { logs }
 }

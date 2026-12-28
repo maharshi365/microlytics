@@ -5,8 +5,12 @@
 !/storage/
 !/storage/*.blood
 !/core/
-!/core/**/
-!/core/**/*.blood
+!/core/*.blood
+!/product/
+!/product/**/
+!/product/**/*.blood
+!/logs/
+!/logs/*.blood
 !/otlp/
 !/otlp/*.blood
 !/remote/

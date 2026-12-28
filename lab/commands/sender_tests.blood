@@ -67,7 +67,7 @@ test "log verification rejects a missing service, duplicate ingestion or altered
     assert batch.logs[0].span_id != j.native.span_id
     assert batch.logs[0].session == .Some(j.id)
     assert batch.logs[0].attributes.get("duration_ms")?.as_u64().is_some()
-    let result = microlytics.core.LogResult { sequence: 2, matched: 2,
+    let result = microlytics.logs.LogResult { sequence: 2, matched: 2,
         logs: [j.native.clone(), batch.logs[0].clone()] }
     assert logs_match(j, result)
     result.matched = 3
@@ -88,7 +88,7 @@ test "client properties survive independently of the original server receipt" {
     let client = event.properties.get("received_ms")?.as_u64().unwrap_or(0)
     let server = event.occurred_ms + 200
     assert client > 0 && client != server
-    let item = microlytics.core.Item { event: event.clone(), microlytics: microlytics.core.EventMetadata {
+    let item = microlytics.product.Item { event: event.clone(), microlytics: microlytics.product.EventMetadata {
         project: 1, environment: 1, received_ms: server, ingest_delay_ms: .Some(200) } }
     assert event_matches(item, event, .Some(server))
     assert !event_matches(item, event, .Some(server + 1))
@@ -106,22 +106,22 @@ test "client properties survive independently of the original server receipt" {
 priv fn recovered(j: Journey, corrupt: bool) -> bool needs { std.sys.Stdio, std.sys.Clock }
     fails { microlytics.core.Error, std.json.Bad, std.Malformed } {
     let id = j.id
-    let items: Vec<microlytics.core.Item> = []
+    let items: Vec<microlytics.product.Item> = []
     for event in j.events.events {
         let received_ms = j.start + 10000
-        items.push(microlytics.core.Item { event: event.clone(), microlytics: microlytics.core.EventMetadata {
+        items.push(microlytics.product.Item { event: event.clone(), microlytics: microlytics.product.EventMetadata {
             project: 1, environment: 1, received_ms, ingest_delay_ms: .Some(received_ms - event.occurred_ms) } })
     }
     let bytes: u64 = 0
     for chunk in j.chunks { bytes += chunk.len() }
-    let session = microlytics.core.Session { session: id, actor: id, first_ms: j.start, last_ms: j.start + 9000,
+    let session = microlytics.product.Session { session: id, actor: id, first_ms: j.start, last_ms: j.start + 9000,
         events: items.len(), chunks: j.chunks.len(), recording_bytes: bytes }
-    let timeline = microlytics.core.Timeline { session, events: move items, more: false }
+    let timeline = microlytics.product.Timeline { session, events: move items, more: false }
     let batch = microlytics.otlp.decode_otlp(j.otlp, 0)?
-    let result = microlytics.core.LogResult { sequence: 2, matched: 2, logs: [batch.logs[0].clone(), j.native.clone()] }
+    let result = microlytics.logs.LogResult { sequence: 2, matched: 2, logs: [batch.logs[0].clone(), j.native.clone()] }
     let env = std.sys.EnvMap.r#from([("MICROLYTICS_TOKEN", "admin")])?
     provide { std.sys.Env.Fixed(move env), http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_json(.Post, "/v1/query", 200, microlytics.core.Counts { sequence: 1, events: session.events })
+        http.ClientStubCtrl.on_json(.Post, "/v1/query", 200, microlytics.product.Counts { sequence: 1, events: session.events })
         http.ClientStubCtrl.on_json(.Post, "/v1/timeline", 200, timeline)
         http.ClientStubCtrl.on_json(.Post, "/v1/logs/query", 200, result)
         for i in 0..j.chunks.len() {

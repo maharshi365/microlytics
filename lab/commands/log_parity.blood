@@ -2,7 +2,7 @@ namespace microlytics.lab.log_parity
 
 priv struct Case {
     name: str
-    query: microlytics.core.LogQuery
+    query: microlytics.logs.LogQuery
     expected: u64 = 0
 }
 
@@ -17,7 +17,7 @@ priv struct Measurement {
     operation: str
     iteration: u64
     rows: u64
-    query: microlytics.core.LogQuery
+    query: microlytics.logs.LogQuery
     expected: u64
     matched: u64
     samples: u64
@@ -29,7 +29,7 @@ priv struct Measurement {
     elapsed_ns: u64
 }
 
-priv fn generate(i: u64, epoch: u64, seed: u64) -> microlytics.core.LogRecord fails { std.json.Bad } {
+priv fn generate(i: u64, epoch: u64, seed: u64) -> microlytics.logs.LogRecord fails { std.json.Bad } {
     let hash = std.hash.blake3("row:$seed:$i")
     // Permute each minute, with occasional records delayed by five minutes.
     let slot = i / 100 * 100 + i * 37 % 100
@@ -65,10 +65,10 @@ priv fn generate(i: u64, epoch: u64, seed: u64) -> microlytics.core.LogRecord fa
     let body: std.json.Value = if hash[16] < 85 {
         std.json.decode("{\"message\":${std.json.encode(message)},\"order\":{\"id\":$order}}")?
     } else { .Str(move message) }
-    microlytics.core.LogRecord { occurred_ms, severity, service, session, trace_id, span_id, body, attributes }
+    microlytics.logs.LogRecord { occurred_ms, severity, service, session, trace_id, span_id, body, attributes }
 }
 
-priv fn matches(row: microlytics.core.LogRecord, q: microlytics.core.LogQuery) -> bool {
+priv fn matches(row: microlytics.logs.LogRecord, q: microlytics.logs.LogQuery) -> bool {
     if row.occurred_ms < q.start_ms || row.occurred_ms >= q.end_ms { return false }
     if row.severity < q.min_severity { return false }
     if q.service is .Some(service) {
@@ -86,22 +86,22 @@ priv fn cases(epoch: u64, rows: u64, seed: u64) -> Vec<Case> fails { std.json.Ba
     let start_ms = epoch
     let end_ms = epoch + rows * 600
     [
-        Case { name: "wide", query: microlytics.core.LogQuery { start_ms, end_ms } },
-        Case { name: "narrow", query: microlytics.core.LogQuery {
+        Case { name: "wide", query: microlytics.logs.LogQuery { start_ms, end_ms } },
+        Case { name: "narrow", query: microlytics.logs.LogQuery {
             start_ms: anchor.occurred_ms, end_ms: anchor.occurred_ms + 60000 } },
-        Case { name: "common_service", query: microlytics.core.LogQuery {
+        Case { name: "common_service", query: microlytics.logs.LogQuery {
             start_ms, end_ms, service: .Some(anchor.service.clone()) } },
-        Case { name: "rare_service", query: microlytics.core.LogQuery {
+        Case { name: "rare_service", query: microlytics.logs.LogQuery {
             start_ms, end_ms, service: .Some(worker.service.clone()) } },
-        Case { name: "errors", query: microlytics.core.LogQuery { start_ms, end_ms, min_severity: 17 } },
-        Case { name: "session", query: microlytics.core.LogQuery { start_ms, end_ms, session: anchor.session } },
-        Case { name: "trace", query: microlytics.core.LogQuery {
+        Case { name: "errors", query: microlytics.logs.LogQuery { start_ms, end_ms, min_severity: 17 } },
+        Case { name: "session", query: microlytics.logs.LogQuery { start_ms, end_ms, session: anchor.session } },
+        Case { name: "trace", query: microlytics.logs.LogQuery {
             start_ms, end_ms, trace_id: .Some(anchor.trace_id.clone()) } },
-        Case { name: "combined", query: microlytics.core.LogQuery {
+        Case { name: "combined", query: microlytics.logs.LogQuery {
             start_ms: anchor.occurred_ms, end_ms: anchor.occurred_ms + 60000,
             service: .Some(anchor.service.clone()), session: anchor.session,
             trace_id: .Some(anchor.trace_id.clone()), min_severity: anchor.severity } },
-        Case { name: "absent", query: microlytics.core.LogQuery { start_ms, end_ms, service: .Some("missing") } },
+        Case { name: "absent", query: microlytics.logs.LogQuery { start_ms, end_ms, service: .Some("missing") } },
     ]
 }
 
@@ -112,7 +112,7 @@ priv fn measure(mut db: kv.KvDb, scope: microlytics.core.Scope, c: Case, data: D
     query.limit = limit
     query.full_scan = full_scan
     let start = std.perf.now_ns()
-    let answer = microlytics.core.query_logs(mut db, scope, query)?
+    let answer = microlytics.logs.query_logs(mut db, scope, query)?
     let elapsed_ns = std.perf.now_ns() - start
     let result = Measurement { operation: c.name.clone(), iteration, rows: data.rows, query, expected: c.expected,
         seed: data.seed, dataset_fingerprint: data.fingerprint.clone(),
@@ -147,7 +147,7 @@ pub fn main() fails { std.sys.IoError, kv.Error, microlytics.core.Error, std.jso
             let db = kv.KvDb.open(dir.path())?
             defer kv.KvDb.close(move db)?
             for batch in 0..rows / 500 {
-                let logs = Vec.with_capacity<microlytics.core.LogRecord>(500)
+                let logs = Vec.with_capacity<microlytics.logs.LogRecord>(500)
                 for i in batch * 500..batch * 500 + 500 {
                     let row = generate(i, epoch, seed)?
                     digest.update(std.json.encode(row))
@@ -157,7 +157,7 @@ pub fn main() fails { std.sys.IoError, kv.Error, microlytics.core.Error, std.jso
                     }
                     logs.push(move row)
                 }
-                microlytics.core.ingest_logs(mut db, scope, microlytics.core.LogBatch { logs: move logs },
+                microlytics.logs.ingest_logs(mut db, scope, microlytics.logs.LogBatch { logs: move logs },
                     .None, epoch + (batch + 1) * 300000)?
             }
             db.flush()?

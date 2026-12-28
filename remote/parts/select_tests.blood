@@ -41,15 +41,15 @@ test "selection uses counts only for complete windows and prunes disjoint actor 
         let text = std.json.encode(selection_fixture(s))
         let key = serve_column(s, text)
         let cache = PartCache {}
-        let q = microlytics.core.ActorQuery { start_ms: 10, end_ms: 23 }
+        let q = microlytics.product.ActorQuery { start_ms: 10, end_ms: 23 }
         let all = select_actors(test_bucket(), s, 2, key, q, mut cache)?
-        assert all.groups == [microlytics.core.ActorGroup { actor: 3, count: 2 },
-            microlytics.core.ActorGroup { actor: 9, count: 4 }]
+        assert all.groups == [microlytics.product.ActorGroup { actor: 3, count: 2 },
+            microlytics.product.ActorGroup { actor: 9, count: 4 }]
         assert all.bytes_supplied == text.len() + 32 && http.ClientStubCtrl.requests().len() == 2
         q.at_sequence = .Some(1)
         q.actors = .Some([9, 9])
         let first = select_actors(test_bucket(), s, 2, key, q, mut cache)?
-        assert first.sequence == 1 && first.groups == [microlytics.core.ActorGroup { actor: 9, count: 2 }]
+        assert first.sequence == 1 && first.groups == [microlytics.product.ActorGroup { actor: 9, count: 2 }]
         assert first.bytes_supplied == text.len() + 50
         q.at_sequence = .None
         q.actors = .Some([10, 2])
@@ -64,16 +64,16 @@ test "selection joins across spans and applies half open time bounds to both sid
         let text = std.json.encode(selection_fixture(s))
         let key = serve_column(s, text)
         let cache = PartCache {}
-        let q = microlytics.core.ActorQuery { start_ms: 10, end_ms: 22,
+        let q = microlytics.product.ActorQuery { start_ms: 10, end_ms: 22,
             name: .Some("a"), join_name: .Some("b"), actors: .Some([9]) }
         let joined = select_actors(test_bucket(), s, 2, key, q, mut cache)?
-        assert joined.groups == [microlytics.core.ActorGroup { actor: 9, count: 2 }]
+        assert joined.groups == [microlytics.product.ActorGroup { actor: 9, count: 2 }]
         assert joined.bytes_supplied == text.len() + 108
         q.start_ms = 20
         q.end_ms = 23
         q.name = .Some("b")
         let repeated = select_actors(test_bucket(), s, 2, key, q, mut cache)?
-        assert repeated.groups == [microlytics.core.ActorGroup { actor: 9, count: 4 }]
+        assert repeated.groups == [microlytics.product.ActorGroup { actor: 9, count: 4 }]
         assert repeated.bytes_supplied == text.len() + 58 && repeated.scanned == 3
     }
 }
@@ -83,7 +83,7 @@ test "selection validates the complete index before requesting columns" {
         let s = microlytics.core.Scope { project: 11, environment: 4 }
         let index = selection_fixture(s)
         let cache = PartCache {}
-        let q = microlytics.core.ActorQuery { start_ms: 0, end_ms: 20, at_sequence: .Some(1) }
+        let q = microlytics.product.ActorQuery { start_ms: 0, end_ms: 20, at_sequence: .Some(1) }
         index.scope.project = 12
         let foreign = serve_column(s, std.json.encode(index))
         assert try { select_actors(test_bucket(), s, 2, foreign, q, mut cache)?; false }
@@ -102,7 +102,7 @@ test "selection rejects duplicate count keys and truncated actor objects" {
         let s = microlytics.core.Scope { project: 11, environment: 4 }
         let index = selection_fixture(s)
         let cache = PartCache {}
-        let q = microlytics.core.ActorQuery { start_ms: 0, end_ms: 23 }
+        let q = microlytics.product.ActorQuery { start_ms: 0, end_ms: 23 }
         let counts = std.bytes.Bytes.new()
         let pairs: Vec<u64> = [3, 1, 3, 1, 9, 4]
         for word in pairs { counts.push_u64_le(word) }
@@ -123,8 +123,8 @@ test "selection enforces the row limit before fetching a counts projection" {
         let s = microlytics.core.Scope { project: 11, environment: 4 }
         let index = selection_fixture(s)
         let cache = PartCache {}
-        let q = microlytics.core.ActorQuery { start_ms: 0, end_ms: 23 }
-        let state = Selection { result: microlytics.core.ActorResult { sequence: 2, scanned: 9999995 } }
+        let q = microlytics.product.ActorQuery { start_ms: 0, end_ms: 23 }
+        let state = Selection { result: microlytics.product.ActorResult { sequence: 2, scanned: 9999995 } }
         assert try { select_part(mut state, test_bucket(), s, index.parts[0], 2, q, mut cache)?; false }
             catch { microlytics.core.Error.Limit => true, _ => ? }
         assert http.ClientStubCtrl.requests().is_empty()

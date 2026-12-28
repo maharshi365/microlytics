@@ -15,8 +15,8 @@ test "live checkpoint retries failures, skips unchanged data and detects recordi
         attempt(store, s, b, backup)
         assert http.ClientStubCtrl.request_count() == 0
         store.with { mut db =>
-            let row = microlytics.core.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
-            microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 13)?
+            let row = microlytics.product.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
+            microlytics.product.ingest(mut db, s, microlytics.product.Batch { events: [move row] }, 13)?
         }
         http.ClientStubCtrl.on_get(head, 403, b.secret)
         attempt(store, s, b, backup)
@@ -24,9 +24,9 @@ test "live checkpoint retries failures, skips unchanged data and detects recordi
         assert failed.last_error == "Denied"
         assert failed.generation.is_empty() && failed.last_success_ms == 0 && failed.sequence == 0
         store.with { mut db =>
-            let log = microlytics.core.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") }
-            microlytics.core.ingest_logs(mut db, s, microlytics.core.LogBatch { logs: [move log] }, .None, 14)?
-            microlytics.core.append_chunk(mut db, s, 9, 0, "recording")?
+            let log = microlytics.logs.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") }
+            microlytics.logs.ingest_logs(mut db, s, microlytics.logs.LogBatch { logs: [move log] }, .None, 14)?
+            microlytics.product.append_chunk(mut db, s, 9, 0, "recording")?
         }
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.on_get(head, 404, "")
@@ -39,7 +39,7 @@ test "live checkpoint retries failures, skips unchanged data and detects recordi
         http.ClientStubCtrl.clear_requests()
         attempt(store, s, b, backup)
         assert http.ClientStubCtrl.request_count() == 0
-        store.with { mut db => microlytics.core.erase_recording(mut db, s, 9)? }
+        store.with { mut db => microlytics.product.erase_recording(mut db, s, 9)? }
         attempt(store, s, b, backup)
         let stale = backup.with { mut state => state.clone() }
         assert stale.last_error == "Stale" && stale.recording_revision == 1

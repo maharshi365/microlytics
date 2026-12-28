@@ -1,0 +1,32 @@
+namespace microlytics.otlp
+
+test "native log queries distinguish inherited and overridden OTLP sessions" {
+    provide { std.sys.MemFs } {
+        let data = """
+        {"resourceLogs":[{"resource":{"attributes":[
+          {"key":"service.name","value":{"stringValue":"checkout"}},
+          {"key":"session.id","value":{"stringValue":"41"}}]},
+          "scopeLogs":[{"scope":{"name":"payments"},"logRecords":[
+            {"timeUnixNano":"1700000000000123456","body":{"stringValue":"started"}},
+            {"timeUnixNano":"1700000000000654321","body":{"stringValue":"declined"},
+             "attributes":[{"key":"session.id","value":{"intValue":"42"}}]}
+          ]}]}]}
+        """
+        let db = kv.KvDb.open("otlp-sessions")?
+        defer kv.KvDb.close(move db)?
+        let scope = microlytics.core.Scope { project: 1, environment: 0 }
+        let batch = decode_otlp(data, 1700000001000)?
+        assert microlytics.logs.ingest_logs(mut db, scope, batch, .None, 1700000001000)?.accepted == 2
+        let q = microlytics.logs.LogQuery { start_ms: 1700000000000, end_ms: 1700000000001,
+            service: .Some("checkout"), session: .Some(41) }
+        let inherited = microlytics.logs.query_logs(mut db, scope, q)?
+        assert inherited.matched == 1 && inherited.logs[0].body.as_str() == .Some("started")
+        q.session = .Some(42)
+        let overridden = microlytics.logs.query_logs(mut db, scope, q)?
+        assert overridden.matched == 1 && overridden.logs.len() == 1
+        let row = overridden.logs[0]
+        assert row.body.as_str() == .Some("declined") && row.time_unix_nano == "1700000000000654321"
+        assert row.session == .Some(42) && row.service == "checkout"
+        assert row.instrumentation.get("name")?.as_str() == .Some("payments")
+    }
+}

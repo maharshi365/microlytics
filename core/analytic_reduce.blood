@@ -1,0 +1,82 @@
+namespace microlytics.core
+
+@derive(Copy)
+priv struct ColumnTerm {
+    column: u64
+    literal: i64 = 0
+    subtract: bool = false
+}
+
+priv fn column_term(expr: ValueExpr) -> Option<ColumnTerm> {
+    if expr.kind != "int" { return .None }
+    if expr.op == "column" { return .Some(ColumnTerm { column: expr.column }) }
+    if (expr.op != "+" && expr.op != "-") || expr.args.len() != 2 { return .None }
+    let left: u64 = if expr.op == "+" && expr.args[0].op == "literal" { 1 } else { 0 }
+    if expr.args[left].op != "column" || expr.args[1 - left].op != "literal" { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(expr.args[1 - left].text)
+    let .Some(literal) = parsed else { return .None }
+    .Some(ColumnTerm { column: expr.args[left].column, literal, subtract: expr.op == "-" })
+}
+
+priv struct ColumnSummary {
+    column: u64
+    total: std.bigint.BigInt
+    low: i64
+    high: i64
+    first_low: u64
+    first_high: u64
+}
+
+// On an invalid or wider input, let the original expression evaluator decide
+// which error (if any) applies, including the order of per-row failures.
+priv fn summarize_column(values: Vec<str>, column: u64, rows: Vec<u64>) -> Option<ColumnSummary> {
+    let wide = std.bigint.BigInt.zero()
+    let partial: i64 = 0
+    let low: i64 = std.i64.MAX
+    let high: i64 = std.i64.MIN
+    let .Some(first) = rows.get_cloned(0) else { return .None }
+    let first_low = first
+    let first_high = first
+    for row in rows {
+        let .Some(text) = values.get_view(row) else { return .None }
+        let parsed: Option<i64> = try std.num.parse_i64(text)
+        let .Some(n) = parsed else { return .None }
+        if n < low { low = n; first_low = row }
+        if n > high { high = n; first_high = row }
+        let sum: Option<i64> = try partial.checked_add(n)
+        if sum is .Some(next) {
+            partial = next
+        } else {
+            wide = wide.add(std.bigint.BigInt.from_i64(partial))
+            partial = n
+        }
+    }
+    let total = wide.add(std.bigint.BigInt.from_i64(partial))
+    .Some(ColumnSummary { column, total: move total, low, high, first_low, first_high })
+}
+
+priv fn shifted_bound(value: i64, term: ColumnTerm) -> i64 fails { Error } {
+    if term.subtract { return value.checked_sub(term.literal) ?? fail Error.Limit }
+    value.checked_add(term.literal) ?? fail Error.Limit
+}
+
+priv fn summary_cell(values: Vec<str>, summary: ColumnSummary, term: ColumnTerm, op: Reduction, count: u64) -> QueryCell fails { Error } {
+    // Translation is monotone. Both endpoints must fit before adjusting the
+    // total, even when an overflowing row would cancel out in the sum.
+    let low = shifted_bound(summary.low, term)?
+    let high = shifted_bound(summary.high, term)?
+    if op == .Min || op == .Max {
+        let row = if op == .Min { summary.first_low } else { summary.first_high }
+        let n = if op == .Min { low } else { high }
+        let text = if term.literal == 0 { values[row].clone() } else { "$n" }
+        return QueryCell { text: move text, number: std.bigint.BigInt.from_i64(n), numeric: true }
+    }
+    let total = if term.literal == 0 {
+        summary.total.clone()
+    } else {
+        let delta = std.bigint.BigInt.from_i64(term.literal).mul(std.bigint.BigInt.from_u64(count))
+        if term.subtract { summary.total.sub(delta) } else { summary.total.add(delta) }
+    }
+    let divisor: u64 = if op == .Avg { count } else { 1 }
+    QueryCell { text: total.to_str(), number: move total, divisor, numeric: true }
+}

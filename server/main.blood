@@ -10,7 +10,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
         let db = kv.KvDb.open(args[1])?
         defer kv.KvDb.close(move db)?
         if args[0] == "compact" {
-            let stats = microlytics.core.compact(mut db, scope, std.u64.MAX)?
+            let stats = microlytics.product.compact(mut db, scope, std.u64.MAX)?
             std.sys.Stdio.write_out("${std.json.encode(stats)}\n")?
             return 0
         }
@@ -22,7 +22,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
         provide { http.DnsLookup, http.ClientFetch(config) } {
             let result = try {
                 if args[0] == "checkpoint" {
-                    microlytics.core.compact(mut db, scope, std.u64.MAX)?
+                    microlytics.product.compact(mut db, scope, std.u64.MAX)?
                     microlytics.remote.checkpoint(mut db, scope, bucket)?
                 } else {
                     microlytics.remote.restore(mut db, scope, bucket)?

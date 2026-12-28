@@ -131,6 +131,18 @@ priv layer EphemeralListener: std.sys.Net needs { std.sys.Net } {
     ..
 }
 
+test "a caller can constrain and reuse a parsed query across relations" {
+    let stmt = microlytics.core.parse_select("SELECT city FROM sales ORDER BY city")?
+    stmt.limit = 1
+    let data = microlytics.core.Relation {
+        names: ["city"], kinds: ["text"], columns: [["Paris", "London"]]
+    }
+    assert stmt.execute(data, "sales")? == [["London"]]
+    data.columns = [["Rome", "Berlin"]]
+    assert stmt.execute(data, "sales")? == [["Berlin"]]
+    assert try { stmt.execute(data, "other")?; false } catch { microlytics.core.Error.Invalid => true, _ => ? }
+}
+
 test "analytics serve drains on termination and closes its signal watcher" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs, std.sys.Signals.Test, PendingTerm, EphemeralListener } {

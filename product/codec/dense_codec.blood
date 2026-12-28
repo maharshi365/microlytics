@@ -1,0 +1,45 @@
+namespace microlytics.product
+
+priv fn dense_start(first: u64) -> bool {
+    first % 500 == 1 && first <= std.u64.MAX - 499
+}
+
+priv fn dense_row_valid(actor: u64, session: u64, time: u64) -> bool {
+    actor != 0 && session != 0 && time != std.u64.MAX
+}
+
+priv fn encode_dense(events: [Event]) -> Vec<u8> fails { microlytics.core.Error } {
+    if events.len() != 500 { fail .Invalid }
+    let first = events[0].id
+    let name = events[0].name
+    if !dense_start(first) || name.is_empty() || name.len() > 128 { fail .Invalid }
+    let out = std.bytes.Bytes.with_capacity(10 + name.len() + 500 * 24)
+    out.push_byte(1)
+    out.push_u64_le(first)
+    out.push_byte(name.len().to_u8())
+    out.push_str(name)
+    for i in 0..500 {
+        let e = events[i]
+        if e.id != first + i || e.name != name || !(e.properties is .Null) { fail .Invalid }
+        if !dense_row_valid(e.actor, e.session, e.occurred_ms) { fail .Invalid }
+        out.push_u64_le(e.actor)
+        out.push_u64_le(e.session)
+        out.push_u64_le(e.occurred_ms)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn dense_event(data: [u8], id: u64) -> Event fails { microlytics.core.Error } {
+    if data.len() < 10 || data[0] != 1 { fail .Corrupt }
+    let len = data[9].to_u64()
+    if len == 0 || len > 128 || data.len() != 10 + len + 500 * 24 { fail .Corrupt }
+    let first = std.bytes.load_u64_le(data, 1)
+    if !dense_start(first) || id < first || id - first >= 500 { fail .Corrupt }
+    let .Ok(name) = try std.text.from_utf8_slice(data[10..10 + len]) else { fail .Corrupt }
+    let pos = 10 + len + (id - first) * 24
+    let actor = std.bytes.load_u64_le(data, pos)
+    let session = std.bytes.load_u64_le(data, pos + 8)
+    let time = std.bytes.load_u64_le(data, pos + 16)
+    if !dense_row_valid(actor, session, time) { fail .Corrupt }
+    Event { id, actor, session, occurred_ms: time, name: move name }
+}

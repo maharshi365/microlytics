@@ -51,14 +51,14 @@ priv fn blocks(db: kv.KvDb, root: str, mut counters: CheckpointCounters) -> Vec<
     db.scan_prefix_each_while(root) { key, value =>
         let length = 8 + key.len() + value.len()
         total += length
-        if length > microlytics.core.MAX_OBJECT_BYTES || total > MAX_CHECKPOINT || key.len() <= root.len() {
+        if length > microlytics.product.MAX_OBJECT_BYTES || total > MAX_CHECKPOINT || key.len() <= root.len() {
             oversized = true
             false
         } else if !observe_counter(mut counters, key[root.len()..key.len()], value) {
             invalid = true
             false
         } else {
-            if page.len() > 0 && (family != key[root.len()] || page.len() + length > microlytics.core.MAX_OBJECT_BYTES) {
+            if page.len() > 0 && (family != key[root.len()] || page.len() + length > microlytics.product.MAX_OBJECT_BYTES) {
                 let finished = std.mem.replace(mut page, std.bytes.Bytes.new())
                 pages.push(std.bytes.Bytes.into_vec(move finished))
             }

@@ -1,0 +1,9 @@
+Package {
+    name: "microlytics.logs"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "microlytics.core", caps: [.Fs] }
+        Dep { name: "kv", source: .Blood, caps: [.Fs] }
+    ]
+}

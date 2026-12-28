@@ -2,5 +2,9 @@ Package {
     name: "microlytics.otlp"
     version: "0.1.0"
     caps: [.Fs]
-    deps: [Dep { name: "microlytics.core", caps: [.Fs] }]
+    deps: [
+        Dep { name: "microlytics.core", caps: [.Fs] }
+        Dep { name: "microlytics.logs", caps: [.Fs] }
+    ]
+    test_deps: [Dep { name: "kv", source: .Blood, caps: [.Fs] }]
 }

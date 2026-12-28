@@ -17,7 +17,7 @@ priv fn locate_batches(root: str, sequence: u64, pages: [Vec<u8>]) -> Vec<BatchL
     let total: u64 = 0
     for p in 0..pages.len() {
         let data = pages[p].view_of()
-        if data.len() > microlytics.core.MAX_OBJECT_BYTES { fail .TooLarge }
+        if data.len() > microlytics.product.MAX_OBJECT_BYTES { fail .TooLarge }
         total += data.len()
         if total > MAX_CHECKPOINT { fail .TooLarge }
         if data.is_empty() { fail .Damaged }
@@ -55,7 +55,7 @@ priv fn locate_batches(root: str, sequence: u64, pages: [Vec<u8>]) -> Vec<BatchL
 
 priv fn publish_part_object(b: Bucket, root: str, move data: Vec<u8>, mut verified: Set<str>) -> str
     needs { http.Client, std.sys.Clock } fails { Remote } {
-    if data.len() > microlytics.core.MAX_OBJECT_BYTES { fail .TooLarge }
+    if data.len() > microlytics.product.MAX_OBJECT_BYTES { fail .TooLarge }
     let key = digest(data)
     if !verified.contains(key) {
         publish_block(b, "${root}parts/$key", move data, key)?
@@ -78,10 +78,10 @@ priv fn actor_counts(mut ids: Vec<u64>, limit: u64) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move counts)
 }
 
-priv fn batch_granule(data: [u8], compacted: bool, i: u64) -> microlytics.core.Granule
+priv fn batch_granule(data: [u8], compacted: bool, i: u64) -> microlytics.product.Granule
     fails { microlytics.core.Error } {
-    if compacted { return microlytics.core.granule(microlytics.core.part_at(data, i)?)? }
-    microlytics.core.granule(data)?
+    if compacted { return microlytics.product.granule(microlytics.product.part_at(data, i)?)? }
+    microlytics.product.granule(data)?
 }
 
 priv fn publish_part(b: Bucket, root: str, pages: [Vec<u8>], locations: [BatchLocation],
@@ -96,7 +96,7 @@ priv fn publish_part(b: Bucket, root: str, pages: [Vec<u8>], locations: [BatchLo
         let loc = locations[i]
         let data = pages[loc.page][loc.start..loc.end]
         let .Ok(g) = try batch_granule(data, loc.compacted, i) else { fail .Damaged }
-        let .Ok(decoded) = try microlytics.core.decode_actors(g.actors, g.rows) else { fail .Damaged }
+        let .Ok(decoded) = try microlytics.product.decode_actors(g.actors, g.rows) else { fail .Damaged }
         for id in decoded { ids.push(id) }
         actors.push_bytes(g.actors)
         times.push_bytes(g.times)
@@ -128,7 +128,7 @@ priv fn publish_parts(b: Bucket, s: microlytics.core.Scope, sequence: u64, pages
         let part = publish_part(b, root, pages, locations[start..end], mut verified)?
         if start != 0 { size += 1 }
         size += std.json.encode(part).len()
-        if size > microlytics.core.MAX_OBJECT_BYTES { fail .TooLarge }
+        if size > microlytics.product.MAX_OBJECT_BYTES { fail .TooLarge }
         index.parts.push(move part)
         start = end
     }

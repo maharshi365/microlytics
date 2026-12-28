@@ -1,0 +1,314 @@
+namespace microlytics.logs
+
+priv fn log_row(at: u64) -> LogRecord {
+    LogRecord { occurred_ms: at, severity: 17, service: "api", session: .Some(7),
+        trace_id: "ABCDEF0123456789abcdef0123456789", span_id: "0123456789abcdef",
+        body: .Str("timeout"), resource: .Str("host"), instrumentation: .Str("sdk"),
+        time_unix_nano: "${at}000001", severity_text: "ERROR" }
+}
+
+test "invalid log batches leave no rows sequence or retry key" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("bad-logs")?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 1, environment: 0 }
+        let bad = [LogRecord { occurred_ms: 1, severity: 25 },
+            LogRecord { occurred_ms: 1, trace_id: "abcdef0123456789abcdef012345678x" },
+            LogRecord { occurred_ms: 1, span_id: "abc" }]
+        for r in bad {
+            let batch = LogBatch { logs: [log_row(0), r.clone()] }
+            assert try { ingest_logs(mut db, s, batch, .Some("key"), 2)?; false }
+                catch { microlytics.core.Error.Invalid => true, _ => ? }
+        }
+        let large = LogBatch { logs: Vec.filled<LogRecord>(501, log_row(0)) }
+        assert try { ingest_logs(mut db, s, large, .None, 2)?; false } catch { microlytics.core.Error.Limit => true, _ => ? }
+        let text = "a"
+        for i in 0..16 { text.push(text.clone()) }
+        let row = LogRecord { occurred_ms: 0, body: .Str(text[0..32768].clone()) }
+        let total = LogBatch { logs: Vec.filled<LogRecord>(128, row) }
+        assert try { ingest_logs(mut db, s, total, .None, 2)?; false } catch { microlytics.core.Error.Limit => true, _ => ? }
+        let big = LogBatch { logs: [LogRecord { occurred_ms: 0, body: .Str(move text) }] }
+        assert try { ingest_logs(mut db, s, big, .None, 2)?; false } catch { microlytics.core.Error.Limit => true, _ => ? }
+        assert db.get("${microlytics.core.prefix(s)}l/r/1/0")?.is_none()
+        assert db.get("${microlytics.core.prefix(s)}l/z/1")?.is_none()
+        assert query_logs(mut db, s, LogQuery { start_ms: 0, end_ms: 2 })?.sequence == 0
+        assert ingest_logs(mut db, s, LogBatch { logs: [log_row(0)] }, .Some("key"), 3)?.accepted == 1
+    }
+}
+
+test "log projection counts exact half-open matches without reading unsampled bodies" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-query")?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 1, environment: 0 }
+        let quiet = log_row(12)
+        quiet.severity = 16
+        let worker = log_row(12)
+        worker.service = "worker"
+        let detached = log_row(12)
+        detached.session = .None
+        let unrelated = log_row(12)
+        unrelated.trace_id = "abcdef0123456789abcdef0123456780"
+        let batch = LogBatch { logs: [log_row(9), log_row(20), quiet, worker, detached, unrelated,
+            log_row(10), log_row(19)] }
+        ingest_logs(mut db, s, batch, .None, 30)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(20)] }, .None, 31)?
+        let q = LogQuery { start_ms: 10, end_ms: 20, min_severity: 17, service: .Some("api"),
+            trace_id: .Some("abcdef0123456789ABCDEF0123456789"), session: .Some(7), limit: 1 }
+        let remove = kv.WriteBatch.new()
+        remove.delete("${microlytics.core.prefix(s)}l/r/1/7")
+        db.write_batch(remove)?
+        let result = query_logs(mut db, s, q)?
+        assert result.matched == 2 && result.logs.len() == 1 && result.logs[0].occurred_ms == 10
+        assert result.batches_skipped == 1 && result.rows_scanned == 8 && result.sample_bytes > 0
+        q.full_scan = true
+        let full = query_logs(mut db, s, q)?
+        assert full.matched == result.matched && std.json.encode(full.logs) == std.json.encode(result.logs)
+        assert full.rows_scanned == 9 && full.index_bytes == 0 && full.batches_skipped == 0
+        q.full_scan = false
+        q.limit = 0
+        let count = query_logs(mut db, s, q)?
+        assert count.matched == 2 && count.logs.is_empty() && count.sample_bytes == 0
+        q.limit = 2
+        assert try { query_logs(mut db, s, q)?; false } catch { microlytics.core.Error.Corrupt => true, _ => ? }
+        q.limit = 501
+        assert try { query_logs(mut db, s, q)?; false } catch { microlytics.core.Error.Limit => true, _ => ? }
+        q.limit = 0
+        q.trace_id = .Some("")
+        assert try { query_logs(mut db, s, q)?; false } catch { microlytics.core.Error.Invalid => true, _ => ? }
+    }
+}
+
+test "log bounds prune disordered batches before loading projections and match full scans" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-bounds")?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 1, environment: 0 }
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(90), log_row(20)] }, .None, 100)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(25), log_row(10), log_row(22)] }, .None, 101)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(9), log_row(3)] }, .None, 102)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(19), log_row(1)] }, .None, 103)?
+        let q = LogQuery { start_ms: 10, end_ms: 20 }
+        let fast = query_logs(mut db, s, q)?
+        assert fast.index_bytes == 64 && fast.batches_skipped == 2 && fast.rows_scanned == 5
+        assert fast.matched == 2 && fast.logs[0].occurred_ms == 10 && fast.logs[1].occurred_ms == 19
+        let root = "${microlytics.core.prefix(s)}l/"
+        let .Some(second) = db.get("${root}p/2")? else { fail microlytics.core.Error.Corrupt }
+        let .Some(fourth) = db.get("${root}p/4")? else { fail microlytics.core.Error.Corrupt }
+        assert fast.projection_bytes == second.len() + fourth.len()
+        q.full_scan = true
+        let full = query_logs(mut db, s, q)?
+        assert full.matched == fast.matched && std.json.encode(full.logs) == std.json.encode(fast.logs)
+        assert full.index_bytes == 0 && full.batches_skipped == 0 && full.rows_scanned == 9
+        assert full.projection_bytes > fast.projection_bytes
+        q.full_scan = false
+        let remove = kv.WriteBatch.new()
+        remove.delete("${root}z/1")
+        remove.delete("${root}z/4")
+        db.write_batch(remove)?
+        let fallback = query_logs(mut db, s, q)?
+        assert fallback.index_bytes == 32 && fallback.rows_scanned == 7 && fallback.batches_skipped == 1
+        assert fallback.projection_bytes > fast.projection_bytes && fallback.matched == full.matched
+        assert std.json.encode(fallback.logs) == std.json.encode(full.logs)
+        let drop = kv.WriteBatch.new()
+        drop.delete("${root}p/3")
+        db.write_batch(drop)?
+        assert query_logs(mut db, s, q)?.matched == 2
+        q.full_scan = true
+        assert try { query_logs(mut db, s, q)?; false } catch { microlytics.core.Error.Corrupt => true, _ => ? }
+    }
+}
+
+test "log bounds reject malformed values only when the query uses the index" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("bad-log-bounds")?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 1, environment: 0 }
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(10)] }, .None, 11)?
+        let q = LogQuery { start_ms: 0, end_ms: 11 }
+        let write = kv.WriteBatch.new()
+        write.put("${microlytics.core.prefix(s)}l/z/1", "short")
+        db.write_batch(write)?
+        assert try { query_logs(mut db, s, q)?; false } catch { microlytics.core.Error.Corrupt => true, _ => ? }
+        let reverse = std.bytes.Bytes.new()
+        reverse.push_u64_le(15)
+        reverse.push_u64_le(10)
+        let bad = kv.WriteBatch.new()
+        bad.put("${microlytics.core.prefix(s)}l/z/1", reverse.view_of())
+        db.write_batch(bad)?
+        assert try { query_logs(mut db, s, q)?; false } catch { microlytics.core.Error.Corrupt => true, _ => ? }
+        q.full_scan = true
+        assert query_logs(mut db, s, q)?.matched == 1
+        let all = query_logs(mut db, s, LogQuery { start_ms: 0, end_ms: std.u64.MAX })?
+        assert all.index_bytes == 0 && all.matched == 1
+        let value = std.bytes.Bytes.new()
+        value.push_u64_le(100001)
+        let huge = kv.WriteBatch.new()
+        huge.put("${microlytics.core.prefix(s)}l/sequence", value.view_of())
+        db.write_batch(huge)?
+        assert try { query_logs(mut db, s, q)?; false } catch { microlytics.core.Error.Limit => true, _ => ? }
+    }
+}
+
+test "wide log queries bypass batch bounds and track late arrivals" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-range")?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 1, environment: 0 }
+        for i in 0..8 {
+            ingest_logs(mut db, s, LogBatch { logs: [log_row(20 + i)] }, .None, 100)?
+        }
+        let q = LogQuery { start_ms: 20, end_ms: 28, limit: 0 }
+        let wide = query_logs(mut db, s, q)?
+        assert wide.index_bytes == 24 && wide.matched == 8 && wide.sample_bytes == 0
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(10)] }, .None, 101)?
+        let late = query_logs(mut db, s, q)?
+        assert late.index_bytes == 24 + 9 * 16 && late.batches_skipped == 1 && late.matched == 8
+        q.start_ms = 10
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(28)] }, .None, 102)?
+        let edge = query_logs(mut db, s, q)?
+        assert edge.index_bytes == 24 + 10 * 16 && edge.batches_skipped == 1 && edge.matched == 9
+        q.end_ms = 29
+        q.limit = 3
+        let covered = query_logs(mut db, s, q)?
+        q.full_scan = true
+        let full = query_logs(mut db, s, q)?
+        assert covered.index_bytes == 24 && full.index_bytes == 0 && covered.matched == 10
+        assert covered.projection_bytes == full.projection_bytes && covered.matched == full.matched
+        assert std.json.encode(covered.logs) == std.json.encode(full.logs)
+    }
+}
+
+test "missing partial and stale log ranges preserve matches and fall back to batch bounds" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-range-fallback")?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 1, environment: 0 }
+        let key = "${microlytics.core.prefix(s)}l/range"
+        for i in 0..8 {
+            ingest_logs(mut db, s, LogBatch { logs: [log_row(10 + i)] }, .None, 100)?
+        }
+        let .Some(old) = db.get(key)? else { fail microlytics.core.Error.Corrupt }
+        let remove = kv.WriteBatch.new()
+        remove.delete(key)
+        db.write_batch(remove)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(1)] }, .None, 101)?
+        let q = LogQuery { start_ms: 1, end_ms: 18 }
+        let missing = query_logs(mut db, s, q)?
+        assert missing.index_bytes == 9 * 16 && missing.matched == 9
+        let partial = kv.WriteBatch.new()
+        partial.put(key, "short")
+        db.write_batch(partial)?
+        let short = query_logs(mut db, s, q)?
+        assert short.index_bytes == 5 + 9 * 16 && short.matched == 9
+        let stale = kv.WriteBatch.new()
+        stale.put(key, old)
+        db.write_batch(stale)?
+        let fallback = query_logs(mut db, s, q)?
+        assert fallback.index_bytes == 24 + 9 * 16 && fallback.matched == 9
+        assert std.json.encode(fallback.logs) == std.json.encode(missing.logs)
+        q.end_ms = 2
+        let narrow = query_logs(mut db, s, q)?
+        assert narrow.matched == 1 && narrow.logs[0].occurred_ms == 1 && narrow.batches_skipped == 8
+    }
+}
+
+test "log pages count skipped batches and retry against a pinned snapshot" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-pages")?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 1, environment: 0 }
+        let batch = LogBatch { logs: [log_row(18), log_row(19)] }
+        ingest_logs(mut db, s, batch, .Some("first"), 30)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(20)] }, .None, 31)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(10)] }, .None, 32)?
+        let q = LogQuery { start_ms: 10, end_ms: 20, limit: 1, max_batches: .Some(1) }
+        let first = query_logs(mut db, s, q)?
+        assert first.sequence == 3 && first.through_sequence == 1 && first.next_after_sequence == .Some(1)
+        assert first.matched == 2 && first.logs.len() == 1 && first.logs[0].occurred_ms == 18
+        q.at_sequence = .Some(first.sequence)
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(11)] }, .None, 33)?
+        assert ingest_logs(mut db, s, batch, .Some("first"), 34)?.duplicates == 2
+        assert std.json.encode(query_logs(mut db, s, q)?) == std.json.encode(first)
+        q.after_sequence = first.through_sequence
+        let skipped = query_logs(mut db, s, q)?
+        assert skipped.matched == 0 && skipped.rows_scanned == 0 && skipped.batches_skipped == 1
+        assert skipped.through_sequence == 2 && skipped.next_after_sequence == .Some(2)
+        q.after_sequence = skipped.through_sequence
+        let last = query_logs(mut db, s, q)?
+        assert last.sequence == 3 && last.through_sequence == 3 && last.next_after_sequence.is_none()
+        assert last.matched == 1 && last.logs[0].occurred_ms == 10
+        q.after_sequence = last.through_sequence
+        let empty = query_logs(mut db, s, q)?
+        assert empty.through_sequence == 3 && empty.matched == 0 && empty.next_after_sequence.is_none()
+        q.at_sequence = .None
+        q.max_batches = .None
+        let late = query_logs(mut db, s, q)?
+        assert late.sequence == 4 && late.matched == 1 && late.logs[0].occurred_ms == 11
+    }
+}
+
+test "log pages reject future cuts reversed ranges and invalid batch limits" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-page-errors")?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 1, environment: 0 }
+        let q = LogQuery { start_ms: 0, end_ms: 20, at_sequence: .Some(1) }
+        assert try { query_logs(mut db, s, q)?; false } catch { microlytics.core.Error.Behind => true, _ => ? }
+        q.at_sequence = .Some(0)
+        q.after_sequence = 1
+        assert try { query_logs(mut db, s, q)?; false } catch { microlytics.core.Error.Invalid => true, _ => ? }
+        q.after_sequence = 0
+        q.max_batches = .Some(0)
+        assert try { query_logs(mut db, s, q)?; false } catch { microlytics.core.Error.Invalid => true, _ => ? }
+        q.max_batches = .Some(100001)
+        assert try { query_logs(mut db, s, q)?; false } catch { microlytics.core.Error.Limit => true, _ => ? }
+    }
+}
+
+test "log queries bound work by requested batches even at the maximum sequence" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-page-high")?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 1, environment: 0 }
+        let value = std.bytes.Bytes.new()
+        value.push_u64_le(std.u64.MAX - 2)
+        let write = kv.WriteBatch.new()
+        write.put("${microlytics.core.prefix(s)}l/sequence", value.view_of())
+        db.write_batch(write)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(12)] }, .None, 30)?
+        ingest_logs(mut db, s, LogBatch { logs: [log_row(10)] }, .None, 31)?
+        let q = LogQuery { start_ms: 0, end_ms: 20 }
+        assert try { query_logs(mut db, s, q)?; false } catch { microlytics.core.Error.Limit => true, _ => ? }
+        q.after_sequence = std.u64.MAX - 2
+        q.max_batches = .Some(1)
+        let first = query_logs(mut db, s, q)?
+        assert first.sequence == std.u64.MAX && first.next_after_sequence == .Some(std.u64.MAX - 1)
+        assert first.matched == 1 && first.logs[0].occurred_ms == 12
+        q.after_sequence = first.through_sequence
+        q.max_batches = .Some(100000)
+        let last = query_logs(mut db, s, q)?
+        assert last.through_sequence == std.u64.MAX && last.next_after_sequence.is_none()
+        assert last.matched == 1 && last.logs[0].occurred_ms == 10
+        q.max_batches = .None
+        assert query_logs(mut db, s, q)?.matched == 1
+    }
+}
+
+test "log sample byte limit preserves exact counts across batches" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("log-sample-limit")?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 1, environment: 0 }
+        let text = "a"
+        for i in 0..15 { text.push(text.clone()) }
+        let row = LogRecord { occurred_ms: 1, body: .Str(move text) }
+        let size = std.json.encode(row).len()
+        let batch = LogBatch { logs: Vec.filled<LogRecord>(65, row) }
+        ingest_logs(mut db, s, batch, .None, 2)?
+        ingest_logs(mut db, s, batch, .None, 3)?
+        let result = query_logs(mut db, s, LogQuery { start_ms: 0, end_ms: 2, limit: 130 })?
+        assert result.matched == 130 && result.samples_truncated
+        assert result.logs.len() == 4194304 / size && result.sample_bytes == result.logs.len() * size
+    }
+}

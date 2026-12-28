@@ -34,23 +34,23 @@ priv struct BulkInput { pub batches: Vec<BatchInput> }
 @derive(std.Json)
 priv struct BulkResult { pub receipts: Vec<microlytics.core.Receipt> }
 
-priv fn event_batch(move input: BatchInput) -> microlytics.core.Batch {
-    let events = Vec.with_capacity<microlytics.core.Event>(input.events.len())
+priv fn event_batch(move input: BatchInput) -> microlytics.product.Batch {
+    let events = Vec.with_capacity<microlytics.product.Event>(input.events.len())
     for e in move input.events {
-        events.push(microlytics.core.Event {
+        events.push(microlytics.product.Event {
             id: e.id, actor: e.actor, session: e.session, occurred_ms: e.occurred_ms,
             name: move e.name, properties: move e.properties
         })
     }
-    microlytics.core.Batch { events }
+    microlytics.product.Batch { events }
 }
 
-priv fn bulk_batches(req: http.Request) -> Vec<microlytics.core.Batch> fails { microlytics.core.Error } {
+priv fn bulk_batches(req: http.Request) -> Vec<microlytics.product.Batch> fails { microlytics.core.Error } {
     let .Ok(input) = try req.json<BulkInput>() else { fail .Invalid }
     let count = input.batches.len()
     if count == 0 { fail .Invalid }
     if count > BULK_BATCHES { fail .Limit }
-    let batches = Vec.with_capacity<microlytics.core.Batch>(count)
+    let batches = Vec.with_capacity<microlytics.product.Batch>(count)
     for batch in move input.batches {
         if batch.events.len() > BATCH_ROWS { fail .Limit }
         batches.push(event_batch(move batch))
@@ -66,7 +66,7 @@ priv fn receive(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, r
     if req.route_id == EVENTS {
         let .Ok(input) = try req.json<BatchInput>() else { fail .Invalid }
         let batch = event_batch(move input)
-        let receipt = store.with { mut db => microlytics.core.ingest(mut db, scope, batch, ms)? }
+        let receipt = store.with { mut db => microlytics.product.ingest(mut db, scope, batch, ms)? }
         return http.Response.json(200, receipt)
     }
     if req.route_id == COLUMNS || req.route_id == NATIVE {
@@ -74,15 +74,15 @@ priv fn receive(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, r
             if !uncompressed(req, "application/octet-stream") {
                 return problem(NATIVE, 415, "format", "Expected uncompressed application/octet-stream")
             }
-            microlytics.core.decode_native(req.body_bytes())?
+            microlytics.product.decode_native(req.body_bytes())?
         } else {
-            let .Ok(input) = try req.json<microlytics.core.EventColumns>() else { fail .Invalid }
+            let .Ok(input) = try req.json<microlytics.product.EventColumns>() else { fail .Invalid }
             if input.ids.len() > BATCH_ROWS * BULK_BATCHES { fail .Limit }
             move input
         }
         let receipts = store.with { mut db =>
             if db.is_poisoned() { fail kv.Error.Poisoned }
-            microlytics.core.ingest_vectors(mut db, scope, columns, ms, dense)?
+            microlytics.product.ingest_vectors(mut db, scope, columns, ms, dense)?
         }
         return http.Response.json(200, BulkResult { receipts })
     }
@@ -91,7 +91,7 @@ priv fn receive(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, r
         let times = Vec.filled<u64>(batches.len(), ms)
         let receipts = store.with { mut db =>
             if db.is_poisoned() { fail kv.Error.Poisoned }
-            microlytics.core.ingest_group(mut db, scope, batches, times)?
+            microlytics.product.ingest_group(mut db, scope, batches, times)?
         }
         return http.Response.json(200, BulkResult { receipts })
     }
@@ -104,9 +104,9 @@ priv fn receive(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, r
         if export.logs.is_empty() { return ack() }
         move export
     } else {
-        let .Ok(native) = try req.json<microlytics.core.LogBatch>() else { fail .Invalid }
+        let .Ok(native) = try req.json<microlytics.logs.LogBatch>() else { fail .Invalid }
         move native
     }
-    let receipt = store.with { mut db => microlytics.core.ingest_logs(mut db, scope, batch, key, ms)? }
+    let receipt = store.with { mut db => microlytics.logs.ingest_logs(mut db, scope, batch, key, ms)? }
     if req.route_id == OTLP { ack() } else { http.Response.json(200, receipt) }
 }

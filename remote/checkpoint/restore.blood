@@ -58,7 +58,7 @@ priv fn download(mut writes: kv.WriteBatch, b: Bucket, manifest: Manifest, gener
     for key in manifest.blocks {
         let page = request(b, "${root}blocks/$key", .None, .None)?
         bytes += page.body.len()
-        if page.status != 200 || page.body.is_empty() || page.body.len() > microlytics.core.MAX_OBJECT_BYTES ||
+        if page.status != 200 || page.body.is_empty() || page.body.len() > microlytics.product.MAX_OBJECT_BYTES ||
             bytes > manifest.bytes || digest(page.body) != key { fail .Damaged }
         unpack(mut writes, page.body, root, mut counters, mode)?
     }

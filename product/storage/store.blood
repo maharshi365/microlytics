@@ -1,0 +1,57 @@
+namespace microlytics.product
+
+@derive(std.Json, Eq)
+pub struct Event {
+    pub id: u64
+    pub actor: u64
+    pub session: u64
+    pub occurred_ms: u64
+    pub name: str
+    pub properties: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct Batch { pub events: Vec<Event> }
+
+@derive(std.Json, Copy)
+pub struct Session {
+    pub actor: u64
+    pub session: u64
+    pub first_ms: u64
+    pub last_ms: u64
+    pub events: u64 = 0
+    pub chunks: u64 = 0
+    pub recording_bytes: u64 = 0
+    pub erased: bool = false
+}
+
+priv fn read_session(mut db: kv.KvDb, key: [u8], mut data: std.bytes.Bytes) -> Option<Session>
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    data.clear()
+    if !db.get_into(key, mut data)? { return .None }
+    .Some(decode_session_record(data.view_of())?)
+}
+
+// Writer-local policy. Restoring a checkpoint must not change how this process writes.
+priv fn binary_enabled(mut db: kv.KvDb, root: str) -> bool needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    let .Some(value) = db.get("config/binary/$root")? else { return false }
+    if value.len() != 1 || value[0] != 1 { fail microlytics.core.Error.Corrupt }
+    true
+}
+
+pub fn binary_writes(mut db: kv.KvDb, s: microlytics.core.Scope, enabled: bool)
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    let root = microlytics.core.prefix(s)
+    if binary_enabled(mut db, root)? == enabled { return }
+    let writes = kv.WriteBatch.new()
+    if enabled { writes.put("config/binary/$root", [1]) }
+    else { writes.delete("config/binary/$root") }
+    db.write_batch_with(writes, .Stable)?
+}
+
+pub fn session(mut db: kv.KvDb, s: microlytics.core.Scope, id: u64) -> Session
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    let data = std.bytes.Bytes.new()
+    let .Some(value) = read_session(mut db, "${microlytics.core.prefix(s)}s/$id", mut data)? else { fail .Missing }
+    value
+}

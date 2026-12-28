@@ -1,0 +1,173 @@
+namespace microlytics.core
+
+priv fn expr_like(value: str, pattern: str) -> bool {
+    let i: u64 = 0
+    let p: u64 = 0
+    let wildcard: u64 = 0
+    let retry: u64 = 0
+    while i < value.len() {
+        if p < pattern.len() && pattern.byte(p) == '%' {
+            p += 1
+            wildcard = p
+            retry = i
+            continue
+        }
+        if p < pattern.len() {
+            let any = pattern.byte(p) == '_'
+            if pattern.byte(p) == 92 && p + 1 < pattern.len() { p += 1 }
+            let actual = std.text.decode_char(value, i)
+            let expected = std.text.decode_char(pattern, p)
+            if any || actual.c == expected.c {
+                p += expected.len
+                i += actual.len
+                continue
+            }
+        }
+        if wildcard == 0 { return false }
+        retry += std.text.decode_char(value, retry).len
+        i = retry
+        p = wildcard
+    }
+    while p < pattern.len() && pattern.byte(p) == '%' { p += 1 }
+    p == pattern.len()
+}
+
+priv fn expr_replace(value: str, pattern: regex.Matcher, replacement: str) -> str fails { Error } {
+    let result = ""
+    let last: u64 = 0
+    for captures in pattern.captures_all(value) {
+        let .Some(span) = captures.get(0) else { fail .Corrupt }
+        if !value.is_char_boundary(span.lo) || !value.is_char_boundary(span.hi) { fail .Invalid }
+        result.push(value[last..span.lo])
+        let start: u64 = 0
+        for i in 0..replacement.len() {
+            if replacement.byte(i) == 92 && i + 1 < replacement.len() &&
+                std.text.is_ascii_digit(replacement.byte(i + 1)) {
+                result.push(replacement[start..i])
+                let index = (replacement.byte(i + 1) - 48).to_u64()
+                if captures.get(index) is .Some(group) {
+                    if !value.is_char_boundary(group.lo) || !value.is_char_boundary(group.hi) { fail .Invalid }
+                    result.push(value[group.lo..group.hi])
+                }
+                start = i + 2
+            }
+        }
+        result.push(replacement[start..replacement.len()])
+        last = span.hi
+    }
+    result.push(value[last..value.len()])
+    move result
+}
+
+priv fn expr_int(text: str) -> i64 fails { Error } {
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    let .Some(n) = parsed else { fail .Corrupt }
+    n
+}
+
+priv fn expr_arithmetic(op: str, a: i64, b: i64) -> str fails { Error } {
+    if (op == "/" || op == "%") && b == 0 { fail .Invalid }
+    let result: Option<i64> = try {
+        match op {
+            "+" => a.checked_add(b)?
+            "-" => a.checked_sub(b)?
+            "*" => a.checked_mul(b)?
+            "/" => a.checked_div(b)?
+            "%" => a.checked_rem(b)?
+            _ => a.checked_neg()?
+        }
+    }
+    let .Some(n) = result else { fail .Limit }
+    "$n"
+}
+
+priv fn expr_column(data: Relation, column: u64, row: u64) -> view str from { data } fails { Error } {
+    if column >= data.columns.len() || row >= data.columns[column].len() { fail .Corrupt }
+    data.columns[column][row]
+}
+
+priv fn eval_value(data: Relation, expr: ValueExpr, row: u64) -> str fails { Error } {
+    if expr.op == "literal" { return expr.text.clone() }
+    if expr.op == "column" {
+        return expr_column(data, expr.column, row)?.to_owned()
+    }
+    if expr.op == "case" {
+        let branch: u64 = if expr_test(data, expr.args[0], row)? { 1 } else { 2 }
+        return eval_value(data, expr.args[branch], row)?
+    }
+    let value = eval_value(data, expr.args[0], row)?
+    if expr.op == "length" { return "${value.len()}" }
+    if expr.op == "regexp_replace" { return expr_replace(value, expr.patterns[0], expr.text)? }
+    if expr.op == "extract" || expr.op == "date_trunc" {
+        if value.len() != 19 || !value.is_char_boundary(14) || !value.is_char_boundary(16) { fail .Corrupt }
+        let minute = expr_int(value[14..16])?
+        if minute < 0 || minute >= 60 { fail .Corrupt }
+        if expr.op == "extract" { return "$minute" }
+        return "${value[0..16]}:00"
+    }
+    let rhs: i64 = if expr.op == "neg" { 0 } else { expr_int(eval_value(data, expr.args[1], row)?)? }
+    expr_arithmetic(expr.op, expr_int(value)?, rhs)?
+}
+
+priv fn expr_test(data: Relation, expr: ValueExpr, row: u64) -> bool fails { Error } {
+    if expr.op == "or" {
+        return expr_test(data, expr.args[0], row)? || expr_test(data, expr.args[1], row)?
+    }
+    if expr.op == "and" {
+        return expr_test(data, expr.args[0], row)? && expr_test(data, expr.args[1], row)?
+    }
+    if expr.op == "case" {
+        let branch: u64 = if expr_test(data, expr.args[0], row)? { 1 } else { 2 }
+        return expr_test(data, expr.args[branch], row)?
+    }
+    if expr.args[0].op == "column" {
+        return expr_test_lhs(data, expr, row, expr_column(data, expr.args[0].column, row)?)?
+    }
+    expr_test_lhs(data, expr, row, eval_value(data, expr.args[0], row)?)?
+}
+
+priv fn expr_order(lhs: str, rhs: str, numeric: bool) -> Ordering fails { Error } {
+    if numeric { return expr_int(lhs)?.cmp(expr_int(rhs)?) }
+    lhs.cmp(rhs)
+}
+
+priv fn expr_test_lhs(data: Relation, expr: ValueExpr, row: u64, lhs: str) -> bool fails { Error } {
+    if expr.op == "like" || expr.op == "not like" {
+        let matched = match expr.like_mode {
+            .Exact => lhs == expr.text
+            .Prefix => lhs.starts_with(expr.text)
+            .Suffix => lhs.ends_with(expr.text)
+            .Substring => lhs.contains(expr.text)
+            .General => expr_like(lhs, expr.text)
+        }
+        return matched != (expr.op == "not like")
+    }
+    let numeric = expr.args[0].kind == "int"
+    for i in 1..expr.args.len() {
+        let order = if expr.args[i].op == "literal" {
+            expr_order(lhs, expr.args[i].text, numeric)?
+        } else {
+            expr_order(lhs, eval_value(data, expr.args[i], row)?, numeric)?
+        }
+        match expr.op {
+            "in" | "not in" => { if order == .Equal { return expr.op == "in" } }
+            "between" | "not between" => {
+                if i == 1 && order == .Less { return expr.op == "not between" }
+                if i == 2 { return (order != .Greater) != (expr.op == "not between") }
+            }
+            "=" => return order == .Equal
+            "<>" => return order != .Equal
+            "!=" => return order != .Equal
+            "<" => return order == .Less
+            ">" => return order == .Greater
+            "<=" => return order != .Greater
+            ">=" => return order != .Less
+            _ => fail .Invalid
+        }
+    }
+    expr.op == "not in"
+}
+
+priv fn eval_predicate(data: Relation, pred: Predicate, row: u64) -> bool fails { Error } {
+    expr_test(data, pred.root, row)?
+}

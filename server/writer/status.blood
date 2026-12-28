@@ -4,7 +4,7 @@ priv fn health(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope) ->
     needs { std.sys.Fs } {
     let ok = store.with { mut db =>
         if db.is_poisoned() { return false }
-        let local: Option<microlytics.core.LocalStatus> = try microlytics.core.status(mut db, scope)
+        let local: Option<microlytics.product.LocalStatus> = try microlytics.product.status(mut db, scope)
         local.is_some()
     }
     http.Response.json(if ok { 200 } else { 503 }, microlytics.contracts.Health { ok })
@@ -33,7 +33,7 @@ priv struct RemoteStatus {
 priv struct ServiceStatus {
     pub deployment_id: str
     pub role: str
-    pub local: microlytics.core.LocalStatus
+    pub local: microlytics.product.LocalStatus
     pub remote: RemoteStatus
 }
 
@@ -48,7 +48,7 @@ priv fn service_status(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.S
             last_success_ms: state.last_success_ms, last_error: state.last_error.clone(), backed_up: false
         }
     }
-    let local = store.with { mut db => microlytics.core.status(mut db, scope)? }
+    let local = store.with { mut db => microlytics.product.status(mut db, scope)? }
     remote.backed_up = remote.enabled && remote.last_error.is_empty() &&
         !remote.generation.is_empty() && remote.last_success_ms > 0 &&
         remote.sequence == local.sequence && remote.log_sequence == local.log_sequence &&

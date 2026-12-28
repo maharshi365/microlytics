@@ -9,7 +9,7 @@ priv fn publish_changed(store: std.sync.Mutex<kv.KvDb>, s: microlytics.core.Scop
     needs { std.sys.Fs, std.sys.Clock, http.Client }
     fails { kv.Error, microlytics.core.Error, microlytics.remote.Remote } {
     let captured: Option<microlytics.remote.Capture> = store.with { mut db =>
-        let local = microlytics.core.status(mut db, s)?
+        let local = microlytics.product.status(mut db, s)?
         if previous.last_error.is_empty() && local.sequence == previous.sequence &&
             local.log_sequence == previous.log_sequence && local.recording_revision == previous.recording_revision {
             return .None
