@@ -1,0 +1,149 @@
+namespace microlytics.custom
+
+priv struct SqlCase {
+    sql: str
+    expected: Vec<Vec<str>>
+}
+
+priv fn ledger_cases() -> Vec<SqlCase> {
+    [
+        SqlCase {
+            sql: "SELECT label, units AS qty FROM ledger WHERE active = 'true'
+                ORDER BY qty DESC, label LIMIT 3 OFFSET 1"
+            expected: [["aa", "5"], ["aa", "5"], ["b", "2"]]
+        },
+        SqlCase {
+            sql: "SELECT length(label) AS size, SUM(units + 1) AS total, AVG(units), COUNT(*)
+                FROM ledger WHERE active = 'true' GROUP BY size HAVING COUNT(*) >= 2 ORDER BY total DESC"
+            expected: [["2", "12", "5", "2"], ["1", "3", "0.5", "2"]]
+        },
+        SqlCase {
+            sql: "SELECT DISTINCT label, units AS qty FROM ledger ORDER BY qty DESC, label LIMIT 3 OFFSET 1"
+            expected: [["aa", "5"], ["b", "2"], ["aa", "0"]]
+        },
+        SqlCase {
+            sql: "SELECT COUNT(label), COUNT(DISTINCT label), SUM(DISTINCT units), AVG(DISTINCT units),
+                MIN(units), MAX(units) FROM ledger"
+            expected: [["8", "4", "12", "2", "-3", "9"]]
+        },
+        SqlCase {
+            sql: "SELECT \"label\" AS \"user\"\" name\", COUNT(*) FROM \"ledger\"
+                WHERE \"label\" = 'O''Neil' OR \"label\" = '' GROUP BY \"label\" ORDER BY \"user\"\" name\""
+            expected: [["", "1"], ["O'Neil", "1"]]
+        },
+        SqlCase {
+            sql: "SELECT units FROM ledger WHERE label = 'aa' AND units < 0 ORDER BY units"
+            expected: []
+        },
+        SqlCase {
+            sql: "SELECT label, COUNT(*) FROM ledger WHERE units > 9 GROUP BY label"
+            expected: []
+        },
+        SqlCase {
+            sql: "SELECT COUNT(*), COUNT(DISTINCT label), SUM(units) FROM ledger WHERE units > 9"
+            expected: [["0", "0", "0"]]
+        },
+    ]
+}
+
+test "persisted SQL matches independent ledger rows after append and reopen with and without indexes" {
+    provide { std.sys.MemFs } {
+        let data = microlytics.core.Relation {
+            names: ["label", "units", "active"]
+            kinds: ["text", "int", "text"]
+            columns: [
+                ["aa", "b", "", "aa", "b", "O'Neil", "aa", "b"],
+                ["5", "-1", "-3", "0", "2", "9", "5", "2"],
+                ["true", "true", "false", "false", "true", "true", "true", "false"],
+            ]
+        }
+        for path in ["plain", "indexed"] {
+            {
+                let db = microlytics.core.Engine.open(path)?
+                defer microlytics.core.Engine.close(move db)?
+                let spec = microlytics.core.TableSpec.new()
+                    .column("label", .Text).column("units", .Int64).column("active", .Boolean)
+                if path == "indexed" {
+                    spec.indexes = [
+                        microlytics.core.IndexSpec { column: "label", kind: .Inverted },
+                        microlytics.core.IndexSpec { column: "active", kind: .Bitmap },
+                        microlytics.core.IndexSpec { column: "units", kind: .Sparse },
+                    ]
+                }
+                db.create("ledger", spec)?
+                db.append("ledger", microlytics.core.RecordBatch { columns: [
+                    .Text(["aa", "b", ""]), .Signed([5, -1, -3]), .Boolean([true, true, false])
+                ] })?
+                db.append("ledger", microlytics.core.RecordBatch { columns: [
+                    .Text(["aa", "b"]), .Signed([0, 2]), .Boolean([false, true])
+                ] })?
+                assert db.sql("SELECT units FROM ledger WHERE label = 'aa' ORDER BY units")? == [["0"], ["5"]]
+            }
+            {
+                let db = microlytics.core.Engine.open(path)?
+                defer microlytics.core.Engine.close(move db)?
+                db.append("ledger", microlytics.core.RecordBatch { columns: [
+                    .Text(["O'Neil", "aa", "b"]), .Signed([9, 5, 2]), .Boolean([true, true, false])
+                ] })?
+            }
+            let db = microlytics.core.Engine.open(path)?
+            defer microlytics.core.Engine.close(move db)?
+            for sample in ledger_cases() {
+                let rows = microlytics.core.execute_select(data, "ledger", sample.sql)?
+                assert rows == sample.expected
+                assert db.sql(sample.sql)? == rows
+            }
+            for sql in [
+                "SELECT SUM(label) FROM ledger",
+                "SELECT label, COUNT(*) FROM ledger",
+                "SELECT DISTINCT label FROM ledger ORDER BY units",
+                "SELECT missing FROM ledger WHERE units > 9",
+            ] {
+                assert try { microlytics.core.execute_select(data, "ledger", sql)?; false } catch {
+                    microlytics.core.Error.Invalid => true, _ => ?
+                }
+                assert try { db.sql(sql)?; false } catch { microlytics.core.Error.Invalid => true, _ => ? }
+            }
+        }
+    }
+}
+
+test "persisted SQL preserves signed extremes, adjacent wide keys and sums above i64" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("wide")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("edges", microlytics.core.TableSpec.new().column("n", .Int64).column("id", .UInt64))?
+        db.append("edges", microlytics.core.RecordBatch { columns: [
+            .Signed([std.i64.MAX, std.i64.MIN]), .Unsigned([9007199254740993, 0])
+        ] })?
+        db.append("edges", microlytics.core.RecordBatch { columns: [
+            .Signed([std.i64.MAX - 1]), .Unsigned([9007199254740992])
+        ] })?
+        let data = microlytics.core.Relation {
+            names: ["n", "id"]
+            kinds: ["int", "int"]
+            columns: [
+                ["9223372036854775807", "-9223372036854775808", "9223372036854775806"],
+                ["9007199254740993", "0", "9007199254740992"],
+            ]
+        }
+        for sample in [
+            SqlCase {
+                sql: "SELECT n FROM edges ORDER BY id"
+                expected: [["-9223372036854775808"], ["9223372036854775806"], ["9223372036854775807"]]
+            },
+            SqlCase {
+                sql: "SELECT n FROM edges WHERE id > 9007199254740992"
+                expected: [["9223372036854775807"]]
+            },
+            SqlCase {
+                sql: "SELECT SUM(n), AVG(n), COUNT(DISTINCT n) FROM edges WHERE n > 0"
+                expected: [["18446744073709551613", "9223372036854775806.5", "2"]]
+            },
+        ] {
+            let rows = microlytics.core.execute_select(data, "edges", sample.sql)?
+            assert rows == sample.expected
+            assert db.sql(sample.sql)? == rows
+        }
+    }
+}
