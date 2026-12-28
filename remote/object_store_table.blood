@@ -1,0 +1,74 @@
+namespace microlytics.remote
+
+priv fn table_address(name: str) -> str fails { Remote } {
+    if name.len() > 255 || name.trim().is_empty() { fail .Config }
+    digest(std.text.ascii_lower_str(name))
+}
+
+/// Export one table and conditionally advance its pointer from the writer's
+/// previous pin. A failed export leaves the current pointer untouched.
+pub fn publish_table(mut engine: microlytics.core.Engine, b: Bucket, name: str, parent: SnapshotParent)
+    -> SnapshotHead needs { std.sys.Fs, http.Client, std.sys.Clock }
+    fails { kv.Error, microlytics.core.Error, Remote } {
+    let address = table_address(name)?
+    if parent is .After(version) && !checkpoint_digest(version) { fail Remote.Config }
+    let bytes = engine.export_table(name) { key, pack =>
+        put_object(b, "tables", key, pack.to_vec())?
+    }?
+    let manifest = digest(bytes)
+    put_object(b, "tables", manifest, move bytes)?
+    publish_current(b, "tables", address, parent, manifest)?
+}
+
+pub struct RemoteTable {
+    pub head: SnapshotHead
+    priv bucket: Bucket
+    priv table: microlytics.core.ObjectTable
+    priv cache: microlytics.core.ImmutableCache
+}
+
+/// Pin the current manifest. Use a trusted, disposable directory owned by
+/// this worker alone. Reopen to see a newly published version.
+pub fn open_table(b: Bucket, name: str, worker_dir: str)
+    -> RemoteTable needs { std.sys.Fs, http.Client, std.sys.Clock }
+    fails { microlytics.core.Error, Remote } {
+    if worker_dir.trim().is_empty() { fail Remote.Config }
+    let .Some(head) = read_current(b, "tables", table_address(name)?)? else { fail Remote.Empty }
+    let bytes = read_object(b, "tables", head.manifest)?
+    let table = microlytics.core.ObjectTable.open(head.manifest, bytes)?
+    let stored = try { std.json.Cursor.new(bytes).field("table")?.as_str()? }
+        catch { _ => fail Remote.Damaged }
+    if !std.text.eq_ignore_ascii_case(name, stored) { fail Remote.Damaged }
+    let cache = microlytics.core.ImmutableCache.open(worker_dir, 268435456)
+    RemoteTable { head, bucket: b.clone(), table, cache }
+}
+
+/// Per-query counters exclude pointer and manifest reads during open.
+pub struct RemoteQuery {
+    pub rows: Vec<Vec<str>>
+    pub data_gets: u64
+    pub data_bytes: u64
+    pub cache_hits: u64
+}
+
+pub fn RemoteTable.sql(mut reader: RemoteTable, sql: str)
+    -> RemoteQuery needs { std.sys.Fs, http.Client, std.sys.Clock }
+    fails { microlytics.core.Error, Remote } {
+    query_table(reader.table, reader.bucket, sql, mut reader.cache)?
+}
+
+priv fn query_table(table: microlytics.core.ObjectTable, b: Bucket, sql: str, mut cache: microlytics.core.ImmutableCache)
+    -> RemoteQuery needs { std.sys.Fs, http.Client, std.sys.Clock }
+    fails { microlytics.core.Error, Remote } {
+    let before = cache.stats().hits
+    let data_gets: u64 = 0
+    let data_bytes: u64 = 0
+    let rows = table.sql_cached(sql, mut cache) { key, offset, length =>
+        let total = table.object_length(key)?
+        let bytes = read_range(b, "tables", key, offset, length, total)?
+        data_gets += 1
+        data_bytes += bytes.len()
+        move bytes
+    }?
+    RemoteQuery { rows, data_gets, data_bytes, cache_hits: cache.stats().hits - before }
+}

@@ -54,7 +54,7 @@ pub fn publish_snapshot(b: Bucket, space: str, table: str, parent: SnapshotParen
 }
 
 priv fn head_key(space: str, table: str) -> str fails { Remote } {
-    if !object_space(space) || !object_space(table) { fail .Config }
+    if !object_space(space) || (!object_space(table) && !checkpoint_digest(table)) { fail .Config }
     "heads/$space/$table"
 }
 

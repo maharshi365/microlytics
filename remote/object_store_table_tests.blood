@@ -1,0 +1,65 @@
+namespace microlytics.remote
+
+priv fn publish_sales(b: Bucket) -> (SnapshotHead, str, Vec<u8>, str)
+    needs { std.sys.Fs, std.sys.Clock, http.Client, http.ClientStubCtrl }
+    fails { kv.Error, microlytics.core.Error, Remote } {
+    let engine = microlytics.core.Engine.open("writer")?
+    defer microlytics.core.Engine.close(move engine)?
+    let spec = microlytics.core.TableSpec.new().column("units", .UInt64).column("paid", .Boolean)
+    engine.create("daily_sales", spec)?
+    engine.append("daily_sales", microlytics.core.RecordBatch { columns: [
+        .Unsigned([4, 7]), .Boolean([true, false])
+    ] })?
+    let data: Vec<u8> = []
+    let bytes = engine.export_table("daily_sales") { key, pack =>
+        data = pack.to_vec()
+        http.ClientStubCtrl.on_put("/tests/objects/tables/$key", 200, "")
+    }?
+    let manifest = digest(bytes)
+    let meta = "/tests/objects/tables/$manifest"
+    let path = "heads/tables/${digest("daily_sales")}"
+    http.ClientStubCtrl.on_put(meta, 200, "")
+    http.ClientStubCtrl.on_bytes(.Get, .Exact { path: meta.clone() }, 200, move bytes)
+    http.ClientStubCtrl.on_put("/tests/$path", 200, "")
+    let pin = publish_table(mut engine, b, "DAILY_SALES", .Create)?
+    (move pin, move manifest, move data, move path)
+}
+
+test "published table reopens without writer and counts merged data GETs and verified cache hits" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), std.sys.MemFs } {
+        let b = test_bucket()
+        let (pin, manifest, data, path) = publish_sales(b)?
+        let head = "v1 $path - $manifest"
+        assert pin.version == digest(head) && pin.manifest == manifest
+        let headers = http.ClientHeaders.new()
+        headers.set("etag", "\"published\"")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get), matcher: .Exact { path: "/tests/$path" },
+            reply: .Ok { status: 200, headers, body: std.bytes.of_str(head) },
+        })
+        let size = data.len()
+        let range = http.ClientHeaders.new()
+        range.set("Content-Range", "bytes 0-${size - 1}/$size")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get), matcher: .Exact { path: "/tests/objects/tables/${digest(data)}" },
+            reply: .Ok { status: 206, headers: move range, body: move data },
+        })
+        let sql = "SELECT sum(units) FROM daily_sales WHERE paid = 'true'"
+        for cold in [true, false] {
+            http.ClientStubCtrl.clear_requests()
+            let reader = open_table(b, "daily_sales", "worker")?
+            assert reader.head.version == pin.version
+            let result = reader.sql(sql)?
+            assert result.rows == [["4"]]
+            if cold {
+                assert result.data_gets == 1 && result.data_bytes == size && result.cache_hits == 0
+                assert http.ClientStubCtrl.request_count() == 3
+            } else {
+                assert result.data_gets == 0 && result.data_bytes == 0 && result.cache_hits == 2
+                assert http.ClientStubCtrl.request_count() == 2
+            }
+            let count = reader.sql("SELECT count(*) FROM daily_sales")?
+            assert count.rows == [["2"]] && count.data_gets == 0 && count.cache_hits == 0
+        }
+    }
+}
