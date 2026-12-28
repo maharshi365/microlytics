@@ -114,11 +114,15 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
         if config.role is .Reader { return serve_reader(scope, port.to_u16(), addr, token, bucket)? }
         .Some(move bucket)
     } else { .None }
+    let .Some(db_config) = memtable_config(std.sys.Env.var("MICROLYTICS_MEMTABLE_MIB")) else {
+        std.sys.Stdio.eprintln("invalid MICROLYTICS_MEMTABLE_MIB (expected an integer from 16 to 256)")
+        return 2
+    }
     let recordings = std.sys.Env.var("MICROLYTICS_RECORDINGS") == .Some("1")
     // Linux worker threads must inherit the blocked signal mask.
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer std.sys.Signals.close(move signals)?
-    let store = std.sync.Mutex.new(kv.KvDb.open(args[1])?)
+    let store = std.sync.Mutex.new(kv.KvDb.open_with(args[1], db_config)?)
     defer close(move store)?
     let _ = store.with { mut db => microlytics.core.status(mut db, scope)? }
     let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
@@ -280,6 +284,29 @@ test "gateway control token is independent of admin and optional writer" {
     assert !update_token_valid("$control ", admin, .None)
     assert !update_token_valid(admin, admin, .None)
     assert !update_token_valid(writer, admin, .Some(writer.clone()))
+}
+
+priv fn memtable_config(value: Option<str>) -> Option<kv.Config> {
+    let .Some(text) = value else { return .Some(kv.Config {}) }
+    let mib = std.num.parse_u64(text) ?? 0
+    if mib < 16 || mib > 256 { return .None }
+    .Some(kv.Config { memtable_bytes: mib * 1024 * 1024 })
+}
+
+test "memtable uses the KV default when unset and converts inclusive MiB limits to bytes" {
+    let defaults = kv.Config {}
+    let .Some(unset) = memtable_config(.None) else { assert false; return }
+    let .Some(low) = memtable_config(.Some("16")) else { assert false; return }
+    let .Some(high) = memtable_config(.Some("256")) else { assert false; return }
+    assert unset.memtable_bytes == defaults.memtable_bytes
+    assert low.memtable_bytes == 16777216
+    assert high.memtable_bytes == 268435456
+}
+
+test "memtable rejects malformed, overflowing and out-of-range MiB values" {
+    for text in ["", "abc", "-16", "16.5", "64MiB", "0", "15", "257", "18446744073709551632"] {
+        assert memtable_config(.Some(text.clone())).is_none()
+    }
 }
 
 priv fn bulk_enabled(value: Option<str>) -> Option<bool> {
