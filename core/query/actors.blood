@@ -289,7 +289,10 @@ pub fn actor_counts(mut db: kv.KvDb, s: Scope, q: ActorQuery) -> ActorResult
         for i in 0..take { actor_part(mut state, q, part_at(block, i)?)? }
         index += WIDTH
     }
-    if cut == current {
+    let pending_end = if !q.full_scan && (q.start_ms != 0 || q.end_ms != std.u64.MAX) {
+        scan_pending_windows(mut db, root, mut state, q, packed, cut)?
+    } else { cut }
+    if pending_end == current {
         let fault: Option<Error> = .None
         db.scan_prefix_each_while("${root}p/") { _key, data =>
             if (try actor_part(mut state, q, data)) is .Err(err) {
@@ -299,8 +302,9 @@ pub fn actor_counts(mut db: kv.KvDb, s: Scope, q: ActorQuery) -> ActorResult
         }?
         if fault is .Some(err) { fail err }
     } else {
-        for i in packed..cut {
-            actor_part(mut state, q, load_block(mut db, root, i, sealed)?)?
+        for i in packed..pending_end {
+            let .Some(part) = db.get("${root}p/${i + 1}")? else { fail Error.Corrupt }
+            actor_part(mut state, q, part)?
         }
     }
     finish_actors(move state, q.join_name.is_some())?

@@ -7,7 +7,7 @@ priv fn analytics_key(suffix: [u8]) -> bool {
     if suffix.len() > 7 && same(suffix[0..7], "totals/") { return true }
     if suffix.len() >= 2 && suffix[1] == '/' {
         let family = suffix[0]
-        return family == 'c' || family == 'p' || family == 'z' || family == 'l'
+        return family == 'c' || family == 'p' || family == 'z' || family == 'l' || family == 'w'
     }
     same(suffix, "sequence") || same(suffix, "sealed") || same(suffix, "recording_revision") ||
         same(suffix, "actor_totals")

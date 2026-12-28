@@ -160,6 +160,7 @@ priv fn put_dense(mut tx: Ingestion, root: str, first: u64, now_ms: u64, data: [
     fails { Error } {
     tx.sequence += 1
     if tx.binary {
+        track_bounds(mut tx.pending_bounds, projection)
         let packed = compact_dense(data)?
         tx.writes.put("${root}d/$first", packed)
         if packed[0] == 2 {
