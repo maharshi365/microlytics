@@ -1,0 +1,84 @@
+namespace microlytics.core
+
+priv fn packed_actor_fixture(name: str, high: u64) -> Vec<u8> fails { Error } {
+    let events = codec_events(1, name)
+    for i in 0..500 {
+        events[i].actor = if i < 100 || i >= 400 { 1 } else if i < 300 { 65 } else { high }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(std.u64.MAX)
+    out.push_bytes(compact_dense(encode_dense(events)?)?)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn packed_actor_result(parts: Vec<Vec<u8>>, q: ActorQuery, packed: bool)
+    -> ActorResult fails { Error } {
+    let state = ActorScan { result: ActorResult { sequence: parts.len() } }
+    if q.actors is .Some(ids) {
+        if ids.len() == 1 { state.single = .Some(ids[0]) }
+        else {
+            for id in ids {
+                state.actor_mask = state.actor_mask | actor_bit(id)
+                state.counts.ensure(id, Multiplicity {})
+            }
+        }
+    }
+    for part in parts {
+        if packed { packed_actor_part(mut state, q, part)? }
+        else { actor_part(mut state, q, unpack_projection(part)?)? }
+    }
+    finish_actors(move state, q.join_name.is_some())?
+}
+
+test "packed actor runs match expanded groups, single, IN and joins" {
+    let parts: Vec<Vec<u8>> = [packed_actor_fixture("view", 129)?, packed_actor_fixture("buy", std.u64.MAX)?,
+        packed_actor_fixture("other", 129)?]
+    let bytes = parts[0].len() + parts[1].len() + parts[2].len()
+    for mask in 0..12 {
+        let q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX }
+        if mask & 1 != 0 { q.name = .Some("view") }
+        if mask & 2 != 0 { q.join_name = .Some("buy") }
+        if mask / 4 == 1 { q.actors = .Some([1]) }
+        if mask / 4 == 2 { q.actors = .Some([1, 129, 1, std.u64.MAX]) }
+        let expected = packed_actor_result(parts, q, false)?
+        let result = packed_actor_result(parts, q, true)?
+        assert result.groups == expected.groups && result.scanned == expected.scanned
+        assert result.bytes_supplied == bytes
+    }
+    let q = ActorQuery { start_ms: 100, end_ms: 301 }
+    assert packed_actor_result(parts, q, true)?.groups == packed_actor_result(parts, q, false)?.groups
+    q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX, name: .Some("view"), full_scan: true }
+    let full = packed_actor_result(parts, q, true)?
+    assert full.scanned == 1500 && full.groups == packed_actor_result(parts, q, false)?.groups
+}
+
+test "packed actor scan rejects invalid column widths, zero actors and broken framing" {
+    let part = packed_actor_fixture("x", 129)?
+    let q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX }
+    let pos: u64 = 19
+    for field in 0..3 {
+        let bad = part.clone()
+        bad[pos + 2] = 57
+        assert (try packed_actor_result([move bad], q, true)).is_err()
+        pos = dense_stream_end(part, pos)?
+    }
+    let zero = part.clone()
+    zero[22] = 0
+    assert (try packed_actor_result([move zero], q, true)).is_err()
+    let state = ActorScan { result: ActorResult { sequence: 1 } }
+    assert (try packed_actor_part(mut state, q, part[0..part.len() - 1])).is_err()
+    part.push(0)
+    assert (try packed_actor_part(mut state, q, part)).is_err()
+}
+
+test "packed actor scan enforces part and scan limits after name pruning" {
+    let part = packed_actor_fixture("view", 129)?
+    let state = ActorScan { result: ActorResult { sequence: 2, scanned: 10000000 } }
+    let q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX, name: .Some("buy") }
+    packed_actor_part(mut state, q, part)?
+    assert state.parts == 1 && state.result.scanned == 10000000 && state.result.bytes_supplied == part.len()
+    q.name = .None
+    assert try { packed_actor_part(mut state, q, part)?; false } catch { Error.Limit => true, _ => ? }
+    let empty = ActorScan { result: ActorResult { sequence: 0 } }
+    assert try { packed_actor_part(mut empty, q, part)?; false } catch { Error.Corrupt => true, _ => ? }
+}

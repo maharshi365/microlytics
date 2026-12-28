@@ -1,0 +1,69 @@
+namespace microlytics.core
+
+priv fn packed_actor_column_end(data: [u8], pos: u64) -> u64 fails { Error } {
+    let end = dense_stream_end(data, pos)?
+    let width = data[pos + 2].to_u64()
+    if width == 64 {
+        if end != pos + 3 + 500 * 8 { fail .Corrupt }
+    } else {
+        if width > 56 || end != pos + 11 + (500 * width + 7) / 8 { fail .Corrupt }
+        if width % 2 != 0 && data[end - 1] & 240 != 0 { fail .Corrupt }
+    }
+    end
+}
+
+priv fn packed_actor_run(mut state: ActorScan, filtered: bool, actor: u64, run: Multiplicity)
+    fails { Error } {
+    if state.single is .Some(id) {
+        if actor == id {
+            state.hits.left += run.left
+            state.hits.right += run.right
+        }
+        return
+    }
+    let slot = if filtered {
+        if state.actor_mask & actor_bit(actor) == 0 { return }
+        let .Some(index) = state.counts.index_of_opt(actor) else { return }
+        index
+    } else {
+        let index = state.counts.ensure(actor, Multiplicity {})
+        if index >= MAX_ACTORS { fail .Limit }
+        index
+    }
+    state.counts.with_value_mut(slot) { mut hits =>
+        hits.left += run.left
+        hits.right += run.right
+    }
+}
+
+priv fn packed_actor_part(mut state: ActorScan, q: ActorQuery, data: [u8]) fails { Error } {
+    if q.full_scan || q.start_ms != 0 || q.end_ms != std.u64.MAX {
+        return actor_part(mut state, q, unpack_projection(data)?)?
+    }
+    if !packed_projection(data) || data.len() < 9 || data[8] != 2 { fail .Corrupt }
+    let dense = data[8..data.len()]
+    let header = dense_header_size(dense)?
+    let a = packed_actor_column_end(dense, header)?
+    let s = packed_actor_column_end(dense, a)?
+    if packed_actor_column_end(dense, s)? != dense.len() { fail .Corrupt }
+    state.parts += 1
+    if state.parts > state.result.sequence { fail .Corrupt }
+    state.result.bytes_supplied += data.len()
+    let left = if q.name is .Some(name) { same(dense[10..header], name) } else { true }
+    let right = if q.join_name is .Some(name) { same(dense[10..header], name) } else { false }
+    if !left && !right { return }
+    if state.result.scanned + 500 > 10000000 { fail .Limit }
+    let actors = decode_actors(dense[header + 2..a], 500)?
+    state.result.scanned += 500
+    let start: u64 = 0
+    while start < 500 {
+        let actor = actors[start]
+        let end = start + 1
+        while end < 500 && actors[end] == actor { end += 1 }
+        let count = (end - start).to_u32()
+        packed_actor_run(mut state, q.actors.is_some(), actor, Multiplicity {
+            left: if left { count } else { 0 }, right: if right { count } else { 0 }
+        })?
+        start = end
+    }
+}

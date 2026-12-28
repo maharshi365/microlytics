@@ -371,6 +371,10 @@ test "admin SQL filters and joins ingested events by actor" {
             assert result.groups[1].actor == 2 && result.groups[1].count == 1
             let warm = sql_result(router, auth, query)?
             assert warm.scanned == 0 && warm.sequence == 1 && warm.groups == result.groups
+            let all = "{\"sql\":\"SELECT actor, count(*) FROM events GROUP BY actor\"}"
+            let grouped = sql_result(router, auth, all)?
+            assert grouped.scanned == 0 && grouped.bytes_supplied == 0 && grouped.groups.len() == 3
+            assert grouped.groups[2].actor == 3 && grouped.groups[2].count == 1
             let join = "SELECT a.actor, count(*) FROM events a JOIN events b ON a.actor = b.actor WHERE a.name = 'view' AND b.name = 'purchase' GROUP BY a.actor"
             let pairs = sql_result(router, auth, "{\"sql\":\"$join\"}")?
             assert pairs.sequence == 1 && pairs.groups.len() == 1
@@ -378,6 +382,8 @@ test "admin SQL filters and joins ingested events by actor" {
             let next = microlytics.core.Event { id: 6, actor: 2, session: 2, occurred_ms: 6, name: "purchase" }
             let data = std.json.encode(microlytics.core.Batch { events: [next] })
             assert send(router, "POST /v1/events", auth, data)?.status == 200
+            let delta = sql_result(router, auth, all)?
+            assert delta.sequence == 2 && delta.scanned == 1 && delta.groups[1].count == 2
             let updated = sql_result(router, auth, query)?
             assert updated.sequence == 2 && updated.groups.len() == 2
             assert updated.groups[0] == result.groups[0]

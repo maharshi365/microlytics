@@ -1,0 +1,47 @@
+namespace microlytics.core
+
+test "live grouping stages pending batches atomically and crosses compaction mid-block" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("live-actors")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 502, environment: 3 }
+        let view = reader_for(s)
+        let q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX }
+        binary_writes(mut db, s, true)?
+        let c = vector_rows(1000)
+        ingest_vectors(mut db, s, c, 55, true)?
+        let first = live_actors(mut db, mut view, q)?
+        assert first.scanned == 1000 && first.groups == [ActorGroup { actor: 7, count: 1000 }]
+        assert view.parts.is_empty()
+        for i in 0..63 {
+            let e = Event { id: 1001 + i, actor: 3, session: 5000, occurred_ms: i, name: "open" }
+            ingest(mut db, s, Batch { events: [move e] }, 900)?
+        }
+        assert compact(mut db, s, 1)?.through == 64
+        let key = "${prefix(s)}p/65"
+        let .Some(saved) = db.get(key)? else { fail Error.Corrupt }
+        let bad = kv.WriteBatch.new()
+        bad.put(key, "invalid")
+        db.write_batch(bad)?
+        assert try { live_actors(mut db, mut view, q)?; false } catch { Error.Corrupt => true, _ => ? }
+        assert view.actor_index.through == 2 && view.actor_index.rows == 1000
+        let repair = kv.WriteBatch.new()
+        repair.put(key, saved)
+        db.write_batch(repair)?
+        let next = live_actors(mut db, mut view, q)?
+        assert next.sequence == 65 && next.scanned == 63 && next.groups == actor_counts(mut db, s, q)?.groups
+        assert next.groups[0].actor == 3 && next.groups[0].count == 63
+        let warm = live_actors(mut db, mut view, q)?
+        assert warm.scanned == 0 && warm.bytes_supplied == 0 && warm.groups == next.groups
+        q.at_sequence = .Some(2)
+        assert live_actors(mut db, mut view, q)?.groups == first.groups
+        q.at_sequence = .None
+        q.actors = .Some([7, 7, 9999])
+        let subset = live_actors(mut db, mut view, q)?
+        assert subset.scanned == 0 && subset.groups == first.groups
+        q.name = .Some("open")
+        assert live_actors(mut db, mut view, q)?.groups.is_empty()
+    }
+}

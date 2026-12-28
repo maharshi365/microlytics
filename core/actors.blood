@@ -28,6 +28,7 @@ priv const MAX_INDEX_ACTORS: u64 = 200000
 priv struct ActorIndex {
     counts: Map<u64, u64> = Map.new<u64, u64>()
     through: u64 = 0
+    rows: u64 = 0
     bypass: bool = false
 }
 
@@ -53,6 +54,7 @@ priv fn index_actor_part(mut index: ActorIndex, data: [u8], mut result: ActorRes
         index.counts.with_value_mut(slot) { mut count => count += 1 }
     }
     index.through += 1
+    index.rows += n
     result.scanned += n
     result.bytes_supplied += data.len()
 }
@@ -60,7 +62,7 @@ priv fn index_actor_part(mut index: ActorIndex, data: [u8], mut result: ActorRes
 pub fn lookup_actors(mut reader: ReadView, q: ActorQuery) -> Option<ActorResult> fails { Error } {
     if reader.bypass || reader.actor_index.bypass || !can_lookup_actors(q) { return .None }
     let sequence = reader.parts.len()
-    if (q.at_sequence ?? sequence) != sequence { return .None }
+    if (q.at_sequence ?? sequence) != sequence || reader.actor_index.through > sequence { return .None }
     let .Some(ids) = q.actors else { return .None }
     let result = ActorResult { sequence }
     if ids.is_empty() { return .Some(move result) }
@@ -68,8 +70,13 @@ pub fn lookup_actors(mut reader: ReadView, q: ActorQuery) -> Option<ActorResult>
         index_actor_part(mut reader.actor_index, reader.parts[i], mut result)?
         if reader.actor_index.bypass { return .None }
     }
+    select_ids(reader.actor_index, ids, mut result)
+    .Some(move result)
+}
+
+priv fn select_ids(index: ActorIndex, ids: [u64], mut result: ActorResult) {
     if ids.len() == 1 {
-        if reader.actor_index.counts.lookup(ids[0]) is .Some(count) {
+        if index.counts.lookup(ids[0]) is .Some(count) {
             result.groups.push(ActorGroup { actor: ids[0], count })
         }
     } else {
@@ -77,7 +84,7 @@ pub fn lookup_actors(mut reader: ReadView, q: ActorQuery) -> Option<ActorResult>
         let ordered = true
         let previous: u64 = 0
         for actor in ids {
-            let .Some(count) = reader.actor_index.counts.lookup(actor) else { continue }
+            let .Some(count) = index.counts.lookup(actor) else { continue }
             if !seen.insert(actor) { continue }
             if actor < previous { ordered = false }
             previous = actor
@@ -85,7 +92,6 @@ pub fn lookup_actors(mut reader: ReadView, q: ActorQuery) -> Option<ActorResult>
         }
         if !ordered { result.groups.sort_by { a, b => a.actor.cmp(b.actor) } }
     }
-    .Some(move result)
 }
 
 @derive(Copy)
@@ -113,7 +119,7 @@ priv fn count_actor(mut state: ActorScan, actor: u64) fails { Error } {
 }
 
 priv fn actor_part(mut state: ActorScan, q: ActorQuery, data: [u8]) fails { Error } {
-    if packed_projection(data) { return actor_part(mut state, q, unpack_projection(data)?)? }
+    if packed_projection(data) { return packed_actor_part(mut state, q, data)? }
     if data.len() < 24 || data.len() > MAX_BATCH_BYTES { fail .Corrupt }
     state.parts += 1
     if state.parts > state.result.sequence { fail .Corrupt }
