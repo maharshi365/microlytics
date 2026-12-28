@@ -2,16 +2,19 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-const baseline = join(import.meta.dir, "baselines", "100k-2e0dd72");
 const queries = Array.from({ length: 43 }, (_, i) => `Q${i + 1}`);
 const engines = ["microlytics", "clickhouse"] as const;
+type Times = Record<typeof engines[number], number[]>;
 
-function readRun(dir: string, label: string) {
+function readRun(dir: string, label: string, engineMode: boolean) {
     const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
     const { seconds, summary } = JSON.parse(readFileSync(join(dir, "timings.json"), "utf8"));
     assert(manifest.dirty === false && /^[a-f0-9]{40}$/.test(manifest.revision), `${label}: need a clean source revision`);
     assert(manifest.verified === true, `${label}: run not verified`);
-    const hot = { microlytics: [] as number[], clickhouse: [] as number[] };
+    const path = manifest.microlyticsPath === undefined ? "preloaded Relation" : manifest.microlyticsPath;
+    assert.equal(path, engineMode ? "Engine.sql" : "preloaded Relation", `${label}: incompatible microlyticsPath`);
+    const first: Times = { microlytics: [], clickhouse: [] };
+    const hot: Times = { microlytics: [], clickhouse: [] };
     for (const engine of engines) {
         const info = manifest.engines?.[engine];
         assert(info?.verified === true && info.exitCode === 0, `${label}: ${engine} failed or unverified`);
@@ -23,16 +26,31 @@ function readRun(dir: string, label: string) {
                 assert(Number.isFinite(value) && value > 0 && Number.isFinite(value * 1000),
                     `${label}: invalid ${engine} ${q} try ${i + 1}`);
             }
+            first[engine].push(trials[0] * 1000);
             hot[engine].push(Math.min(trials[1], trials[2]) * 1000);
         }
         assert(Object.keys(times).length === queries.length, `${label}: unexpected ${engine} query IDs`);
     }
-    return { manifest, summary, hot };
+    return { manifest, summary, first, hot };
 }
 
-function compare(dir: string) {
-    const before = readRun(baseline, "baseline");
-    const after = readRun(dir, "current");
+function verifyEmpty(dir: string, baseline: string): string[] {
+    const verification = JSON.parse(readFileSync(join(baseline, "verification.json"), "utf8"));
+    const empty: string[] = verification.emptyResultQueriesOnBothEngines;
+    for (const engine of engines) {
+        const file = `${engine}.verify.log`;
+        const log = readFileSync(join(dir, file), "utf8").trim();
+        const match = /^(?:.*[\\/])?(\w+): verified all 129 trials; empty matches: (.+)$/.exec(log);
+        assert(match && match[1] === engine && match[2] === empty.join(", "),
+            `${file}: expected 129 verified trials and empty matches: ${empty.join(", ")}`);
+    }
+    return empty;
+}
+
+function compare(dir: string, engineMode: boolean) {
+    const baseline = join(import.meta.dir, "baselines", engineMode ? "engine-100k-4e0c905" : "100k-2e0dd72");
+    const before = readRun(baseline, "baseline", engineMode);
+    const after = readRun(dir, "current", engineMode);
     const marker = readFileSync(join(dir, "VERIFIED"), "utf8").trim();
     assert(marker === after.manifest.revision, "VERIFIED does not match the current manifest revision");
     for (const key of ["clickbench", "dataset", "rows", "columns", "cpu", "cpuQuota", "memoryGiB", "memoryMode",
@@ -49,12 +67,26 @@ function compare(dir: string) {
         assert.equal(after.summary?.[key], before.summary[key], `Incompatible timing summary: ${key}`);
     }
 
+    const empty = engineMode ? verifyEmpty(dir, baseline) : undefined;
     console.log(`Verified 100k local comparison: ${before.manifest.revision} -> ${after.manifest.revision}`);
-    console.log("Microlytics hot ms = min(tries 2, 3). Ratios = after/before; >1 is slower.");
+    if (empty) {
+        console.log(`Engine.sql; matched empty queries: ${empty.join(", ")}`);
+        console.log("Times in ms. Ratios = current Microlytics / reference; >1 is slower. Geomeans add 10 ms to each time.");
+        console.log("First after restart (try 1)");
+        report(before.first, after.first, empty);
+        console.log("Warm (min of tries 2, 3)");
+    } else {
+        console.log("Microlytics hot ms = min(tries 2, 3). Ratios = after/before; >1 is slower.");
+    }
+    report(before.hot, after.hot, empty);
+    console.log("Single runs with OS caches retained. ClickHouse drift can indicate noise. Flags need confirmation.");
+}
+
+function report(before: Times, after: Times, empty?: string[]) {
     console.log("Query      Before       After      Ratio");
     let faster = 0, slower = 0, flagged = 0;
     for (const [i, q] of queries.entries()) {
-        const a = before.hot.microlytics[i], b = after.hot.microlytics[i];
+        const a = before.microlytics[i], b = after.microlytics[i];
         if (b < a) faster++;
         if (b > a) slower++;
         // The driver records whole nanoseconds. Keep equality at either threshold unflagged.
@@ -67,19 +99,32 @@ function compare(dir: string) {
     console.log(`Microlytics: ${faster} faster, ${slower} slower, ${queries.length - faster - slower} tied; ` +
         `${flagged} flagged (>10% and >0.5 ms slower).`);
     const sum = (values: number[]) => values.reduce((a, b) => a + b, 0);
-    console.log("Hot totals and geometric mean of (after ms + 10) / (before ms + 10):");
-    for (const engine of engines) {
-        const a = before.hot[engine], b = after.hot[engine];
+    function totals(label: string, a: number[], b: number[]) {
         const logs = b.map((ms, i) => Math.log(ms + 10) - Math.log(a[i] + 10));
-        console.log(`${engine}: ${sum(a).toFixed(3)} -> ${sum(b).toFixed(3)} ms; ` +
-            `geomean ${Math.exp(sum(logs) / queries.length).toFixed(6)}`);
+        console.log(`${label}: ${sum(a).toFixed(3)} -> ${sum(b).toFixed(3)} ms; ` +
+            `geomean ${Math.exp(sum(logs) / b.length).toFixed(6)}`);
     }
-    console.log("Single runs with OS caches retained. ClickHouse drift can indicate noise. Flags need confirmation.");
+    if (empty) {
+        const nonempty = (values: number[]) => values.filter((_, i) => !empty.includes(queries[i]));
+        console.log(`All (${queries.length}), reference -> current Microlytics`);
+        totals("vs baseline", before.microlytics, after.microlytics);
+        totals("vs current ClickHouse", after.clickhouse, after.microlytics);
+        console.log(`Nonempty (${queries.length - empty.length}), reference -> current Microlytics`);
+        totals("vs baseline", nonempty(before.microlytics), nonempty(after.microlytics));
+        totals("vs current ClickHouse", nonempty(after.clickhouse), nonempty(after.microlytics));
+        totals("ClickHouse drift (all, baseline -> current)", before.clickhouse, after.clickhouse);
+    } else {
+        console.log("Hot totals and geometric mean of (after ms + 10) / (before ms + 10):");
+        for (const engine of engines) totals(engine, before[engine], after[engine]);
+    }
 }
 
 try {
-    assert(Bun.argv.length === 3, "Usage: bun lab/clickbench/compare.ts RESULTS_DIR");
-    compare(Bun.argv[2]);
+    const args = Bun.argv.slice(2);
+    const engineMode = args[0] === "--engine";
+    if (engineMode) args.shift();
+    assert(args.length === 1 && !args[0].startsWith("--"), "Usage: bun lab/clickbench/compare.ts [--engine] RESULTS_DIR");
+    compare(args[0], engineMode);
 } catch (error) {
     console.error(`FAIL: ${error instanceof Error ? error.message : error}`);
     process.exitCode = 1;
