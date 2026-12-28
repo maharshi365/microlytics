@@ -67,11 +67,32 @@ pub fn ObjectTable.sql_cached(table: ObjectTable, sql: str, mut cache: Immutable
     let stmt = parse_select(sql)?
     if !std.text.eq_ignore_ascii_case(stmt.table, table.manifest.table) { fail Error.Missing }
     let schema = table.schema()
-    let fields = stmt.required_columns(schema)?
+    let inputs = sql_inputs(stmt, schema)?
+    let fields = sql_names(schema, inputs.required)
+    let early = Vec.new<str>()
+    let late = Vec.new<str>()
+    // Only advance predicates that the local scan can evaluate before grouping
+    // and projection. Fall back as a unit to preserve expression error order.
+    if inputs.safe && !inputs.filters.is_empty() {
+        let tested = Vec.filled<bool>(schema.fields.len(), false)
+        let simple = for filter in inputs.filters {
+            if sql_condition(schema, filter.root)?.is_none() { break false }
+            sql_columns(filter.root, mut tested)
+        } else { true }
+        if simple {
+            early = sql_names(schema, tested)
+            for i in 0..tested.len() {
+                if inputs.used[i] && !tested[i] { late.push(schema.fields[i].name.clone()) }
+            }
+        }
+    }
+    if !late.is_empty() {
+        fields = sql_names(schema, inputs.used)
+        stmt.predicates.clear()
+    }
     let cardinality = fields.is_empty()
     if cardinality {
-        if stmt.fields.len() == 1 && stmt.groups.is_empty() && stmt.predicates.is_empty() &&
-            stmt.having.is_empty() && stmt.ordering.is_empty() && projection(sql_schema(schema)?, stmt.fields[0])?.op == .Count {
+        if inputs.count && stmt.predicates.is_empty() {
             if stmt.offset != 0 || stmt.limit == 0 { return [] }
             return [["${table.rows()}"]]
         }
@@ -86,6 +107,21 @@ pub fn ObjectTable.sql_cached(table: ObjectTable, sql: str, mut cache: Immutable
         data.batch.columns.push(empty_vector(kind))
     }
     for i in 0..table.batches() {
+        if !late.is_empty() {
+            let first = table.read_batch_cached(i, early, mut cache, fetch)?
+            let rows = object_matches(schema, first, inputs.filters)?
+            if rows.is_empty() { continue }
+            let rest = table.read_batch_cached(i, late, mut cache, fetch)?
+            for j in 0..fields.len() {
+                let selected = if (try first.schema.position(fields[j])) is .Ok(id) {
+                    first.batch.columns[id].take(rows)?
+                } else {
+                    rest.batch.columns[rest.schema.position(fields[j])?].take(rows)?
+                }
+                append_matching(mut data.batch.columns[j], move selected)?
+            }
+            continue
+        }
         let page = table.read_batch_cached(i, fields, mut cache, fetch)?
         if cardinality {
             data.batch.columns[0].extend(.Boolean(Vec.filled<bool>(page.batch.columns[0].len(), false)))?
@@ -94,4 +130,23 @@ pub fn ObjectTable.sql_cached(table: ObjectTable, sql: str, mut cache: Immutable
         data.batch.extend_move(move page.batch)?
     }
     data.into_execute(stmt.table, stmt)?
+}
+
+priv fn object_matches(schema: Schema, first: DataSet, filters: Vec<Predicate>) -> Vec<u64> fails { Error } {
+    // Compiled expressions use original column positions. Only their input
+    // slots need cells; keep all other slots empty.
+    let data = sql_schema(schema)?
+    let projected = first.relation()?
+    for i in 0..projected.names.len() {
+        let id = schema.position(projected.names[i])?
+        data.columns[id] = std.mem.take(mut projected.columns[i])
+    }
+    let rows = Vec.new<u64>()
+    for row in 0..first.batch.columns[0].len() {
+        let keep = for filter in filters {
+            if !eval_predicate(data, filter, row)? { break false }
+        } else { true }
+        if keep { rows.push(row) }
+    }
+    move rows
 }

@@ -5,6 +5,79 @@ priv fn pinned(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
 @derive(Copy)
 priv enum OriginError { Unavailable }
 
+test "selective SQL skips rejected payloads and reuses projected predicate columns" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("selective")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("events", microlytics.core.TableSpec.new().column("city", .Text)
+            .column("paid", .Boolean).column("extra", .Text))?
+        let batches: Vec<Vec<bool>> = [[false, false], [true, false]]
+        for flags in batches {
+            db.append("events", microlytics.core.RecordBatch { columns: [
+                .Text(["York", "Bath"]), .Boolean(flags.clone()), .Text(["A", "B"])
+            ] })?
+        }
+        let origin = Map.new<str, Vec<u8>>()
+        let manifest = db.export_table("events") { key, bytes => origin.insert(key.clone(), bytes.to_vec()) }?
+        let table = microlytics.core.ObjectTable.open(pinned(manifest), manifest)?
+        let queries = [
+            "SELECT city, paid FROM events WHERE paid = 'false' AND paid = 'true'",
+            "SELECT city AS place, paid FROM events WHERE paid = 'true' ORDER BY place",
+            "SELECT city, paid FROM events WHERE paid = 'false' ORDER BY city LIMIT 1 OFFSET 1",
+            "SELECT city, paid FROM events"
+        ]
+        // Each batch has a 16-byte flag page and a 38-byte city page.
+        let expected_bytes: Vec<u64> = [32, 70, 108, 108]
+        let expected_reads: Vec<u64> = [2, 3, 4, 2]
+        for i in 0..queries.len() {
+            let bytes: u64 = 0
+            let reads: u64 = 0
+            let result = table.sql(queries[i]) { key, offset, length =>
+                bytes += length
+                reads += 1
+                origin.get(key)?.slice(offset, offset + length)
+            }?
+            assert result == db.sql(queries[i])?
+            assert bytes == expected_bytes[i] && reads == expected_reads[i]
+        }
+        for sql in ["SELECT count(*) FROM events WHERE paid = 'true' AND city = 'Bath'",
+            "SELECT count(city) FROM events WHERE paid = 'true' AND extra = 'B'",
+            "SELECT city, count(*) FROM events WHERE paid = 'false' GROUP BY city ORDER BY city",
+            "SELECT city FROM events WHERE paid = 'true' OR extra = 'B' ORDER BY city"] {
+            let result = table.sql(sql) { key, offset, length => origin.get(key)?.slice(offset, offset + length) }?
+            assert result == db.sql(sql)?
+        }
+    }
+}
+
+test "late reads cannot hide SQL conversion errors on rejected batches" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("limits")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("events", microlytics.core.TableSpec.new().column("city", .Text)
+            .column("units", .UInt64).column("ticks", .Timestamp).column("raw", .Binary))?
+        db.append("events", microlytics.core.RecordBatch { columns: [
+            .Text(["York"]), .Unsigned([std.u64.MAX]), .Timestamp([std.u64.MAX]), .Binary([[0]])
+        ] })?
+        let pack: Vec<u8> = []
+        let manifest = db.export_table("events") { _key, bytes => pack = bytes.to_vec() }?
+        let table = microlytics.core.ObjectTable.open(pinned(manifest), manifest)?
+        for sql in ["SELECT units FROM events WHERE city = 'Bath'", "SELECT ticks FROM events WHERE city = 'Bath'"] {
+            assert try { db.sql(sql)?; false } catch { microlytics.core.Error.Limit => true, _ => ? }
+            assert try {
+                table.sql(sql) { _key, offset, length => pack.slice(offset, offset + length) }?
+                false
+            } catch { microlytics.core.Error.Limit => true, _ => ? }
+        }
+        let invalid = "SELECT raw FROM events WHERE city = 'Bath'"
+        assert try { db.sql(invalid)?; false } catch { microlytics.core.Error.Invalid => true, _ => ? }
+        assert try {
+            table.sql(invalid) { _key, _offset, _length => fail OriginError.Unavailable }?
+            false
+        } catch { microlytics.core.Error.Invalid => true, _ => ? }
+    }
+}
+
 test "immutable sales survive writer loss and only fetch projected bytes" {
     let origin = Map.new<str, Vec<u8>>()
     let manifest: Vec<u8> = []
