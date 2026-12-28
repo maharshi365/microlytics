@@ -1,0 +1,111 @@
+namespace microlytics.custom
+
+priv fn pinned(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+@derive(Copy)
+priv enum OriginError { Unavailable }
+
+test "immutable sales survive writer loss and only fetch projected bytes" {
+    let origin = Map.new<str, Vec<u8>>()
+    let manifest: Vec<u8> = []
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("writer")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("sales", sales())?
+        let quantities: Vec<u64> = [4, 7]
+        for units in quantities {
+            db.append("sales", microlytics.core.RecordBatch { columns: [
+                .Text(["York", "Bath"]), .Unsigned([units, 3]), .Boolean([true, false])
+            ] })?
+        }
+        manifest = db.export_table("sales") { key, bytes =>
+            assert key == pinned(bytes)
+            origin.insert(key.clone(), bytes.to_vec())
+        }?
+        assert db.export_table("SALES") { key, bytes => assert origin.get(key)? == bytes }? == manifest
+        db.drop_table("sales")?
+    }
+    let table = microlytics.core.ObjectTable.open(pinned(manifest), manifest)?
+    assert table.rows() == 4 && table.batches() == 2
+    assert table.schema() == sales().schema
+    provide { std.sys.MemFs } {
+        let page = table.read_batch(1, ["units"]) { key, offset, length =>
+            let pack = origin.get(key)?
+            assert table.object_length(key)? == pack.len()
+            assert offset > 0 && offset + length < pack.len()
+            pack.slice(offset, offset + length)
+        }?
+        assert page.batch.columns == [.Unsigned([7, 3])]
+        let projected: u64 = 0
+        let totals = table.sql("SELECT sum(units) FROM sales WHERE paid = 'true'") { key, offset, length =>
+            let pack = origin.get(key)?
+            assert offset > 0 && offset + length == pack.len()
+            projected += 1
+            pack.slice(offset, offset + length)
+        }?
+        assert totals == [["11"]] && projected == 2
+        let cache = microlytics.core.ImmutableCache.open("local", 4096)
+        let reads: u64 = 0
+        let result = table.sql_cached("SELECT city, sum(units) FROM sales WHERE paid = 'true' GROUP BY city",
+            mut cache) { key, offset, length =>
+            reads += 1
+            origin.get(key)?.slice(offset, offset + length)
+        }?
+        assert result == [["York", "11"]]
+        assert reads == 2
+        let warm = microlytics.core.ImmutableCache.open("local", 4096)
+        let again = table.sql_cached("SELECT city, sum(units) FROM sales WHERE paid = 'true' GROUP BY city",
+            mut warm) { _key, _offset, _length => fail OriginError.Unavailable }?
+        assert again == result && warm.stats().origin_fetches == 0
+        let reversed = table.read_batch_cached(0, ["paid", "city"], mut warm) { _key, _offset, _length =>
+            fail OriginError.Unavailable
+        }?
+        assert reversed.batch.columns == [.Boolean([true, false]), .Text(["York", "Bath"])]
+        assert warm.stats().hits == 8
+        assert table.sql("SELECT count(*) FROM sales") { _key, _offset, _length =>
+            fail OriginError.Unavailable
+        }? == [["4"]]
+        assert table.sql("SELECT 1 FROM sales LIMIT 3") { key, offset, length =>
+            origin.get(key)?.slice(offset, offset + length)
+        }? == [["1"], ["1"], ["1"]]
+    }
+    provide { std.sys.MemFs } {
+        let reopened = microlytics.core.ObjectTable.open(pinned(manifest), manifest)?
+        let lost = microlytics.core.ImmutableCache.open("local", 4096)
+        let result = reopened.sql_cached("SELECT sum(units) FROM sales", mut lost) { key, offset, length =>
+            origin.get(key)?.slice(offset, offset + length)
+        }?
+        assert result == [["17"]] && lost.stats().origin_fetches == 2
+    }
+}
+
+test "failed object writes withhold the manifest and stale or damaged reads fail" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("failed")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("sales", sales())?
+        let empty = db.export_table("sales") { _key, _bytes => assert false }?
+        let initial = microlytics.core.ObjectTable.open(pinned(empty), empty)?
+        assert initial.sql("SELECT city FROM sales") { _key, _offset, _length => fail OriginError.Unavailable }? == []
+        db.append("sales", microlytics.core.RecordBatch { columns: [
+            .Text(["York"]), .Unsigned([7]), .Boolean([true])
+        ] })?
+        let failed: Option<Vec<u8>> = try db.export_table("sales") { _key, _bytes => fail OriginError.Unavailable }
+        assert failed.is_none()
+        let pack: Vec<u8> = []
+        let manifest = db.export_table("sales") { _key, bytes => pack = bytes.to_vec() }?
+        assert (try microlytics.core.ObjectTable.open(pinned(empty), manifest)).is_err()
+        let text = std.text.from_utf8(manifest)?
+        let broken = text.replace("\"offset\":0", "\"offset\":1")
+        assert (try microlytics.core.ObjectTable.open(pinned(broken), broken)).is_err()
+        let table = microlytics.core.ObjectTable.open(pinned(manifest), manifest)?
+        let other: microlytics.core.Column = .Text(["Bath"])
+        let swapped = try table.read_batch(0, ["city"]) { _key, _offset, _length => other.encode_page()? }
+        assert swapped.is_err()
+        pack[0] = 0
+        let damaged = try table.read_batch(0, ["city"]) { _key, offset, length => pack.slice(offset, offset + length) }
+        assert damaged.is_err()
+        let short = try table.read_batch(0, ["paid"]) { _key, _offset, _length => [] }
+        assert short.is_err()
+    }
+}

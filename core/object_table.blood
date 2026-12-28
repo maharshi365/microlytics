@@ -1,0 +1,129 @@
+namespace microlytics.core
+
+pub const OBJECT_TABLE_MAX_BYTES: u64 = 8388608
+
+@derive(std.Json)
+priv struct ObjectPage {
+    pack: u64
+    offset: u64
+    length: u64
+    digest: str
+}
+
+@derive(std.Json)
+priv struct ObjectPack { digest: str, length: u64 }
+
+@derive(std.Json)
+priv struct ObjectBatch {
+    rows: u64
+    packs: Vec<ObjectPack>
+    pages: Vec<ObjectPage>
+}
+
+@derive(std.Json)
+priv struct ObjectManifest {
+    version: u64
+    table: str
+    schema: Schema
+    rows: u64
+    batches: Vec<ObjectBatch>
+}
+
+pub struct ObjectTable {
+    priv manifest: ObjectManifest
+    priv pin: str
+    priv sizes: Map<str, u64>
+}
+
+pub fn ObjectTable.rows(table: ObjectTable) -> u64 { table.manifest.rows }
+pub fn ObjectTable.batches(table: ObjectTable) -> u64 { table.manifest.batches.len() }
+pub fn ObjectTable.schema(table: ObjectTable) -> Schema { table.manifest.schema.clone() }
+pub fn ObjectTable.object_length(table: ObjectTable, digest: str) -> u64 fails { Error } {
+    let .Some(size) = table.sizes.lookup(digest) else { fail .Missing }
+    size
+}
+
+priv fn object_sha(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }
+
+priv fn object_digest_valid(key: str) -> bool {
+    key.len() == 64 && std.enc.is_lower_hex(key)
+}
+
+pub fn ObjectTable.open(expected: str, bytes: [u8]) -> ObjectTable fails { Error } {
+    if bytes.len() > OBJECT_TABLE_MAX_BYTES { fail .Limit }
+    if object_sha(bytes) != expected { fail .Corrupt }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { fail .Corrupt }
+    let .Ok(m) = try std.json.decode<ObjectManifest>(text) else { fail .Corrupt }
+    if m.version != 1 || (try catalog_key(m.table)).is_err() || (try m.schema.validate()).is_err() ||
+        std.json.encode(m) != text { fail .Corrupt }
+    let remaining = m.rows
+    let sizes = Map.new<str, u64>()
+    for batch in m.batches {
+        if batch.rows == 0 || batch.rows > remaining ||
+            batch.pages.len() != m.schema.fields.len() { fail .Corrupt }
+        remaining -= batch.rows
+        let index: u64 = 0
+        let offset: u64 = 0
+        for page in batch.pages {
+            let .Some(pack) = batch.packs.get_view(index) else { fail .Corrupt }
+            if offset == 0 {
+                if pack.length > OBJECT_TABLE_MAX_BYTES || !object_digest_valid(pack.digest) { fail .Corrupt }
+                if sizes.lookup(pack.digest) is .Some(size) {
+                    if size != pack.length { fail .Corrupt }
+                } else {
+                    sizes.insert(pack.digest.clone(), pack.length)
+                }
+            }
+            if page.pack != index || page.offset != offset || page.length < 14 || page.length > pack.length - offset ||
+                !object_digest_valid(page.digest) { fail .Corrupt }
+            offset += page.length
+            if offset == pack.length {
+                index += 1
+                offset = 0
+            }
+        }
+        if index != batch.packs.len() || offset != 0 { fail .Corrupt }
+    }
+    if remaining != 0 { fail .Corrupt }
+    ObjectTable { manifest: move m, pin: expected.clone(), sizes: move sizes }
+}
+
+priv fn ObjectBatch.flush(mut batch: ObjectBatch, mut pack: std.bytes.Bytes, put: (str, [u8]) -> () fails E)
+    fails E {
+    let digest = object_sha(pack.view_of())
+    put(digest, pack.view_of())?
+    batch.packs.push(ObjectPack { digest: move digest, length: pack.len() })
+    pack.clear()
+}
+
+/// The sink must durably store each immutable object before returning success.
+pub fn Engine.export_table(mut engine: Engine, table: str, put: (str, [u8]) -> () fails E)
+    -> Vec<u8> needs { std.sys.Fs } fails { kv.Error, Error, E } {
+    let entry = catalog_entry(mut engine, table)?
+    let m = ObjectManifest { version: 1, table: std.text.ascii_lower_str(table),
+        schema: move entry.spec.schema, rows: entry.rows, batches: [] }
+    let remaining = m.rows
+    for i in 0..entry.batches {
+        let pack = std.bytes.Bytes.new()
+        let batch = ObjectBatch { rows: 0, packs: [], pages: [] }
+        for id in 0..m.schema.fields.len() {
+            let .Some(page) = engine.db.get(page_key(entry.generation, i, id))? else { fail Error.Corrupt }
+            if page.len() > OBJECT_TABLE_MAX_BYTES { fail Error.Limit }
+            let column = Column.decode_page(page)?
+            if id == 0 { batch.rows = column.len() }
+            if column.kind() != m.schema.fields[id].kind || column.len() != batch.rows ||
+                batch.rows == 0 || batch.rows > remaining { fail Error.Corrupt }
+            if pack.len() + page.len() > OBJECT_TABLE_MAX_BYTES { batch.flush(mut pack, put)? }
+            batch.pages.push(ObjectPage { pack: batch.packs.len(), offset: pack.len(),
+                length: page.len(), digest: object_sha(page) })
+            pack.push_bytes(page)
+        }
+        remaining -= batch.rows
+        batch.flush(mut pack, put)?
+        m.batches.push(move batch)
+    }
+    if remaining != 0 { fail Error.Corrupt }
+    let text = std.json.encode(m)
+    if text.len() > OBJECT_TABLE_MAX_BYTES { fail Error.Limit }
+    std.bytes.of_str(text)
+}

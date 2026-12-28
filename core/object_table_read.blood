@@ -1,0 +1,97 @@
+namespace microlytics.core
+
+pub fn ObjectTable.read_batch(table: ObjectTable, batch: u64, fields: Vec<str>,
+    fetch: (str, u64, u64) -> Vec<u8> fails E) -> DataSet needs { std.sys.Fs } fails { Error, E } {
+    let cache = ImmutableCache.open("", 0)
+    table.read_batch_cached(batch, fields, mut cache, fetch)?
+}
+
+pub fn ObjectTable.read_batch_cached(table: ObjectTable, batch: u64, fields: Vec<str>, mut cache: ImmutableCache,
+    fetch: (str, u64, u64) -> Vec<u8> fails E) -> DataSet needs { std.sys.Fs } fails { Error, E } {
+    let .Some(part) = table.manifest.batches.get_view(batch) else { fail Error.Missing }
+    let ids = Vec.new<u64>()
+    let schema = Schema { fields: [] }
+    for name in fields {
+        let id = table.manifest.schema.position(name)?
+        ids.push(id)
+        schema.fields.push(table.manifest.schema.fields[id].clone())
+    }
+    schema.validate()?
+    let columns = Vec.filled<Column>(ids.len(), .Boolean([]))
+    for index in 0..part.packs.len() {
+        let pack = part.packs[index]
+        let spans = Vec.new<ByteRange>()
+        let slots = Vec.new<u64>()
+        for i in 0..ids.len() {
+            let page = part.pages[ids[i]]
+            if page.pack != index { continue }
+            spans.push(ByteRange { offset: page.offset, length: page.length })
+            slots.push(i)
+        }
+        if slots.is_empty() { continue }
+        let plan = plan_ranges(pack.length, spans, OBJECT_TABLE_MAX_BYTES, 0)?
+        let buffers = Vec.filled<Vec<u8>>(plan.reads.len(), [])
+        for i in 0..slots.len() {
+            let slot = slots[i]
+            let page = part.pages[ids[slot]]
+            let r = plan.read_for_page[i]
+            let read = plan.reads[r]
+            let object = ImmutableObject { scope: table.pin.clone(), sha256: page.digest.clone(), byte_length: page.length }
+            // Fill each merged span lazily on the first page miss.
+            let column = cache.read_page(object, false) {
+                if buffers[r].is_empty() {
+                    let bytes = fetch(pack.digest, read.offset, read.length)?
+                    if bytes.len() != read.length || (read.length == pack.length && object_sha(bytes) != pack.digest) {
+                        fail Error.Corrupt
+                    }
+                    buffers[r] = move bytes
+                }
+                let start = page.offset - read.offset
+                buffers[r].slice(start, start + page.length)
+            }?
+            if column.kind() != schema.fields[slot].kind || column.len() != part.rows { fail Error.Corrupt }
+            columns[slot] = move column
+        }
+    }
+    DataSet { schema: move schema, batch: RecordBatch { columns: move columns } }
+}
+
+pub fn ObjectTable.sql(table: ObjectTable, sql: str, fetch: (str, u64, u64) -> Vec<u8> fails E)
+    -> Vec<Vec<str>> needs { std.sys.Fs } fails { Error, E } {
+    let cache = ImmutableCache.open("", 0)
+    table.sql_cached(sql, mut cache, fetch)?
+}
+
+pub fn ObjectTable.sql_cached(table: ObjectTable, sql: str, mut cache: ImmutableCache,
+    fetch: (str, u64, u64) -> Vec<u8> fails E) -> Vec<Vec<str>> needs { std.sys.Fs } fails { Error, E } {
+    let stmt = parse_select(sql)?
+    if !std.text.eq_ignore_ascii_case(stmt.table, table.manifest.table) { fail Error.Missing }
+    let schema = table.schema()
+    let fields = stmt.required_columns(schema)?
+    let cardinality = fields.is_empty()
+    if cardinality {
+        if stmt.fields.len() == 1 && stmt.groups.is_empty() && stmt.predicates.is_empty() &&
+            stmt.having.is_empty() && stmt.ordering.is_empty() && projection(sql_schema(schema)?, stmt.fields[0])?.op == .Count {
+            if stmt.offset != 0 || stmt.limit == 0 { return [] }
+            return [["${table.rows()}"]]
+        }
+        // Verify one page per batch before allocating a cardinality vector.
+        fields.push(schema.fields[0].name.clone())
+    }
+    let data = DataSet { schema: Schema { fields: [] }, batch: RecordBatch { columns: [] } }
+    for name in fields {
+        let id = schema.position(name)?
+        let kind = if cardinality { DataType.Boolean } else { schema.fields[id].kind }
+        data.schema.fields.push(Field { name: name.clone(), kind })
+        data.batch.columns.push(empty_vector(kind))
+    }
+    for i in 0..table.batches() {
+        let page = table.read_batch_cached(i, fields, mut cache, fetch)?
+        if cardinality {
+            data.batch.columns[0].extend(.Boolean(Vec.filled<bool>(page.batch.columns[0].len(), false)))?
+            continue
+        }
+        data.batch.extend_move(move page.batch)?
+    }
+    data.into_execute(stmt.table, stmt)?
+}
