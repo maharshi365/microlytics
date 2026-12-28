@@ -1,5 +1,7 @@
 namespace microlytics.core
 
+pub const OBJECT_TABLE_DEFAULT_MAX_GAP: u64 = 65536
+
 pub fn ObjectTable.read_batch(table: ObjectTable, batch: u64, fields: Vec<str>,
     fetch: (str, u64, u64) -> Vec<u8> fails E) -> DataSet needs { std.sys.Fs } fails { Error, E } {
     let cache = ImmutableCache.open("", 0)
@@ -8,7 +10,13 @@ pub fn ObjectTable.read_batch(table: ObjectTable, batch: u64, fields: Vec<str>,
 
 pub fn ObjectTable.read_batch_cached(table: ObjectTable, batch: u64, fields: Vec<str>, mut cache: ImmutableCache,
     fetch: (str, u64, u64) -> Vec<u8> fails E) -> DataSet needs { std.sys.Fs } fails { Error, E } {
-    let .Some(part) = table.manifest.batches.get_view(batch) else { fail Error.Missing }
+    table.read_batch_cached_with_gap(batch, fields, OBJECT_TABLE_DEFAULT_MAX_GAP, mut cache, fetch)?
+}
+
+pub fn ObjectTable.read_batch_cached_with_gap(table: ObjectTable, batch: u64, fields: Vec<str>, max_gap: u64,
+    mut cache: ImmutableCache, fetch: (str, u64, u64) -> Vec<u8> fails E)
+    -> DataSet needs { std.sys.Fs } fails { Error, E } {
+    let .Some(_) = table.manifest.batches.get_view(batch) else { fail Error.Missing }
     let ids = Vec.new<u64>()
     let schema = Schema { fields: [] }
     for name in fields {
@@ -17,6 +25,14 @@ pub fn ObjectTable.read_batch_cached(table: ObjectTable, batch: u64, fields: Vec
         schema.fields.push(table.manifest.schema.fields[id].clone())
     }
     schema.validate()?
+    let columns = table.read_batch_col_ids(batch, ids, max_gap, mut cache, fetch)?
+    DataSet { schema: move schema, batch: RecordBatch { columns: move columns } }
+}
+
+priv fn ObjectTable.read_batch_col_ids(table: ObjectTable, batch: u64, ids: [u64], max_gap: u64,
+    mut cache: ImmutableCache, fetch: (str, u64, u64) -> Vec<u8> fails E)
+    -> Vec<Column> needs { std.sys.Fs } fails { Error, E } {
+    let .Some(part) = table.manifest.batches.get_view(batch) else { fail Error.Missing }
     let columns = Vec.filled<Column>(ids.len(), .Boolean([]))
     for index in 0..part.packs.len() {
         let pack = part.packs[index]
@@ -29,11 +45,12 @@ pub fn ObjectTable.read_batch_cached(table: ObjectTable, batch: u64, fields: Vec
             slots.push(i)
         }
         if slots.is_empty() { continue }
-        let plan = plan_ranges(pack.length, spans, OBJECT_TABLE_MAX_BYTES, 0)?
+        let plan = plan_ranges(pack.length, spans, OBJECT_TABLE_MAX_BYTES, max_gap)?
         let buffers = Vec.filled<Vec<u8>>(plan.reads.len(), [])
         for i in 0..slots.len() {
             let slot = slots[i]
-            let page = part.pages[ids[slot]]
+            let col_id = ids[slot]
+            let page = part.pages[col_id]
             let r = plan.read_for_page[i]
             let read = plan.reads[r]
             let object = ImmutableObject { scope: table.pin.clone(), sha256: page.digest.clone(), byte_length: page.length }
@@ -49,11 +66,249 @@ pub fn ObjectTable.read_batch_cached(table: ObjectTable, batch: u64, fields: Vec
                 let start = page.offset - read.offset
                 buffers[r].slice(start, start + page.length)
             }?
-            if column.kind() != schema.fields[slot].kind || column.len() != part.rows { fail Error.Corrupt }
+            if column.kind() != table.manifest.schema.fields[col_id].kind || column.len() != part.rows {
+                fail Error.Corrupt
+            }
             columns[slot] = move column
         }
     }
-    DataSet { schema: move schema, batch: RecordBatch { columns: move columns } }
+    move columns
+}
+
+priv fn object_find_col(ids: [u64], target: u64) -> Option<u64> {
+    for i in 0..ids.len() {
+        if ids[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn object_filter_cost(kind: DataType, filter: Condition) -> u64 {
+    if filter.like is .Some(mode) {
+        return match mode {
+            .Exact => 4
+            .Prefix | .Suffix => 5
+            .Substring | .General => 6
+        }
+    }
+    match kind {
+        .Int64 | .UInt64 | .Timestamp | .Boolean => 2
+        .Date | .DateTime => 3
+        .Text | .Binary => 4
+    }
+}
+
+priv enum ObjectBatchPrune {
+    Skip
+    Evaluate { active: Vec<u64> }
+}
+
+priv fn object_prune_batch_filters(part: ObjectBatch, schema: Schema,
+    filters: [Condition], filter_cols: [u64]) -> ObjectBatchPrune {
+    let ranked: Vec<RankedFilter> = []
+    for i in 0..filters.len() {
+        let col = filter_cols[i]
+        let decision: PruneDecision = if part.bounds[col] is .Some(cb) {
+            classify_filter_bounds(cb, filters[i])
+        } else {
+            .Maybe
+        }
+        if decision == .NoMatch { return .Skip }
+        if decision == .AllMatch { continue }
+        ranked.push(RankedFilter { idx: i, cost: object_filter_cost(schema.fields[col].kind, filters[i]) })
+    }
+    if ranked.len() > 1 {
+        ranked.sort_by { a, b =>
+            let c = a.cost.cmp(b.cost)
+            if c == .Equal { a.idx.cmp(b.idx) } else { c }
+        }
+    }
+    let active: Vec<u64> = Vec.with_capacity(ranked.len())
+    for r in ranked { active.push(r.idx) }
+    .Evaluate { active: move active }
+}
+
+priv fn object_eval_active_filters(table: ObjectTable, batch: u64,
+    filters: [Condition], filter_cols: [u64], active: [u64],
+    mut loaded_ids: Vec<u64>, mut loaded_cols: Vec<Column>, mut cache: ImmutableCache,
+    fetch: (str, u64, u64) -> Vec<u8> fails E)
+    -> Option<Selection> needs { std.sys.Fs } fails { Error, E } {
+    let selected: Option<Selection> = .None
+    for fi in active {
+        let col_id = filter_cols[fi]
+        let pos: u64 = if object_find_col(loaded_ids, col_id) is .Some(idx) {
+            idx
+        } else {
+            let fetched = table.read_batch_col_ids(batch, [col_id], OBJECT_TABLE_DEFAULT_MAX_GAP, mut cache, fetch)?
+            let idx = loaded_ids.len()
+            loaded_ids.push(col_id)
+            loaded_cols.push(std.mem.replace(mut fetched[0], .Boolean([])))
+            idx
+        }
+        let filter = filters[fi]
+        let hits = if filter.like is .Some(mode) {
+            select_like(loaded_cols[pos], filter, mode, selected)?
+        } else {
+            column_select_where_in(loaded_cols[pos], filter.op, filter.value, selected)?
+        }
+        selected = .Some(move hits)
+        if selected is .Some(set) && set.len() == 0 { break }
+    }
+    move selected
+}
+
+priv fn try_object_metadata_aggregate(table: ObjectTable, stmt: Statement,
+    filters: [Condition], filter_cols: [u64]) -> Option<Vec<Vec<str>>> fails { Error } {
+    if !stmt.predicates.is_empty() || !stmt.groups.is_empty() || !stmt.having.is_empty() ||
+        stmt.distinct || table.manifest.rows == 0 || table.manifest.batches.is_empty() {
+        return .None
+    }
+    let rel = sql_schema(table.manifest.schema)?
+    let items: Vec<MetaAggItem> = Vec.with_capacity(stmt.fields.len())
+    let need_cols: Vec<u64> = []
+    for text in stmt.fields {
+        if text == "*" { return .None }
+        let field = projection(rel, text)?
+        if field.distinct { return .None }
+        match field.op {
+            .Count => {
+                if field.argument is .Some(expr) && expr.op != "column" { return .None }
+                items.push(.Count)
+            }
+            .Min => {
+                let .Some(expr) = field.argument else { return .None }
+                if expr.op != "column" { return .None }
+                if !need_cols.contains(expr.column) { need_cols.push(expr.column) }
+                items.push(.Min(expr.column))
+            }
+            .Max => {
+                let .Some(expr) = field.argument else { return .None }
+                if expr.op != "column" { return .None }
+                if !need_cols.contains(expr.column) { need_cols.push(expr.column) }
+                items.push(.Max(expr.column))
+            }
+            _ => return .None
+        }
+    }
+    for text in stmt.ordering {
+        let field = projection(rel, text)?
+        if field.distinct { return .None }
+        match field.op {
+            .Count => {
+                if field.argument is .Some(expr) && expr.op != "column" { return .None }
+            }
+            .Min | .Max => {
+                let .Some(expr) = field.argument else { return .None }
+                if expr.op != "column" { return .None }
+            }
+            _ => return .None
+        }
+    }
+    if need_cols.is_empty() && filters.is_empty() {
+        if stmt.limit == 0 || stmt.offset > 0 { return .Some([]) }
+        let row: Vec<str> = Vec.with_capacity(items.len())
+        for _ in items { row.push("${table.manifest.rows}") }
+        return .Some([move row])
+    }
+    let combined: Vec<Option<ColumnBounds>> = []
+    for _ in 0..need_cols.len() { combined.push(.None) }
+    let matched_rows: u64 = 0
+    for part in table.manifest.batches {
+        let skip_batch = for i in 0..filters.len() {
+            let col = filter_cols[i]
+            let .Some(cb) = part.bounds[col] else { return .None }
+            let decision = classify_filter_bounds(cb, filters[i])
+            if decision == .NoMatch { break true }
+            if decision == .Maybe { return .None }
+        } else { false }
+        if skip_batch { continue }
+        matched_rows += part.rows
+        for k in 0..need_cols.len() {
+            let col = need_cols[k]
+            let .Some(cb) = part.bounds[col] else { return .None }
+            combined[k] = match std.mem.replace(mut combined[k], .None) {
+                .None => .Some(cb.clone())
+                .Some(prev) => .Some(prev.combine(cb)?)
+            }
+        }
+    }
+    if stmt.limit == 0 || stmt.offset > 0 { return .Some([]) }
+    let row: Vec<str> = Vec.with_capacity(items.len())
+    for item in items {
+        match item {
+            .Count => row.push("$matched_rows")
+            .Min(col) => {
+                if matched_rows == 0 {
+                    let kind = table.manifest.schema.fields[col].kind
+                    row.push(if kind == .Int64 || kind == .UInt64 || kind == .Timestamp { "0" } else { "" })
+                } else {
+                    let k = object_find_col(need_cols, col) ?? fail Error.Corrupt
+                    let .Some(b) = combined[k] else { fail Error.Corrupt }
+                    row.push(bound_value_render(b.low)?)
+                }
+            }
+            .Max(col) => {
+                if matched_rows == 0 {
+                    let kind = table.manifest.schema.fields[col].kind
+                    row.push(if kind == .Int64 || kind == .UInt64 || kind == .Timestamp { "0" } else { "" })
+                } else {
+                    let k = object_find_col(need_cols, col) ?? fail Error.Corrupt
+                    let .Some(b) = combined[k] else { fail Error.Corrupt }
+                    row.push(bound_value_render(b.high)?)
+                }
+            }
+        }
+    }
+    .Some([move row])
+}
+
+priv fn object_visit_batches(table: ObjectTable, schema: Schema, proj_ids: [u64],
+    filters: [Condition], filter_cols: [u64], mut cache: ImmutableCache,
+    fetch: (str, u64, u64) -> Vec<u8> fails E,
+    each: (move Vec<Column>, u64, Option<[u64]>) -> bool fails E)
+    needs { std.sys.Fs } fails { Error, E } {
+    for b in 0..table.manifest.batches.len() {
+        let part = table.manifest.batches[b]
+        let active: Vec<u64> = []
+        if !filters.is_empty() {
+            match object_prune_batch_filters(part, schema, filters, filter_cols) {
+                .Skip => continue
+                .Evaluate { active: found } => active = move found
+            }
+        }
+        let loaded_ids: Vec<u64> = []
+        let loaded_cols: Vec<Column> = []
+        let selected: Option<Selection> = if !active.is_empty() {
+            object_eval_active_filters(
+                table, b, filters, filter_cols, active,
+                mut loaded_ids, mut loaded_cols, mut cache, fetch
+            )?
+        } else {
+            .None
+        }
+        let rows: Vec<u64> = []
+        if selected is .Some(set) {
+            if set.len() == 0 { continue }
+            rows = set.rows()
+        }
+        let late_ids: Vec<u64> = []
+        for col_id in proj_ids {
+            if !loaded_ids.contains(col_id) { late_ids.push(col_id) }
+        }
+        if !late_ids.is_empty() {
+            let late_cols = table.read_batch_col_ids(b, late_ids, OBJECT_TABLE_DEFAULT_MAX_GAP, mut cache, fetch)?
+            for k in 0..late_ids.len() {
+                loaded_ids.push(late_ids[k])
+                loaded_cols.push(std.mem.replace(mut late_cols[k], .Boolean([])))
+            }
+        }
+        let batch_cols: Vec<Column> = Vec.with_capacity(proj_ids.len())
+        for col_id in proj_ids {
+            let pos = object_find_col(loaded_ids, col_id) ?? fail Error.Corrupt
+            batch_cols.push(std.mem.replace(mut loaded_cols[pos], .Boolean([])))
+        }
+        let sel_slice: Option<[u64]> = if selected.is_some() { .Some(rows) } else { .None }
+        if !each(move batch_cols, part.rows, sel_slice)? { break }
+    }
 }
 
 pub fn ObjectTable.sql(table: ObjectTable, sql: str, fetch: (str, u64, u64) -> Vec<u8> fails E)
@@ -68,85 +323,106 @@ pub fn ObjectTable.sql_cached(table: ObjectTable, sql: str, mut cache: Immutable
     if !std.text.eq_ignore_ascii_case(stmt.table, table.manifest.table) { fail Error.Missing }
     let schema = table.schema()
     let inputs = sql_inputs(stmt, schema)?
-    let fields = sql_names(schema, inputs.required)
-    let early = Vec.new<str>()
-    let late = Vec.new<str>()
-    // Only advance predicates that the local scan can evaluate before grouping
-    // and projection. Fall back as a unit to preserve expression error order.
-    if inputs.safe && !inputs.filters.is_empty() {
-        let tested = Vec.filled<bool>(schema.fields.len(), false)
-        let simple = for filter in inputs.filters {
-            if sql_condition(schema, filter.root)?.is_none() { break false }
-            sql_columns(filter.root, mut tested)
-        } else { true }
-        if simple {
-            early = sql_names(schema, tested)
-            for i in 0..tested.len() {
-                if inputs.used[i] && !tested[i] { late.push(schema.fields[i].name.clone()) }
-            }
-        }
-    }
-    if !late.is_empty() {
-        fields = sql_names(schema, inputs.used)
-        stmt.predicates.clear()
-    }
-    let cardinality = fields.is_empty()
-    if cardinality {
-        if inputs.count && stmt.predicates.is_empty() {
-            if stmt.offset != 0 || stmt.limit == 0 { return [] }
-            return [["${table.rows()}"]]
-        }
-        // Verify one page per batch before allocating a cardinality vector.
-        fields.push(schema.fields[0].name.clone())
-    }
-    let data = DataSet { schema: Schema { fields: [] }, batch: RecordBatch { columns: [] } }
-    for name in fields {
-        let id = schema.position(name)?
-        let kind = if cardinality { DataType.Boolean } else { schema.fields[id].kind }
-        data.schema.fields.push(Field { name: name.clone(), kind })
-        data.batch.columns.push(empty_vector(kind))
-    }
-    for i in 0..table.batches() {
-        if !late.is_empty() {
-            let first = table.read_batch_cached(i, early, mut cache, fetch)?
-            let rows = object_matches(schema, first, inputs.filters)?
-            if rows.is_empty() { continue }
-            let rest = table.read_batch_cached(i, late, mut cache, fetch)?
-            for j in 0..fields.len() {
-                let selected = if (try first.schema.position(fields[j])) is .Ok(id) {
-                    first.batch.columns[id].take(rows)?
-                } else {
-                    rest.batch.columns[rest.schema.position(fields[j])?].take(rows)?
-                }
-                append_matching(mut data.batch.columns[j], move selected)?
-            }
-            continue
-        }
-        let page = table.read_batch_cached(i, fields, mut cache, fetch)?
-        if cardinality {
-            data.batch.columns[0].extend(.Boolean(Vec.filled<bool>(page.batch.columns[0].len(), false)))?
-            continue
-        }
-        data.batch.extend_move(move page.batch)?
-    }
-    data.into_execute(stmt.table, stmt)?
-}
 
-priv fn object_matches(schema: Schema, first: DataSet, filters: Vec<Predicate>) -> Vec<u64> fails { Error } {
-    // Compiled expressions use original column positions. Only their input
-    // slots need cells; keep all other slots empty.
-    let data = sql_schema(schema)?
-    let projected = first.relation()?
-    for i in 0..projected.names.len() {
-        let id = schema.position(projected.names[i])?
-        data.columns[id] = std.mem.take(mut projected.columns[i])
+    // Push a prefix of typed filters only when unsigned overflow validation cannot be masked.
+    let filters: Vec<Condition> = []
+    let filter_cols: Vec<u64> = []
+    let pushed: u64 = 0
+    if inputs.safe {
+        for filter in inputs.filters {
+            let before = filters.len()
+            if !sql_conditions(schema, filter.root, mut filters)? { break }
+            for j in before..filters.len() {
+                let col_id = schema.position(filters[j].name)?
+                let _ = empty_vector(schema.fields[col_id].kind).select_where(filters[j].op, filters[j].value)?
+                filter_cols.push(col_id)
+            }
+            pushed += 1
+        }
     }
-    let rows = Vec.new<u64>()
-    for row in 0..first.batch.columns[0].len() {
-        let keep = for filter in filters {
-            if !eval_predicate(data, filter, row)? { break false }
-        } else { true }
-        if keep { rows.push(row) }
+    for i in pushed..inputs.filters.len() { sql_columns(inputs.filters[i].root, mut inputs.used) }
+    stmt.predicates = stmt.predicates.slice(pushed, inputs.filters.len())
+
+    if inputs.safe {
+        if try_object_metadata_aggregate(table, stmt, filters, filter_cols)? is .Some(rows) {
+            return move rows
+        }
     }
-    move rows
+
+    let proj_ids: Vec<u64> = []
+    let proj_schema = Schema { fields: [] }
+    for i in 0..inputs.used.len() {
+        if inputs.used[i] {
+            proj_ids.push(i)
+            proj_schema.fields.push(schema.fields[i].clone())
+        }
+    }
+
+    if proj_ids.is_empty() {
+        let limit_cap = if inputs.safe && inputs.scalar && stmt.predicates.is_empty() {
+            stmt.offset.saturating_add(stmt.limit)
+        } else {
+            std.u64.MAX
+        }
+        let total: u64 = 0
+        if filters.is_empty() {
+            total = std.num.min(table.manifest.rows, limit_cap)
+        } else {
+            for b in 0..table.manifest.batches.len() {
+                if total >= limit_cap { break }
+                let part = table.manifest.batches[b]
+                match object_prune_batch_filters(part, schema, filters, filter_cols) {
+                    .Skip => continue
+                    .Evaluate { active } => {
+                        if active.is_empty() {
+                            total += std.num.min(part.rows, limit_cap - total)
+                            continue
+                        }
+                        let loaded_ids: Vec<u64> = []
+                        let loaded_cols: Vec<Column> = []
+                        let selected = object_eval_active_filters(
+                            table, b, filters, filter_cols, active,
+                            mut loaded_ids, mut loaded_cols, mut cache, fetch
+                        )?
+                        if selected is .Some(set) {
+                            total += std.num.min(set.len(), limit_cap - total)
+                        } else {
+                            total += std.num.min(part.rows, limit_cap - total)
+                        }
+                    }
+                }
+            }
+        }
+        if inputs.count && stmt.predicates.is_empty() {
+            if stmt.limit == 0 || stmt.offset != 0 { return [] }
+            return [["$total"]]
+        }
+        let input = Relation { names: ["_"], kinds: ["text"], columns: [Vec.filled<str>(total, "")] }
+        return stmt.execute(input, stmt.table)?
+    }
+
+    if typed_sql_compile(stmt, proj_schema)? is .Some(typed_plan) {
+        let runner = typed_sql_runner(move typed_plan)
+        let empty_cache: Vec<EnginePageEntry> = []
+        let col_refs = local_col_refs(proj_ids.len())
+        object_visit_batches(table, schema, proj_ids, filters, filter_cols, mut cache, fetch) { move cols, row_count, sel =>
+            typed_sql_push_selected(mut runner, empty_cache, cols, col_refs, row_count, sel)?
+            !(inputs.safe && typed_sql_is_done(runner))
+        }?
+        return typed_sql_finish(move runner)?
+    }
+
+    let data = DataSet { schema: move proj_schema, batch: RecordBatch { columns: [] } }
+    for field in data.schema.fields { data.batch.columns.push(empty_vector(field.kind)) }
+    object_visit_batches(table, schema, proj_ids, filters, filter_cols, mut cache, fetch) { move cols, _row_count, sel =>
+        if sel is .Some(rows) {
+            for j in 0..cols.len() {
+                append_matching(mut data.batch.columns[j], cols[j].take(rows)?)?
+            }
+        } else {
+            data.batch.extend_move(RecordBatch { columns: move cols })?
+        }
+        true
+    }?
+    data.into_execute(stmt.table, stmt)?
 }

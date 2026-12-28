@@ -84,7 +84,8 @@ test "SQL star uses typed selections and preserves predicate evaluation order" {
             let q = microlytics.core.Query.new("t").filter("name", .Equal, .Text("a")).select(["x"])
             let expected = db.query(q)?.sql("t", "SELECT x FROM t")?
             assert db.sql("SELECT x FROM t WHERE name = 'a'")? == expected
-            assert db.stats().index_hits == 2 && db.stats().pages_read == 2
+            // Both batches have name = ["a"], so name = 'a' is AllMatch via zone maps (0 index lookups).
+            assert db.stats().index_hits == 0 && db.stats().pages_read == 2
             assert db.sql("SELECT x FROM t WHERE x > 0 AND 4 / x > 0")? == [["2"]]
             assert try { db.sql("SELECT x FROM t WHERE 4 / x > 0 AND x > 0")?; false }
                 catch { microlytics.core.Error.Invalid => true, _ => ? }
@@ -105,7 +106,8 @@ test "SQL filters calendar pages only for valid typed literals" {
             ] })?
         }
         assert db.sql("SELECT EXTRACT(MINUTE FROM at_time) FROM events WHERE day = '2024-02-29'")? == [["34"]]
-        assert db.stats().pages_read == 2 && db.stats().batches_skipped == 1
+        // Batch 0 (day = ["2024-02-29"]) is AllMatch (reads only at_time); Batch 1 is NoMatch (skipped).
+        assert db.stats().pages_read == 1 && db.stats().batches_skipped == 1
         assert db.sql("SELECT day FROM events WHERE day < '2024-02-30'")? == [["2024-02-29"]]
     }
 }

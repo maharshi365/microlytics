@@ -40,9 +40,11 @@ test "SQL LIKE skips rejected payload pages and stops after matching rows" {
         assert db.sql("SELECT * FROM t WHERE tag LIKE '%hit%' LIMIT 1 OFFSET 1")? == [["hit-b", "last", "1"]]
         assert db.stats().pages_read == 4 && db.stats().batches_visited == 2 && db.stats().batches_skipped == 1
         assert db.sql("SELECT payload FROM t WHERE x = 1 AND tag LIKE 'hit%' ORDER BY payload LIMIT 1")? == [["last"]]
-        assert db.stats().pages_read == 8 && db.stats().index_builds == 3
+        // Batch 0 ("miss-a".."other") is NoMatch on tag LIKE 'hit%' via zone map;
+        // Batches 1 and 2 each read x (building index), tag, and payload.
+        assert db.stats().pages_read == 6 && db.stats().index_builds == 2
         assert db.sql("SELECT COUNT(*) FROM t WHERE tag LIKE 'hit%' AND x = 1")? == [["2"]]
-        assert db.stats().pages_read == 3 && db.stats().index_hits == 2
+        assert db.stats().pages_read == 2 && db.stats().index_hits == 2
         assert db.sql("SELECT payload FROM t WHERE tag NOT LIKE '%h%'")? == [["first"], ["last"]]
         assert db.stats().pages_read == 4 && db.stats().batches_skipped == 2
         assert try { db.sql("SELECT x FROM t WHERE 1 / x > 0 AND tag LIKE 'missing'")?; false }

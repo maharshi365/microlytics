@@ -18,6 +18,7 @@ priv struct ObjectBatch {
     rows: u64
     packs: Vec<ObjectPack>
     pages: Vec<ObjectPage>
+    bounds: Vec<Option<ColumnBounds>>
 }
 
 @derive(std.Json)
@@ -43,6 +44,21 @@ pub fn ObjectTable.object_length(table: ObjectTable, digest: str) -> u64 fails {
     size
 }
 
+/// Combined min/max bounds for a column across all batches from manifest metadata only.
+pub fn ObjectTable.column_bounds(table: ObjectTable, column: str) -> Option<ColumnBounds> fails { Error } {
+    let col_id = table.manifest.schema.position(column)?
+    if table.manifest.batches.is_empty() { return .None }
+    let combined: Option<ColumnBounds> = .None
+    for batch in table.manifest.batches {
+        let .Some(b) = batch.bounds[col_id] else { return .None }
+        combined = match move combined {
+            .None => .Some(b.clone())
+            .Some(prev) => .Some(prev.combine(b)?)
+        }
+    }
+    move combined
+}
+
 priv fn object_sha(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }
 
 priv fn object_digest_valid(key: str) -> bool {
@@ -60,7 +76,17 @@ pub fn ObjectTable.open(expected: str, bytes: [u8]) -> ObjectTable fails { Error
     let sizes = Map.new<str, u64>()
     for batch in m.batches {
         if batch.rows == 0 || batch.rows > remaining ||
-            batch.pages.len() != m.schema.fields.len() { fail .Corrupt }
+            batch.pages.len() != m.schema.fields.len() ||
+            batch.bounds.len() != m.schema.fields.len() { fail .Corrupt }
+        for id in 0..m.schema.fields.len() {
+            if batch.bounds[id] is .Some(b) {
+                let expected_kind = m.schema.fields[id].kind
+                if b.low.kind() != expected_kind || b.high.kind() != expected_kind ||
+                    bound_cmp(b.low, b.high) == .Greater ||
+                    (try validate_calendar_scalar(b.low.to_scalar())).is_err() ||
+                    (try validate_calendar_scalar(b.high.to_scalar())).is_err() { fail .Corrupt }
+            }
+        }
         remaining -= batch.rows
         let index: u64 = 0
         let offset: u64 = 0
@@ -74,7 +100,7 @@ pub fn ObjectTable.open(expected: str, bytes: [u8]) -> ObjectTable fails { Error
                     sizes.insert(pack.digest.clone(), pack.length)
                 }
             }
-            if page.pack != index || page.offset != offset || page.length < 14 || page.length > pack.length - offset ||
+            if page.pack != index || page.offset != offset || page.length < 15 || page.length > pack.length - offset ||
                 !object_digest_valid(page.digest) { fail .Corrupt }
             offset += page.length
             if offset == pack.length {
@@ -103,16 +129,30 @@ pub fn Engine.export_table(mut engine: Engine, table: str, put: (str, [u8]) -> (
     let m = ObjectManifest { version: 1, table: std.text.ascii_lower_str(table),
         schema: move entry.spec.schema, rows: entry.rows, batches: [] }
     let remaining = m.rows
+    let col_count = m.schema.fields.len()
     for i in 0..entry.batches {
         let pack = std.bytes.Bytes.new()
-        let batch = ObjectBatch { rows: 0, packs: [], pages: [] }
-        for id in 0..m.schema.fields.len() {
+        let skey = stats_key(entry.generation, i)
+        let has_stats = engine_ensure_batch_stats(mut engine, skey, col_count)?
+        let batch = ObjectBatch { rows: 0, packs: [], pages: [], bounds: Vec.with_capacity(col_count) }
+        for id in 0..col_count {
             let .Some(page) = engine.db.get(page_key(entry.generation, i, id))? else { fail Error.Corrupt }
             if page.len() > OBJECT_TABLE_MAX_BYTES { fail Error.Limit }
             let column = Column.decode_page(page)?
             if id == 0 { batch.rows = column.len() }
             if column.kind() != m.schema.fields[id].kind || column.len() != batch.rows ||
                 batch.rows == 0 || batch.rows > remaining { fail Error.Corrupt }
+            let col_bound: Option<ColumnBounds> = if has_stats {
+                if engine.stats_cache.get_view(skey) is .Some(stats) {
+                    if stats.rows != batch.rows { fail Error.Corrupt }
+                    stats.bounds[id].clone()
+                } else {
+                    bounded_column_stats(column)
+                }
+            } else {
+                bounded_column_stats(column)
+            }
+            batch.bounds.push(move col_bound)
             if pack.len() + page.len() > OBJECT_TABLE_MAX_BYTES { batch.flush(mut pack, put)? }
             batch.pages.push(ObjectPage { pack: batch.packs.len(), offset: pack.len(),
                 length: page.len(), digest: object_sha(page) })

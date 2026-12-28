@@ -26,9 +26,11 @@ test "selective SQL skips rejected payloads and reuses projected predicate colum
             "SELECT city, paid FROM events WHERE paid = 'false' ORDER BY city LIMIT 1 OFFSET 1",
             "SELECT city, paid FROM events"
         ]
-        // Each batch has a 16-byte flag page and a 38-byte city page.
-        let expected_bytes: Vec<u64> = [32, 70, 108, 108]
-        let expected_reads: Vec<u64> = [2, 3, 4, 2]
+        // Each batch has a 16-byte flag page and a 31-byte city page.
+        // Batch 0 has paid = [false, false], so zone maps prune it on paid = 'true'
+        // and prove AllMatch on paid = 'false' (allowing a single coalesced read).
+        let expected_bytes: Vec<u64> = [16, 47, 94, 94]
+        let expected_reads: Vec<u64> = [1, 2, 3, 2]
         for i in 0..queries.len() {
             let bytes: u64 = 0
             let reads: u64 = 0

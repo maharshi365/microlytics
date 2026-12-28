@@ -25,9 +25,10 @@ test "sparse equality preserves physical order across cached batches and gaps" {
         let q = microlytics.core.Query.new("events").filter("topic", .Equal, .Text("z")).select(["id"])
         let cold = db.query(q)?
         assert cold.batch.columns[0] == microlytics.core.Column.Unsigned(move expected)
-        assert db.stats().index_builds == 2
+        // Batch 0 is Maybe (builds/hits sparse index); Batch 1 is all "z" (AllMatch via zone map).
+        assert db.stats().index_builds == 1
         assert db.query(q)?.batch.columns == cold.batch.columns
-        assert db.stats().index_hits == 2
+        assert db.stats().index_hits == 1
         let miss = microlytics.core.Query.new("events").filter("topic", .Equal, .Text("m")).select(["id"])
         assert db.query(miss)?.batch.columns[0].len() == 0
     }

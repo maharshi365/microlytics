@@ -1,0 +1,351 @@
+namespace microlytics.custom
+
+@derive(Copy)
+priv enum OptOriginError { Unavailable }
+
+priv fn opt_pinned(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+test "column bounds and metadata-only aggregates avoid page and origin reads" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("meta-bounds")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("metrics", microlytics.core.TableSpec.new()
+            .column("x", .Int64)
+            .column("label", .Text)
+            .column("day", .Date)
+            .column("ok", .Boolean))?
+
+        // Empty table bounds are None on both Engine and ObjectTable.
+        assert db.column_bounds("metrics", "x")?.is_none()
+        let empty_manifest = db.export_table("metrics") { _k, _b => assert false }?
+        let empty_table = microlytics.core.ObjectTable.open(opt_pinned(empty_manifest), empty_manifest)?
+        assert empty_table.column_bounds("x")?.is_none()
+        assert try { let _ = db.column_bounds("metrics", "missing")?; false }
+            catch { microlytics.core.Error.Missing => true, _ => ? }
+        assert try { let _ = empty_table.column_bounds("missing")?; false }
+            catch { microlytics.core.Error.Missing => true, _ => ? }
+
+        db.append("metrics", microlytics.core.RecordBatch { columns: [
+            .Signed([10, 50]), .Text(["alpha", "beta"]), .Date(["2024-01-01", "2024-01-15"]), .Boolean([false, false])
+        ] })?
+        db.append("metrics", microlytics.core.RecordBatch { columns: [
+            .Signed([100, 150]), .Text(["gamma", "delta"]), .Date(["2024-02-01", "2024-02-10"]), .Boolean([true, true])
+        ] })?
+        db.append("metrics", microlytics.core.RecordBatch { columns: [
+            .Signed([200, 300]), .Text(["omega", "epsilon"]), .Date(["2024-03-05", "2024-03-20"]), .Boolean([true, true])
+        ] })?
+
+        let origin = Map.new<str, Vec<u8>>()
+        let manifest = db.export_table("metrics") { key, bytes => origin.insert(key.clone(), bytes.to_vec()) }?
+        let table = microlytics.core.ObjectTable.open(opt_pinned(manifest), manifest)?
+
+        let x_bounds = microlytics.core.ColumnBounds { low: .Signed(10), high: .Signed(300) }
+        let label_bounds = microlytics.core.ColumnBounds { low: .Text("alpha"), high: .Text("omega") }
+        let day_bounds = microlytics.core.ColumnBounds { low: .Date("2024-01-01"), high: .Date("2024-03-20") }
+        let ok_bounds = microlytics.core.ColumnBounds { low: .Boolean(false), high: .Boolean(true) }
+        assert db.column_bounds("metrics", "x")? == .Some(x_bounds.clone())
+        assert table.column_bounds("x")? == .Some(move x_bounds)
+        assert db.column_bounds("metrics", "label")? == .Some(label_bounds.clone())
+        assert table.column_bounds("label")? == .Some(move label_bounds)
+        assert db.column_bounds("metrics", "day")? == .Some(day_bounds.clone())
+        assert table.column_bounds("day")? == .Some(move day_bounds)
+        assert db.column_bounds("metrics", "ok")? == .Some(ok_bounds.clone())
+        assert table.column_bounds("ok")? == .Some(move ok_bounds)
+
+        let full = db.scan("metrics")?
+        for sql in [
+            "SELECT COUNT(*), MIN(x), MAX(x), MIN(label), MAX(label), MIN(day), MAX(day) FROM metrics",
+            "SELECT COUNT(*), MIN(x), MAX(x) FROM metrics WHERE x >= 100",
+            "SELECT COUNT(*), MIN(label), MAX(label) FROM metrics WHERE ok = 'true'",
+            "SELECT COUNT(*), MIN(x), MAX(x) FROM metrics WHERE x > 9999",
+            "SELECT COUNT(*) FROM metrics WHERE day >= '2024-02-01'",
+        ] {
+            let expected = full.sql("metrics", sql)?
+            let local = db.sql(sql)?
+            assert local == expected && db.stats().pages_read == 0
+            // Disaggregated ObjectTable answers purely from manifest zone maps (0 origin fetches).
+            let remote = table.sql(sql) { _key, _offset, _length => fail OptOriginError.Unavailable }?
+            assert remote == expected
+        }
+
+        // Manifest validation rejects inverted bounds (low > high) and mismatched bound types.
+        let text = std.text.from_utf8(manifest)?
+        let valid_x = std.json.encode(microlytics.core.ColumnBounds { low: .Signed(10), high: .Signed(50) })
+        let bad_inv = std.json.encode(microlytics.core.ColumnBounds { low: .Signed(50), high: .Signed(10) })
+        let bad_kind = std.json.encode(microlytics.core.ColumnBounds { low: .Text("a"), high: .Text("z") })
+        let inverted = text.replace(valid_x, bad_inv)
+        assert inverted != text
+        assert (try microlytics.core.ObjectTable.open(opt_pinned(inverted), inverted)).is_err()
+        let mismatched = text.replace(valid_x, bad_kind)
+        assert mismatched != text
+        assert (try microlytics.core.ObjectTable.open(opt_pinned(mismatched), mismatched)).is_err()
+
+        // Oversized text values (> 4096 bytes) omit bounds cleanly instead of bloating metadata.
+        let huge = std.text.with_capacity(5000)
+        for _ in 0..5000 { huge.push("x") }
+        db.append("metrics", microlytics.core.RecordBatch { columns: [
+            .Signed([400]), .Text([move huge]), .Date(["2024-04-01"]), .Boolean([false])
+        ] })?
+        assert db.column_bounds("metrics", "label")?.is_none()
+        let big_manifest = db.export_table("metrics") { key, bytes => origin.insert(key.clone(), bytes.to_vec()) }?
+        let big_table = microlytics.core.ObjectTable.open(opt_pinned(big_manifest), big_manifest)?
+        assert big_table.column_bounds("label")?.is_none()
+        assert big_table.column_bounds("x")? == .Some(microlytics.core.ColumnBounds { low: .Signed(10), high: .Signed(400) })
+    }
+}
+
+test "engine page cache hits warm reads and SIEVE resists cold column scans" {
+    provide { std.sys.MemFs } {
+        // 64 Int64 rows = 512 decoded bytes per column page.
+        // Budget 1024 bytes fits exactly 2 decoded column pages.
+        {
+            let db = microlytics.core.Engine.open_with("sieve-cache", microlytics.core.EngineOptions {
+                page_cache_bytes: 1024
+            })?
+            defer microlytics.core.Engine.close(move db)?
+            db.create("cols", microlytics.core.TableSpec.new()
+                .column("hot", .Int64)
+                .column("cold1", .Int64)
+                .column("cold2", .Int64))?
+            let hot: Vec<i64> = []
+            let cold1: Vec<i64> = []
+            let cold2: Vec<i64> = []
+            for i in 0..64 {
+                let v = i.to_i64()
+                hot.push(v)
+                cold1.push(v * 2)
+                cold2.push(v * 3)
+            }
+            db.append("cols", microlytics.core.RecordBatch { columns: [
+                .Signed(move hot), .Signed(move cold1), .Signed(move cold2)
+            ] })?
+
+            // 1) Cold read of hot: misses cache, reads from KV, admits hot (visited = false).
+            let r1 = db.sql("SELECT SUM(hot) FROM cols")?
+            assert r1 == [["2016"]]
+            assert db.stats().pages_read == 1 && db.stats().page_cache_hits == 0 && db.stats().bytes_read > 0
+
+            // 2) Warm read of hot: hits RAM cache (bytes_read == 0), marks hot.visited = true.
+            let r2 = db.sql("SELECT SUM(hot) FROM cols")?
+            assert r2 == r1
+            assert db.stats().pages_read == 1 && db.stats().page_cache_hits == 1 && db.stats().bytes_read == 0
+
+            // 3) Read cold1: misses cache, fits in remaining 512B (cache = [cold1(v=false), hot(v=true)]).
+            assert db.sql("SELECT SUM(cold1) FROM cols")? == [["4032"]]
+            assert db.stats().page_cache_hits == 0 && db.stats().bytes_read > 0
+
+            // 4) Read cold2: triggers SIEVE eviction. Hand visits hot (clears visited -> false),
+            // then evicts unvisited cold1 and keeps hot resident!
+            assert db.sql("SELECT SUM(cold2) FROM cols")? == [["6048"]]
+            assert db.stats().page_cache_hits == 0 && db.stats().bytes_read > 0
+
+            // 5) Hot column is STILL resident in RAM cache!
+            assert db.sql("SELECT SUM(hot) FROM cols")? == [["2016"]]
+            assert db.stats().page_cache_hits == 1 && db.stats().bytes_read == 0
+
+            // 6) cold1 was evicted and must be read from KV again.
+            assert db.sql("SELECT SUM(cold1) FROM cols")? == [["4032"]]
+            assert db.stats().page_cache_hits == 0 && db.stats().bytes_read > 0
+        }
+
+        // 7) Zero page_cache_bytes disables the in-memory page cache.
+        let uncached = microlytics.core.Engine.open_with("sieve-cache", microlytics.core.EngineOptions {
+            page_cache_bytes: 0
+        })?
+        defer microlytics.core.Engine.close(move uncached)?
+        assert uncached.sql("SELECT SUM(hot) FROM cols")? == [["2016"]]
+        assert uncached.stats().page_cache_hits == 0 && uncached.stats().bytes_read > 0
+        assert uncached.sql("SELECT SUM(hot) FROM cols")? == [["2016"]]
+        assert uncached.stats().page_cache_hits == 0 && uncached.stats().bytes_read > 0
+    }
+}
+
+test "ObjectTable 3-valued zone-map pruning skips NoMatch batches and AllMatch filter columns" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("obj-prune")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("pages", microlytics.core.TableSpec.new()
+            .column("id", .Int64)
+            .column("url", .Text)
+            .column("payload", .Text))?
+        db.append("pages", microlytics.core.RecordBatch { columns: [
+            .Signed([1, 2]), .Text(["alpha/1", "alpha/2"]), .Text(["p1", "p2"])
+        ] })?
+        db.append("pages", microlytics.core.RecordBatch { columns: [
+            .Signed([10, 20]), .Text(["beta/1", "beta/2"]), .Text(["p3", "p4"])
+        ] })?
+        db.append("pages", microlytics.core.RecordBatch { columns: [
+            .Signed([100, 100]), .Text(["gamma/1", "gamma/2"]), .Text(["p5", "p6"])
+        ] })?
+
+        let origin = Map.new<str, Vec<u8>>()
+        let manifest = db.export_table("pages") { key, bytes => origin.insert(key.clone(), bytes.to_vec()) }?
+        let table = microlytics.core.ObjectTable.open(opt_pinned(manifest), manifest)?
+
+        // 1) All batches NoMatch -> 0 origin fetches.
+        assert table.sql("SELECT payload FROM pages WHERE id > 500") { _k, _o, _l => fail OptOriginError.Unavailable }? == []
+        assert table.sql("SELECT id FROM pages WHERE url LIKE 'delta%'") { _k, _o, _l => fail OptOriginError.Unavailable }? == []
+
+        // 2) AllMatch on Batch 2 skips fetching the filter column `id`, reading only `payload` (1 GET).
+        let reads: u64 = 0
+        let res = table.sql("SELECT payload FROM pages WHERE id >= 100 ORDER BY payload") { key, offset, length =>
+            reads += 1
+            origin.get(key)?.slice(offset, offset + length)
+        }?
+        assert res == [["p5"], ["p6"]] && reads == 1
+
+        // 3) LIKE 'prefix%' prunes Batches 0 and 2 (NoMatch) and proves AllMatch on Batch 1 (1 GET for `id` only).
+        reads = 0
+        let prefix = table.sql("SELECT id FROM pages WHERE url LIKE 'beta%' ORDER BY id") { key, offset, length =>
+            reads += 1
+            origin.get(key)?.slice(offset, offset + length)
+        }?
+        assert prefix == [["10"], ["20"]] && reads == 1
+
+        // 4) Cardinality-only query where every batch is NoMatch or AllMatch -> 0 origin fetches!
+        assert table.sql("SELECT COUNT(*) FROM pages WHERE url LIKE 'beta%'") { _k, _o, _l =>
+            fail OptOriginError.Unavailable
+        }? == [["2"]]
+
+        // 5) BETWEEN and flipped literal pushdown prune identically (1 GET for Batch 1 payload).
+        reads = 0
+        let between = table.sql("SELECT payload FROM pages WHERE id BETWEEN 10 AND 20 ORDER BY payload") { key, offset, length =>
+            reads += 1
+            origin.get(key)?.slice(offset, offset + length)
+        }?
+        assert between == [["p3"], ["p4"]] && reads == 1
+
+        reads = 0
+        let flipped = table.sql("SELECT payload FROM pages WHERE 100 <= id ORDER BY payload") { key, offset, length =>
+            reads += 1
+            origin.get(key)?.slice(offset, offset + length)
+        }?
+        assert flipped == [["p5"], ["p6"]] && reads == 1
+    }
+}
+
+test "ObjectTable range-gap coalescing merges nearby columns within 64 KiB and splits when max_gap is 0" {
+    assert microlytics.core.OBJECT_TABLE_DEFAULT_MAX_GAP == 65536
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("obj-coalesce")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("wide", microlytics.core.TableSpec.new()
+            .column("a", .Int64)
+            .column("middle", .Text)
+            .column("c", .Int64))?
+        db.append("wide", microlytics.core.RecordBatch { columns: [
+            .Signed([1, 2, 3, 4]),
+            .Text(["gap-one", "gap-two", "gap-three", "gap-four"]),
+            .Signed([10, 20, 30, 40]),
+        ] })?
+
+        let origin = Map.new<str, Vec<u8>>()
+        let manifest = db.export_table("wide") { key, bytes => origin.insert(key.clone(), bytes.to_vec()) }?
+        let table = microlytics.core.ObjectTable.open(opt_pinned(manifest), manifest)?
+
+        // Default 64 KiB gap coalesces col 0 (`a`) and col 2 (`c`) across small unprojected col 1 (`middle`) into 1 GET.
+        let c1 = microlytics.core.ImmutableCache.open("", 0)
+        let coalesced_gets: u64 = 0
+        let merged = table.read_batch_cached(0, ["a", "c"], mut c1) { key, offset, length =>
+            coalesced_gets += 1
+            origin.get(key)?.slice(offset, offset + length)
+        }?
+        assert coalesced_gets == 1
+        assert merged.batch.columns == [.Signed([1, 2, 3, 4]), .Signed([10, 20, 30, 40])]
+
+        // Explicit max_gap = 0 disables gap coalescing and issues 2 separate range GETs.
+        let c2 = microlytics.core.ImmutableCache.open("", 0)
+        let split_gets: u64 = 0
+        let split = table.read_batch_cached_with_gap(0, ["a", "c"], 0, mut c2) { key, offset, length =>
+            split_gets += 1
+            origin.get(key)?.slice(offset, offset + length)
+        }?
+        assert split_gets == 2
+        assert split.batch.columns == merged.batch.columns
+    }
+}
+
+test "typed streaming SQL parity across Engine, ObjectTable, and execute_select on ClickBench shapes" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("cb-parity")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("hits", microlytics.core.TableSpec.new()
+            .column("user_id", .Int64)
+            .column("adv_id", .Int64)
+            .column("res", .Int64)
+            .column("event_time", .DateTime)
+            .column("url", .Text)
+            .column("phrase", .Text)
+            .column("region", .Int64))?
+
+        db.append("hits", microlytics.core.RecordBatch { columns: [
+            .Signed([10, 20, 10, 30]),
+            .Signed([1, 2, 1, 2]),
+            .Signed([100, 200, 100, 300]),
+            .DateTime(["2024-07-01 10:05:11", "2024-07-01 10:15:22", "2024-07-01 10:05:45", "2024-07-02 11:30:00"]),
+            .Text([
+                "https://www.example.org/a",
+                "https://shop.test.io/item/1",
+                "https://www.example.org/b",
+                "https://www.example.org/admin/panel",
+            ]),
+            .Text(["google", "", "google", "spam"]),
+            .Signed([10, 20, 10, 40]),
+        ] })?
+        db.append("hits", microlytics.core.RecordBatch { columns: [
+            .Signed([20, 10, 40, 20]),
+            .Signed([2, 1, 3, 2]),
+            .Signed([200, 100, 400, 200]),
+            .DateTime(["2024-07-01 10:15:33", "2024-07-01 10:05:59", "2024-07-03 14:45:01", "2024-07-01 10:15:50"]),
+            .Text([
+                "https://shop.test.io/item/2",
+                "https://www.example.org/a",
+                "http://blog.demo.net/post",
+                "https://shop.test.io/item/1",
+            ]),
+            .Text(["rust", "blood", "sql", ""]),
+            .Signed([20, 10, 30, 50]),
+        ] })?
+        db.append("hits", microlytics.core.RecordBatch { columns: [
+            .Signed([30, 10]),
+            .Signed([2, 1]),
+            .Signed([300, 100]),
+            .DateTime(["2024-07-02 11:30:10", "2024-07-01 10:05:01"]),
+            .Text(["https://blog.demo.net/news", "plain-url"]),
+            .Text(["blood", "google"]),
+            .Signed([30, 10]),
+        ] })?
+
+        let origin = Map.new<str, Vec<u8>>()
+        let manifest = db.export_table("hits") { key, bytes => origin.insert(key.clone(), bytes.to_vec()) }?
+        let table = microlytics.core.ObjectTable.open(opt_pinned(manifest), manifest)?
+        let rel = db.scan("hits")?.relation()?
+        let cache = microlytics.core.ImmutableCache.open_with("cb-cache", 65536, 65536)
+
+        let queries = [
+            "SELECT 1, url, COUNT(*) AS c FROM hits GROUP BY 1, url ORDER BY c DESC, url ASC",
+            "SELECT user_id, adv_id, COUNT(*) AS c, SUM(region) FROM hits GROUP BY user_id, adv_id ORDER BY c DESC, user_id ASC",
+            "SELECT res, res - 1, res - 2, COUNT(*) AS c FROM hits GROUP BY res, res - 1, res - 2 ORDER BY c DESC, res ASC",
+            "SELECT user_id, extract(minute FROM event_time) AS m, phrase, COUNT(*) AS c FROM hits GROUP BY user_id, m, phrase ORDER BY c DESC, user_id ASC, phrase ASC",
+            "SELECT COUNT(DISTINCT user_id), AVG(length(url)), MIN(event_time), MAX(event_time) FROM hits",
+            r"SELECT REGEXP_REPLACE(url, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS host, COUNT(*) AS c FROM hits GROUP BY host ORDER BY c DESC, host ASC",
+            "SELECT user_id, region FROM hits WHERE region BETWEEN 10 AND 30 AND res NOT BETWEEN 200 AND 300 ORDER BY user_id, region",
+            "SELECT region, COUNT(*) AS c FROM hits WHERE region IN (10, 20, 30, 40, 50) AND phrase NOT IN ('', 'spam', 'none', 'void') GROUP BY region ORDER BY region",
+            "SELECT url FROM hits WHERE url LIKE 'https://%' AND url NOT LIKE '%admin%' ORDER BY url",
+            "SELECT CASE WHEN region >= 20 THEN 'hi' ELSE 'lo' END AS bucket, SUM(CASE WHEN length(phrase) > 0 THEN 1 ELSE 0 END), COUNT(*) FROM hits GROUP BY bucket ORDER BY bucket",
+            "SELECT user_id, COUNT(*) AS c FROM hits GROUP BY user_id HAVING COUNT(*) >= 2 ORDER BY c DESC, user_id ASC",
+            "SELECT user_id, url FROM hits ORDER BY res DESC, user_id ASC, url ASC LIMIT 4 OFFSET 2",
+            "SELECT DISTINCT region, adv_id FROM hits ORDER BY region, adv_id",
+        ]
+        for sql in queries {
+            let expected = microlytics.core.execute_select(rel, "hits", sql)?
+            let local = db.sql(sql)?
+            let remote = table.sql_cached(sql, mut cache) { key, offset, length =>
+                origin.get(key)?.slice(offset, offset + length)
+            }?
+            assert local == expected
+            assert remote == expected
+        }
+        assert cache.stats().memory_hits > 0
+    }
+}

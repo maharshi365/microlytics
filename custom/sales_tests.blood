@@ -20,7 +20,9 @@ test "a durable projection skips cold ranges, preserves ties and uses its own st
         defer microlytics.core.Engine.close(move db)?
         let q = microlytics.core.Query.new("ranked").filter("units", .AtLeast, .Unsigned(9)).select(["city"])
         assert db.query(q)?.batch.columns == [.Text(["A", "B"])]
-        assert db.stats().batches_skipped == 1 && db.stats().pages_read == 2
+        // Batch 0 (units = [10, 10]) is AllMatch on units >= 9 (reads only city);
+        // Batch 1 (units = [5, 2]) is NoMatch and skipped via zone map.
+        assert db.stats().batches_skipped == 1 && db.stats().pages_read == 1
         let miss = microlytics.core.Query.new("ranked").filter("units", .Equal, .Unsigned(8))
         assert db.query(miss)?.batch.columns[0].len() == 0
         assert db.stats().pages_read == 0 && db.stats().bounds_read == 2
@@ -83,7 +85,9 @@ test "a streaming consumer can stop after one matching batch and read only reque
         }?
         let stats = db.stats()
         assert seen == 2 && stats.batches_skipped == 1 && stats.batches_visited == 2
-        assert stats.pages_read == 3 && stats.index_builds == 2 && stats.rows_returned == 2
+        // Batch 0 (city = ["Bath", "Bath"]) is NoMatch and skipped via zone map;
+        // Batch 1 (city = ["York", "York"]) is AllMatch (reads only units, 0 index builds).
+        assert stats.pages_read == 1 && stats.index_builds == 0 && stats.rows_returned == 2
         let limited = db.query(q.limit(3))?
         assert limited.batch.columns[0] == .Unsigned([10, 20, 10])
         let counts = microlytics.core.Query.new("sales").measure("*", .Count, "orders")
