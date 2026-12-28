@@ -1,0 +1,52 @@
+namespace microlytics.custom
+
+test "typed and SQL text filters agree with relation evaluation" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("like-parity")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("t", microlytics.core.TableSpec.new()
+            .column("s", .Text).column("id", .Int64).index("s", .Inverted))?
+        assert try { db.query(microlytics.core.Query.new("t").filter_like("id", "%", false))?; false }
+            catch { microlytics.core.Error.Invalid => true, _ => ? }
+        db.append("t", microlytics.core.RecordBatch { columns: [
+            .Text(["", "猫", "é猫", "猫é", "a%b", "a_b", "axb", "100%"]), .Signed([0, 1, 2, 3, 4, 5, 6, 7])
+        ] })?
+        let all = db.scan("t")?
+        for pattern in ["", "%%", "猫", "é%", "%é", "%%猫%%", "_", "_猫", "a%b", r"a\%b", r"a\_b", r"%\%"] {
+            for negated in [false, true] {
+                let op = if negated { "NOT LIKE" } else { "LIKE" }
+                let sql = "SELECT id FROM t WHERE s $op '$pattern'"
+                let expected = all.sql("t", sql)?
+                let q = microlytics.core.Query.new("t").filter_like("s", pattern.clone(), negated).select(["id"])
+                assert db.query(q)?.sql("t", "SELECT * FROM t")? == expected
+                assert db.sql(sql)? == expected
+            }
+        }
+    }
+}
+
+test "SQL LIKE skips rejected payload pages and stops after matching rows" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("like-pages")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("t", microlytics.core.TableSpec.new()
+            .column("tag", .Text).column("payload", .Text).column("x", .Int64)
+            .index("tag", .Sparse).index("x", .Inverted))?
+        for tag in ["miss", "hit", "hit"] {
+            db.append("t", microlytics.core.RecordBatch { columns: [
+                .Text(["$tag-a", "other", "$tag-b"]), .Text(["first", "middle", "last"]), .Signed([0, 1, 1])
+            ] })?
+        }
+        assert db.sql("SELECT * FROM t WHERE tag LIKE '%hit%' LIMIT 1 OFFSET 1")? == [["hit-b", "last", "1"]]
+        assert db.stats().pages_read == 4 && db.stats().batches_visited == 2 && db.stats().batches_skipped == 1
+        assert db.sql("SELECT payload FROM t WHERE x = 1 AND tag LIKE 'hit%' ORDER BY payload LIMIT 1")? == [["last"]]
+        assert db.stats().pages_read == 8 && db.stats().index_builds == 3
+        assert db.sql("SELECT COUNT(*) FROM t WHERE tag LIKE 'hit%' AND x = 1")? == [["2"]]
+        assert db.stats().pages_read == 3 && db.stats().index_hits == 2
+        assert db.sql("SELECT payload FROM t WHERE tag NOT LIKE '%h%'")? == [["first"], ["last"]]
+        assert db.stats().pages_read == 4 && db.stats().batches_skipped == 2
+        assert try { db.sql("SELECT x FROM t WHERE 1 / x > 0 AND tag LIKE 'missing'")?; false }
+            catch { microlytics.core.Error.Invalid => true, _ => ? }
+        assert db.sql("SELECT x FROM t WHERE tag LIKE '%-b' AND 1 / x > 0 LIMIT 1")? == [["1"]]
+    }
+}

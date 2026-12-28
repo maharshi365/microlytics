@@ -12,7 +12,12 @@ pub struct QueryStats {
     pub rows_returned: u64 = 0
 }
 
-priv struct Condition { name: str, op: SqlComparison, value: Scalar }
+priv struct Condition {
+    name: str
+    op: SqlComparison
+    value: Scalar
+    like: Option<LikeMode> = .None
+}
 priv struct SortKey { name: str, descending: bool }
 
 pub struct Query {
@@ -30,6 +35,19 @@ pub fn Query.new(move table: str) -> Query { Query { table: move table } }
 
 pub fn Query.filter(move q: Query, move name: str, op: SqlComparison, move value: Scalar) -> Query {
     q.filters.push(Condition { name: move name, op, value: move value })
+    move q
+}
+
+priv fn like_condition(move name: str, expr: ValueExpr) -> Condition {
+    // Exact LIKE is an ordinary comparison and can use the same indexes.
+    let op: SqlComparison = if expr.op == "not like" { .Different } else { .Equal }
+    Condition { name: move name, op, value: .Text(expr.text.clone()),
+        like: if expr.like_mode == .Exact { .None } else { .Some(expr.like_mode) } }
+}
+
+pub fn Query.filter_like(move q: Query, move name: str, move pattern: str, negated: bool) -> Query {
+    let column = ValueExpr { kind: "text", op: "column" }
+    q.filters.push(like_condition(move name, compile_like(move column, move pattern, negated)))
     move q
 }
 
@@ -116,7 +134,31 @@ priv fn Engine.read_vector(mut engine: Engine, key: str) -> Column needs { std.s
     Column.decode_page(page)?
 }
 
+priv fn select_like(column: Column, filter: Condition, mode: LikeMode, prior: Option<Selection>) -> Selection fails { Error } {
+    let .Text(values) = column else { fail .Corrupt }
+    let .Text(pattern) = filter.value else { fail .Invalid }
+    let negated = filter.op is .Different
+    let rows: Vec<u64> = []
+    let candidates: Vec<u64> = []
+    if prior is .Some(set) { candidates = set.rows() }
+    let n = if prior.is_some() { candidates.len() } else { values.len() }
+    for i in 0..n {
+        let row = if prior.is_some() { candidates[i] } else { i }
+        if row >= values.len() { fail .Corrupt }
+        let matched = match mode {
+            .Exact => values[row] == pattern
+            .Prefix => values[row].starts_with(pattern)
+            .Suffix => values[row].ends_with(pattern)
+            .Substring => values[row].contains(pattern)
+            .General => expr_like(values[row], pattern)
+        }
+        if matched != negated { rows.push(row) }
+    }
+    Selection.from_rows(rows)
+}
+
 priv fn Engine.select_page(mut engine: Engine, key: str, filter: Condition, index: Option<IndexKind>,
+    prior: Option<Selection>,
     mut loaded: Map<str, Column>) -> Selection
     needs { std.sys.Fs } fails { kv.Error, Error } {
     if index.is_some() && filter.op is .Equal {
@@ -146,6 +188,7 @@ priv fn Engine.select_page(mut engine: Engine, key: str, filter: Condition, inde
     }
     if !loaded.contains(key) { loaded.insert(key.clone(), engine.read_vector(key)?) }
     let .Some(column) = loaded.get_view(key) else { fail Error.Corrupt }
+    if filter.like is .Some(mode) { return select_like(column, filter, mode, prior)? }
     if index is .Some(kind) && filter.op is .Equal {
         let built = ColumnIndex.build(kind, column)
         let result = built.lookup(filter.value)?
@@ -165,6 +208,7 @@ priv struct BoundFilter { column: u64, index: Option<IndexKind> }
 priv fn TableSpec.bind(spec: TableSpec, filter: Condition) -> BoundFilter fails { Error } {
     let id = spec.schema.position(filter.name)?
     let _ = empty_vector(spec.schema.fields[id].kind).select_where(filter.op, filter.value)?
+    if filter.like.is_some() { return BoundFilter { column: id, index: .None } }
     for index in spec.indexes {
         if spec.schema.position(index.column)? == id && (filter.op is .Equal || index.kind == .Sparse) {
             return BoundFilter { column: id, index: .Some(index.kind) }
@@ -223,8 +267,8 @@ priv fn Engine.read_batches(mut engine: Engine, plan: QueryPlan, q: Query, each:
         let selected: Option<Selection> = .None
         for i in 0..plan.bound.len() {
             let key = page_key(plan.generation, batch, plan.bound[i].column)
-            let hits = engine.select_page(key, q.filters[i], plan.bound[i].index, mut loaded)?
-            if selected is .Some(prior) {
+            let hits = engine.select_page(key, q.filters[i], plan.bound[i].index, selected, mut loaded)?
+            if q.filters[i].like.is_none() && selected is .Some(prior) {
                 selected = .Some(prior.intersection(hits))
             } else { selected = .Some(move hits) }
             if selected is .Some(set) && set.len() == 0 { break }

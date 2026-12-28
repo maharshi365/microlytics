@@ -17,6 +17,11 @@ priv fn sql_columns(expr: ValueExpr, mut used: Vec<bool>) {
 }
 
 priv fn sql_condition(schema: Schema, expr: ValueExpr) -> Option<Condition> fails { Error } {
+    if (expr.op == "like" || expr.op == "not like") && expr.args[0].op == "column" {
+        let field = schema.fields[expr.args[0].column]
+        if field.kind == .Text { return .Some(like_condition(field.name.clone(), expr)) }
+        return .None
+    }
     if expr.args.len() != 2 || expr.args[0].op != "column" || expr.args[1].op != "literal" {
         return .None
     }
@@ -97,7 +102,7 @@ priv fn sql_scan(mut engine: Engine, move stmt: Statement) -> Vec<Vec<str>>
     if safe {
         for filter in filters {
             let .Some(condition) = sql_condition(schema, filter.root)? else { break }
-            q = q.filter(move condition.name, condition.op, move condition.value)
+            q.filters.push(move condition)
         }
     }
     let pushed = q.filters.len()
@@ -109,7 +114,7 @@ priv fn sql_scan(mut engine: Engine, move stmt: Statement) -> Vec<Vec<str>>
     if safe && scalar && stmt.predicates.is_empty() {
         q = q.limit(stmt.offset.saturating_add(stmt.limit))
     }
-    if !q.fields.is_empty() { return engine.query(q)?.execute(stmt.table, stmt)? }
+    if !q.fields.is_empty() { return engine.query(q)?.into_execute(stmt.table, stmt)? }
 
     // No values remain to evaluate. Use catalog cardinality or count the
     // selected rows in each batch without converting filter cells to strings.
