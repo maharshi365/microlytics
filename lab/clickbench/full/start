@@ -1,0 +1,8 @@
+#!/bin/bash
+set -eu
+if [[ $ENGINE == clickhouse ]]; then
+    CLICKHOUSE_WATCHDOG_ENABLE=0 clickhouse-server --config-file=/etc/clickhouse-server/config.xml >>server.log 2>&1 </dev/null &
+else
+    analytics serve /data/db hits >>server.log 2>&1 </dev/null &
+fi
+echo "$!" > server.pid

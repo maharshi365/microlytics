@@ -1,0 +1,9 @@
+#!/bin/bash
+set -eu
+echo "Bun: $(bun --version)"
+if [[ $ENGINE == clickhouse ]]; then
+    clickhouse-server --version
+else
+    command -v analytics >/dev/null
+    sha256sum "$(command -v analytics)"
+fi

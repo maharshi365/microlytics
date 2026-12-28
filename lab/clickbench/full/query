@@ -1,0 +1,33 @@
+#!/usr/bin/env bun
+import assert from "node:assert/strict";
+import { appendFileSync } from "node:fs";
+
+const sql = (await Bun.stdin.text()).trim();
+const queries = (await Bun.file("queries.sql").text()).trim().split(/\r?\n/);
+const id = queries.indexOf(sql) + 1;
+assert(id && queries.length === 43, "Unknown ClickBench query");
+const clickhouse = process.env.ENGINE === "clickhouse";
+const url = clickhouse
+    ? "http://127.0.0.1:8123/?max_threads=2&use_query_cache=0&wait_end_of_query=1"
+    : "http://127.0.0.1:8080/sql";
+let body = sql;
+if (clickhouse) {
+    if (id === 4) body = body.replace("AVG(UserID)", "AVG(toInt128(UserID))");
+    body = body.replace(/;$/, "") + " FORMAT JSONCompactStringsEachRow";
+}
+const options = { method: "POST", body, signal: AbortSignal.timeout(110000) };
+const start = performance.now();
+const response = await fetch(url, options);
+const text = await response.text();
+const seconds = (performance.now() - start) / 1000;
+assert(response.status === 200 && !response.headers.has("x-clickhouse-exception-code"),
+    `Q${id}: HTTP ${response.status}: ${text.slice(0, 300)}`);
+const rows = clickhouse
+    ? (text.trim() ? text.trimEnd().split("\n").map(line => JSON.parse(line)) : [])
+    : JSON.parse(text);
+assert(Array.isArray(rows) && rows.every(row => Array.isArray(row) && row.every(value => typeof value === "string")),
+    `Q${id}: expected arrays of strings`);
+const json = JSON.stringify(rows);
+appendFileSync(`/results/result-${id}.jsonl`, json + "\n");
+console.log(json);
+console.error(seconds.toFixed(9));

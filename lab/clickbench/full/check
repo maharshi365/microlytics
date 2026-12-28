@@ -1,0 +1,5 @@
+#!/usr/bin/env bun
+const address = process.env.ENGINE === "clickhouse" ? "8123/ping" : "8080/health";
+const response = await fetch(`http://127.0.0.1:${address}`, { signal: AbortSignal.timeout(2000) });
+await response.text();
+if (response.status !== 200) process.exit(1);
