@@ -217,44 +217,72 @@ async function measure(bodies: Payload[]) {
 }
 
 async function measureGrouping(server: Writer) {
-    assert(writers === 1 && events <= 10000000);
+    assert(writers === 1 && (events <= 10000000 || binary));
     const grouped = JSON.stringify({ sql: "SELECT actor, count(*) FROM events GROUP BY actor" });
     const direct = JSON.stringify({ sql: "SELECT actor, count(*) FROM events WHERE name = 'click' GROUP BY actor" });
-    async function query(body: string, scanned: number) {
+    async function query(body: string, scanned: number, first = false) {
         const start = now();
         const result = await request(server, "sql", body);
         const elapsed = now() - start;
         assert.equal(result.sequence, sequence);
         assert.equal(result.scanned, scanned);
-        if (scanned === 0) assert.equal(result.bytes_supplied, 0);
+        if (first) assert(result.bytes_supplied > 0);
+        else if (scanned === 0) assert.equal(result.bytes_supplied, 0);
         assert.equal(result.groups.length, expected.size);
         assert.deepEqual(new Map(result.groups.map(({ actor, count }: { actor: number; count: number }) =>
             [actor, count] as const)), expected);
         return elapsed;
     }
-    async function measureSeries(body: string, scanned: number) {
+    async function measureSeries(run: () => Promise<number>) {
         const times: number[] = [];
-        for (let i = 0; i < 200; i++) times.push(await query(body, scanned));
+        for (let i = 0; i < 200; i++) times.push(await run());
         times.sort((a, b) => a - b);
         return { p50_ms: round(times[99]), p95_ms: round(times[189]), p99_ms: round(times[197]) };
     }
+    const top = [...expected].map(([actor, count]) => ({ actor, count })).filter(r => r.count >= 2)
+        .sort((a, b) => b.count - a.count || a.actor - b.actor).slice(0, 10);
+    const ranked = JSON.stringify({ sql: "SELECT actor, count(*) FROM events GROUP BY actor " +
+        "HAVING count(*) >= 2 ORDER BY count(*) DESC, actor ASC LIMIT 10" });
+    const unique = JSON.stringify({ sql: "SELECT count(DISTINCT actor) FROM events" });
+    async function check(body: string) {
+        const start = now();
+        const result = await request(server, "sql", body);
+        const elapsed = now() - start;
+        assert.equal(result.sequence, sequence);
+        assert.equal(result.scanned, 0);
+        if (body === ranked) assert.deepEqual(result.groups, top);
+        else assert.equal(result.value, expected.size);
+        return elapsed;
+    }
     return {
-        first_ms: round(await query(grouped, events)),
-        warm: await measureSeries(grouped, 0),
-        direct: await measureSeries(direct, events),
+        first_ms: round(await query(grouped, binary ? 0 : events, true)),
+        warm: await measureSeries(() => query(grouped, 0)),
+        direct: events <= 10000000 ? await measureSeries(() => query(direct, events)) : undefined,
+        top10: await measureSeries(() => check(ranked)),
+        distinct: await measureSeries(() => check(unique)),
     };
 }
 
 async function recover(server: Writer, root: string, bodies: Payload[]) {
     await start(server, root, true);
-    // Each SQL scan is limited to ten million rows. Every generated timestamp equals its ID.
+    // Verify the first grouping after restart independently of the raw scan.
+    if (binary) {
+        const result = await request(server, "sql", JSON.stringify({ sql: "SELECT actor, count(*) FROM events GROUP BY actor" }));
+        assert.equal(result.sequence, sequence);
+        assert.equal(result.scanned, 0);
+        assert.equal(result.groups.length, expected.size);
+        assert.deepEqual(new Map(result.groups.map(({ actor, count }: { actor: number; count: number }) =>
+            [actor, count] as const)), expected);
+    }
+    // Force the event path even if totals are present. Each scan is capped at ten million rows.
     const totals = new Map<number, number>();
     for (let begin = 1; begin <= events; begin += 10000000) {
         const end = Math.min(events + 1, begin + 10000000);
-        const filter = events <= 10000000 ? "" : ` WHERE occurred_ms >= ${begin} AND occurred_ms < ${end}`;
+        const filter = events <= 10000000 ? " WHERE name = 'click'" : ` WHERE occurred_ms >= ${begin} AND occurred_ms < ${end}`;
         const sql = `SELECT actor, count(*) FROM events${filter} GROUP BY actor`;
         const result = await request(server, "sql", JSON.stringify({ sql }), deadline(120000));
         assert.equal(result.sequence, sequence);
+        assert.equal(result.scanned, end - begin);
         const seen = new Set<number>();
         let rows = 0;
         for (const { actor, count } of result.groups) {

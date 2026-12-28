@@ -6,6 +6,7 @@ const [n, batch, clients] = Bun.argv.slice(2).map(Number);
 const format = Bun.argv[5] ?? "rows";
 const sessionLength = Number(Bun.argv[6] ?? 1);
 const projects = Number(Bun.argv[7] ?? 1);
+const projected = Bun.env.MICROLYTICS_LAB_PROJECTION === "1";
 const table = `default.microlytics_lab_${randomUUID().replaceAll("-", "")}`;
 const now = () => performance.now();
 const round = (x: number) => Number(x.toFixed(3));
@@ -92,15 +93,27 @@ async function run() {
         }
         return rows.map(r => JSON.stringify(r)).join("\n") + "\n";
     });
-    const sql = `SELECT actor, count(*) AS count FROM ${table} GROUP BY actor ORDER BY actor FORMAT JSON`;
-    async function query(statement = sql) {
-        return JSON.parse(await request(statement)).data;
+    const sql = `SELECT actor, count(*) AS count FROM ${table} GROUP BY actor ORDER BY actor`;
+    const settings = projected ? ` SETTINGS force_optimize_projection_name='by_actor', log_comment='${table}'` : "";
+    async function query(statement = sql + settings) {
+        return JSON.parse(await request(statement + " FORMAT JSON")).data;
+    }
+    async function benchmark(statement: string, expectedRows: object[]) {
+        const times: number[] = [];
+        for (let i = 0; i < 200; i++) {
+            const t = now();
+            const result = await query(statement);
+            times.push(now() - t);
+            assert.deepEqual(result, expectedRows);
+        }
+        return times;
     }
 
     sample();
     try {
         for (const target of tables) assert.equal(await request(`CREATE TABLE ${target} (
             id UInt64, session UInt64, actor UInt64, name String DEFAULT 'click', occurred_ms UInt64
+            ${projected ? ", PROJECTION by_actor (SELECT actor, count(*) GROUP BY actor)" : ""}
         ) ENGINE = MergeTree ORDER BY (actor, occurred_ms)
         SETTINGS fsync_after_insert=1, fsync_part_directory=1`), "");
         stage = "ingest";
@@ -127,27 +140,30 @@ async function run() {
         const groups = expected.filter(r => r.count);
         assert.deepEqual(first, groups);
         stage = "warm queries";
-        const ms: number[] = [];
         const base = sample().cpu_ms;
-        for (let i = 0; i < 200; i++) {
-            const t = now();
-            const result = await query();
-            ms.push(now() - t);
-            assert.deepEqual(result, groups);
-        }
+        const ms = await benchmark(sql + settings, groups);
         const warm = { ...sample(base), latency_ms: latency(ms) };
-        let filtered;
+        let filtered, top10, distinct;
         if (process.env.MICROLYTICS_LAB_GROUPING === "1") {
             stage = "name-filtered grouping";
             const direct = sql.replace(" GROUP BY", " WHERE name = 'click' GROUP BY");
-            const times: number[] = [];
-            for (let i = 0; i < 200; i++) {
-                const t = now();
-                const result = await query(direct);
-                times.push(now() - t);
-                assert.deepEqual(result, groups);
-            }
-            filtered = latency(times);
+            filtered = latency(await benchmark(direct, groups));
+            stage = "top 10 actors";
+            const top = groups.filter(r => r.count >= 2).sort((a, b) => b.count - a.count || a.actor - b.actor).slice(0, 10);
+            top10 = latency(await benchmark(`SELECT actor, count(*) AS count FROM ${table}
+                GROUP BY actor HAVING count(*) >= 2 ORDER BY count(*) DESC, actor ASC LIMIT 10`, top));
+            stage = "distinct actors";
+            distinct = latency(await benchmark(`SELECT count(DISTINCT actor) AS count FROM ${table}`, [{ count: groups.length }]));
+        }
+        let projection;
+        if (projected) {
+            stage = "verify projection";
+            await request("SYSTEM FLUSH LOGS");
+            const [usage] = await query(`SELECT count() AS queries,
+                countIf(arrayExists(p -> p IN ('by_actor', '${table}.by_actor'), projections)) AS selected
+                FROM system.query_log WHERE type = 'QueryFinish' AND log_comment = '${table}'`);
+            assert.deepEqual(usage, { queries: 201, selected: 201 });
+            projection = { name: "by_actor", ...usage };
         }
         stage = "verify IDs";
         for (const target of tables) {
@@ -161,7 +177,7 @@ async function run() {
             payload_bytes: projects * bodies.reduce((sum, body) => sum + body.length, 0),
             ingest: { eps: Math.round(n * projects * 1000 / (end - begin)), latency_ms: latency(ingest), ...ingestion },
             cold: { ms: cold },
-            warm, filtered,
+            warm, filtered, top10, distinct, projection,
         };
     } finally {
         for (const target of tables) assert.equal(await request(`DROP TABLE IF EXISTS ${target} SYNC`, true), "");
