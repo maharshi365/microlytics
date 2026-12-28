@@ -4,6 +4,7 @@ namespace microlytics.remote
 priv enum Materialization { Full, Analytics }
 
 priv fn analytics_key(suffix: [u8]) -> bool {
+    if suffix.len() > 7 && same(suffix[0..7], "totals/") { return true }
     if suffix.len() >= 2 && suffix[1] == '/' {
         let family = suffix[0]
         return family == 'c' || family == 'p' || family == 'z' || family == 'l'

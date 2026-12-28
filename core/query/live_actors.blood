@@ -39,6 +39,10 @@ pub fn live_actors(mut db: kv.KvDb, mut reader: ReadView, q: ActorQuery) -> Acto
             result.bytes_supplied = data.len()
         }
     }
+    if reader.actor_index.projected_rows != 0 && reader.actor_index.through < current {
+        result.bytes_supplied += load_segments(mut db, root, current, mut reader.actor_index)?
+        if reader.actor_index.bypass { return actor_counts(mut db, reader.scope, q)? }
+    }
     let through = reader.actor_index.through
     if through < current {
         let sealed = counter(mut db, "${root}sealed")?

@@ -1,5 +1,37 @@
 namespace microlytics.core
 
+test "repeated actors across large commits use bounded partial totals beyond the prefix" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("partial-totals")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 12, environment: 1 }
+        binary_writes(mut db, s, true)?
+        for block in 0..4 {
+            let c = vector_rows(10000)
+            for i in 0..10000 {
+                let id = block * 10000 + i + 1
+                c.ids[i] = id
+                c.actors[i] = (id - 1) / 5 % 5000 + 1
+                c.sessions[i] = (id - 1) / 5 + 1
+            }
+            ingest_vectors(mut db, s, c, 1, true)?
+        }
+        let q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX }
+        let fresh = reader_for(s)
+        let indexed = live_actors(mut db, mut fresh, q)?
+        assert indexed.scanned == 0 && indexed.groups.len() == 5000 && indexed.sequence == 80
+        assert indexed.groups == actor_counts(mut db, s, q)?.groups
+        let writes = kv.WriteBatch.new()
+        writes.delete("${prefix(s)}totals/40")
+        db.write_batch(writes)?
+        let partial = reader_for(s)
+        let fallback = live_actors(mut db, mut partial, q)?
+        assert fallback.scanned == 20000 && fallback.groups == indexed.groups
+    }
+}
+
 test "actor totals stop at the cardinality budget and retain the complete prefix" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("actor-budget")?

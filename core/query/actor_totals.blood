@@ -25,6 +25,30 @@ priv fn read_totals(data: [u8], current: u64) -> ActorIndex fails { Error } {
     move index
 }
 
+priv fn extend_totals(mut index: ActorIndex, tx: Ingestion) -> bool {
+    let before = index.rows
+    if tx.accepted_actors.is_empty() {
+        // Dense batches admit only new sessions, so their session totals
+        // include no earlier events.
+        for state in tx.pending.values_view() {
+            let slot = index.counts.ensure(state.actor, 0)
+            if slot >= TOTAL_ACTORS { return false }
+            index.counts.with_value_mut(slot) { mut count => count += state.events }
+            index.rows += state.events
+        }
+    } else {
+        for i in 0..tx.accepted_actors.len() {
+            let slot = index.counts.ensure(tx.accepted_actors.keys_view()[i], 0)
+            if slot >= TOTAL_ACTORS { return false }
+            let accepted = tx.accepted_actors.values_view()[i]
+            index.counts.with_value_mut(slot) { mut count => count += accepted }
+            index.rows += accepted
+        }
+    }
+    // Bound write amplification when a large project switches to tiny batches.
+    index.counts.len() <= 4 * (index.rows - before)
+}
+
 priv fn update_totals(mut db: kv.KvDb, mut tx: Ingestion, root: str, initial: u64)
     needs { std.sys.Fs } fails { kv.Error, Error } {
     if !tx.binary || tx.sequence > 100000 { return }
@@ -33,31 +57,22 @@ priv fn update_totals(mut db: kv.KvDb, mut tx: Ingestion, root: str, initial: u6
     if initial != 0 {
         let .Some(data) = db.get(key)? else { return }
         index = read_totals(data, initial)?
-        if index.through != initial { return }
     }
-    let before = index.rows
-    if tx.accepted_actors.is_empty() {
-        // Dense batches admit only new sessions, so their session totals
-        // include no earlier events.
-        for state in tx.pending.values_view() {
-            let slot = index.counts.ensure(state.actor, 0)
-            if slot >= TOTAL_ACTORS { return }
-            index.counts.with_value_mut(slot) { mut count => count += state.events }
-            index.rows += state.events
-        }
-    } else {
-        for i in 0..tx.accepted_actors.len() {
-            let slot = index.counts.ensure(tx.accepted_actors.keys_view()[i], 0)
-            if slot >= TOTAL_ACTORS { return }
-            let accepted = tx.accepted_actors.values_view()[i]
-            index.counts.with_value_mut(slot) { mut count => count += accepted }
-            index.rows += accepted
-        }
+    let coverage = tx.sequence
+    if index.through != initial || !extend_totals(mut index, tx) {
+        // Beyond the cumulative budget, keep a small independent aggregate
+        // only when this commit has at least four rows per actor.
+        if initial == 0 || (index.through != initial && counter(mut db, "${root}totals_through")? != initial) { return }
+        index = ActorIndex {}
+        if !extend_totals(mut index, tx) || index.rows < 500 || index.rows < index.counts.len() * 4 { return }
+        key = "${root}totals/$initial"
+        coverage = tx.sequence - initial
+        let end = std.bytes.Bytes.with_capacity(8)
+        end.push_u64_le(tx.sequence)
+        tx.writes.put("${root}totals_through", end.view_of())
     }
-    // Bound write amplification when a large project switches to tiny batches.
-    if index.counts.len() > 4 * (index.rows - before) { return }
     let out = std.bytes.Bytes.with_capacity(20 + index.counts.len() * 12)
-    out.push_u64_le(tx.sequence)
+    out.push_u64_le(coverage)
     out.push_u64_le(index.rows)
     index.counts.for_each { actor, count =>
         out.push_u64_le(actor)
@@ -66,4 +81,28 @@ priv fn update_totals(mut db: kv.KvDb, mut tx: Ingestion, root: str, initial: u6
     let checksum = std.hash.crc32(out.view_of())
     out.push_u32_le(checksum)
     tx.writes.put(key, out.view_of())
+}
+
+priv fn load_segments(mut db: kv.KvDb, root: str, current: u64, mut index: ActorIndex)
+    -> u64 needs { std.sys.Fs } fails { kv.Error, Error } {
+    let bytes: u64 = 0
+    while index.through < current && index.through < 100000 {
+        let .Some(data) = db.get("${root}totals/${index.through}")? else { break }
+        let part = read_totals(data, std.num.min(20, current - index.through))?
+        bytes += data.len()
+        if bytes > 33554432 { break }
+        for i in 0..part.counts.len() {
+            let slot = index.counts.ensure(part.counts.keys_view()[i], 0)
+            if slot >= MAX_INDEX_ACTORS {
+                index = ActorIndex { bypass: true }
+                return bytes
+            }
+            let amount = part.counts.values_view()[i]
+            index.counts.with_value_mut(slot) { mut count => count += amount }
+        }
+        index.rows += part.rows
+        index.projected_rows += part.rows
+        index.through += part.through
+    }
+    bytes
 }
