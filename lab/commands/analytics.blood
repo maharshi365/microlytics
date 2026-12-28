@@ -1,0 +1,81 @@
+namespace microlytics.lab.analytics
+
+@derive(std.Json)
+priv struct Answer {
+    ok: bool
+    rows: Vec<Vec<str>>
+    error: str
+}
+
+priv fn failure(move error: str) -> Answer {
+    Answer { ok: false, rows: [], error: move error }
+}
+
+priv fn query(data: microlytics.core.Relation, table: str, sql: str) -> Answer {
+    let rows = microlytics.core.execute_select(data, table, sql) catch {
+        microlytics.core.Error.Invalid => return failure("Invalid")
+        microlytics.core.Error.Conflict => return failure("Conflict")
+        microlytics.core.Error.Missing => return failure("Missing")
+        microlytics.core.Error.Limit => return failure("Limit")
+        microlytics.core.Error.Corrupt => return failure("Corrupt")
+        microlytics.core.Error.Disabled => return failure("Disabled")
+        microlytics.core.Error.Behind => return failure("Behind")
+    }
+    Answer { ok: true, rows: move rows, error: "" }
+}
+
+priv fn run(path: str, table: str, input: str, queries: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, kv.Error, microlytics.core.Error } {
+    if input != "-" {
+        let data = std.json.decode<microlytics.core.Relation>(std.sys.Fs.read_text(input)?)?
+        let db = kv.KvDb.open(path)?
+        defer kv.KvDb.close(move db)?
+        microlytics.core.save_relation(mut db, table, data)?
+    }
+    let data = {
+        let db = kv.KvDb.open(path)?
+        defer kv.KvDb.close(move db)?
+        microlytics.core.load_relation(mut db, table)?
+    }
+    for sql in queries {
+        std.sys.Stdio.write_out(std.json.encode(query(data, table, sql)))?
+        std.sys.Stdio.write_out("\n")?
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad, kv.Error, microlytics.core.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 4 || args[0].is_empty() || args[1].is_empty() {
+            std.sys.Stdio.eprintln("usage: analytics DB_PATH TABLE INPUT_JSON QUERIES_JSON")
+            return 2
+        }
+        let queries = if args[3].trim().starts_with("[") {
+            std.json.decode<Vec<str>>(args[3])?
+        } else {
+            std.json.decode<Vec<str>>(std.sys.Fs.read_text(args[3])?)?
+        }
+        run(args[0], args[1], args[2], queries)?
+        0
+    }
+}
+
+test "analytics emits one line per query and reuses the saved table without input" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let data = microlytics.core.Relation {
+            names: ["city"], kinds: ["text"], columns: [["a\nb"]]
+        }
+        std.sys.write_text("input.json", std.json.encode(data))?
+        run("db", "sales", "input.json", ["bad sql", "SELECT city FROM sales"])?
+        run("db", "sales", "-", ["SELECT COUNT(*) FROM sales"])?
+        let lines = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+        assert lines.len() == 3
+        let bad = std.json.decode<Answer>(lines[0])?
+        assert !bad.ok && bad.rows.is_empty() && !bad.error.is_empty()
+        let good = std.json.decode<Answer>(lines[1])?
+        assert good.ok && good.error.is_empty() && good.rows == [["a\nb"]]
+        let reopened = std.json.decode<Answer>(lines[2])?
+        assert reopened.ok && reopened.rows == [["1"]]
+    }
+}

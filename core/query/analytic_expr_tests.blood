@@ -1,0 +1,71 @@
+namespace microlytics.core
+
+priv fn expr_fixture() -> Relation {
+    Relation {
+        names: ["Id", "Source", "Url", "Day", "Stamp"]
+        kinds: ["int", "int", "text", "date", "datetime"]
+        columns: [
+            ["3594120000172545465", "10"], ["-1", "6"],
+            ["https://www.example.org/café", "plain"],
+            ["2013-07-01", "2013-07-31"], ["2013-07-01 14:03:51", "2013-07-31 23:59:59"]
+        ]
+    }
+}
+
+test "analytic expressions preserve integer precision, signs and literal bytes" {
+    let data = expr_fixture()
+    let calc = compile_value(data, "ID - (Source + 3) + 1")?
+    assert calc.kind == "int"
+    assert eval_value(data, calc, 0)? == "3594120000172545464"
+    let product = compile_value(data, "1 + -Source * 8 / 2 % 3")?
+    assert eval_value(data, product, 0)? == "2"
+    let guarded = compile_value(data, "CASE WHEN source = 6 THEN 1 ELSE 1 / (source - 6) END")?
+    assert eval_value(data, guarded, 1)? == "1"
+    assert eval_value(data, compile_value(data, "Length('I''m é')")?, 0)? == "6"
+    assert eval_value(data, compile_value(data, "-9223372036854775808")?, 0)? == "-9223372036854775808"
+    let overflow = compile_value(data, "9223372036854775807 + 1")?
+    assert try { eval_value(data, overflow, 0)?; false } catch { Error.Limit => true, _ => ? }
+}
+
+test "analytic predicates compare typed values and match Unicode LIKE patterns" {
+    let data = expr_fixture()
+    let both = compile_predicate(data, "day >= '2013-07-01' AND day <= '2013-07-31' and source IN(-1,6) AND url <> ''")?
+    assert eval_predicate(data, both, 0)? && eval_predicate(data, both, 1)?
+    let first = compile_predicate(data, "id = 3594120000172545465 AND Url LIKE '%.org/caf_' AND url NOT LIKE '%Example%'")?
+    assert eval_predicate(data, first, 0)? && !eval_predicate(data, first, 1)?
+    assert !eval_predicate(data, compile_predicate(data, "id = 3594120000172545464")?, 0)?
+    assert !eval_predicate(data, compile_predicate(data, "id <= 9")?, 1)?
+    assert !eval_predicate(data, compile_predicate(data, "source in (-10, 7)")?, 0)?
+}
+
+test "analytic case and minute functions" {
+    let data = expr_fixture()
+    let choice = compile_value(data, "Case when (source=-1 AND id<>0) THEN url ELSE '' END")?
+    assert choice.kind == "text" && eval_value(data, choice, 0)? == data.columns[2][0]
+    assert eval_value(data, choice, 1)? == ""
+    let minute = compile_value(data, "extract(MINUTE from stamp)")?
+    assert minute.kind == "int" && eval_value(data, minute, 0)? == "3"
+    let truncated = compile_value(data, "DATE_TRUNC('minute',stamp)")?
+    assert truncated.kind == "datetime" && eval_value(data, truncated, 1)? == "2013-07-31 23:59:00"
+}
+
+test "analytic regexp replacement preserves nonmatches and expands numbered captures" {
+    let data = expr_fixture()
+    let host = compile_value(data, r"REGEXP_REPLACE(Url, '^https?://(?:www\.)?([^/]+)/.*$', '\1')")?
+    assert eval_value(data, host, 0)? == "example.org"
+    assert eval_value(data, host, 1)? == "plain"
+    let swap = compile_value(data, r"regexp_replace('abcd','(.)(.)', '\2\1')")?
+    assert eval_value(data, swap, 0)? == "badc"
+}
+
+test "analytic compilation rejects invalid input without reading rows" {
+    let data = Relation { names: ["id"], kinds: ["int"], columns: [[]] }
+    for text in ["", "unknown", "id +", "id, id", "'open", "length(id)", "extract(minute from id)",
+        "id + 'x'", "case when id=1 then id else unknown end", "regexp_replace('a','[','x')",
+        r"regexp_replace('a','(a)','\2')", "9223372036854775808", "sum(id)", "id = 4"] {
+        assert try { compile_value(data, text)?; false } catch { Error.Invalid => true, _ => ? }
+    }
+    for text in ["id", "id=1 AND missing=2", "id in ()", "id IN (1,'x')", "id LIKE '1'", "id=1 trailing"] {
+        assert try { compile_predicate(data, text)?; false } catch { Error.Invalid => true, _ => ? }
+    }
+}

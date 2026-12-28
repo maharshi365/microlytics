@@ -1,0 +1,48 @@
+namespace microlytics.core
+
+test "analytic select preserves expression text and resolves aliases" {
+    let minute = "extract(minute FROM EventTime)"
+    let source = "CASE WHEN (a = 0 AND b = 0) THEN Referer ELSE '' END"
+    let s = parse_select(" SeLeCt 1, $minute As m, $source as Src, COUNT(*) AS c FROM hits
+        WHERE a IN (-1, 6) AND (b=2 AND d=3) GROUP BY 1, M, Src
+        HAVING COUNT(*) > 100000 ORDER BY c dEsC, m asc, Src LIMIT 10 OFFSET 1000; ")?
+    assert s.table == "hits"
+    assert s.fields == ["1", minute.clone(), source.clone(), "COUNT(*)"]
+    assert s.aliases == ["", "m", "Src", "c"]
+    assert s.predicates == ["a IN (-1, 6)", "(b=2 AND d=3)"]
+    assert s.groups == ["1", minute.clone(), source.clone()]
+    assert s.having == "COUNT(*) > 100000"
+    assert s.ordering == ["COUNT(*)", minute, source]
+    assert s.descending == [true, false, false]
+    assert s.limit == 10 && s.offset == 1000
+}
+
+test "analytic select keeps quoted delimiters and regex escapes" {
+    let regex = r"REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1')"
+    let predicate = r"name='it\'s café; AND , ) ''from'''"
+    let s = parse_select("SELECT $regex AS k FROM hits WHERE $predicate AND URL NOT LIKE '%x%' GROUP BY k")?
+    assert s.fields == [regex.clone()] && s.groups == [regex]
+    assert s.predicates == [predicate, "URL NOT LIKE '%x%'"]
+    let plain = parse_select("select * from `hits`")?
+    assert plain.table == "hits" && plain.fields == ["*"] && plain.aliases == [""]
+    assert plain.having == "" && plain.limit == std.u64.MAX && plain.offset == 0
+    let named = parse_select("select order_id as `order` from hits group by `order` order by `order`")?
+    assert named.aliases == ["order"] && named.groups == ["order_id"] && named.ordering == named.groups
+}
+
+test "analytic select rejects broken expressions and trailing input" {
+    for sql in [
+        "", "select from hits", "select x, from hits", "select x as from hits",
+        "select count(x from hits", "select x) from hits", "select * from",
+        "select * from hits garbage",
+        "select a as c, b as C from hits", "select x from hits order by x -- trailing",
+        "select * from hits where x='oops", "select * from hits where x=1 and",
+        "select * from hits where x=1 garbage", "select * from hits group by",
+        "select * from hits order by x desc asc", "select * from hits order by x,",
+        "select * from hits limit -1", "select * from hits limit 18446744073709551616",
+        "select * from hits limit 1 offset", "select * from hits limit 1 where a=2",
+        "select * from hits;;", "select * from hits; select x from hits"
+    ] {
+        assert try { parse_select(sql)?; false } catch { Error.Invalid => true, _ => ? }
+    }
+}

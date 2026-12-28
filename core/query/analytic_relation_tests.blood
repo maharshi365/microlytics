@@ -1,0 +1,46 @@
+namespace microlytics.core
+
+test "typed relation reopens with exact spellings and rejects replacement" {
+    provide { std.sys.MemFs } {
+        let data = Relation {
+            names: ["i", "s", "d", "ts"]
+            kinds: ["int", "text", "date", "datetime"]
+            columns: [
+                ["-9223372036854775808", "9223372036854775807", "-0", "+01"],
+                ["", "☃\n|λ", "☃\n|λ", "x"],
+                ["2000-02-29", "1900-02-28", "2024-12-31", "2024-02-29"],
+                Vec.filled<str>(4, "2024-02-29 23:59:59")
+            ]
+        }
+        {
+            let db = kv.KvDb.open("typed")?
+            defer kv.KvDb.close(move db)?
+            save_relation(mut db, "sales", data)?
+        }
+        let db = kv.KvDb.open("typed")?
+        defer kv.KvDb.close(move db)?
+        assert try { save_relation(mut db, "sales", data)?; false } catch { Error.Conflict => true, _ => ? }
+        let result = load_relation(mut db, "sales")?
+        assert result.names == data.names && result.kinds == data.kinds && result.columns == data.columns
+    }
+}
+
+test "bad schemas and invalid typed fields never publish" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("bad")?
+        defer kv.KvDb.close(move db)?
+        for data in [
+            Relation { names: [], kinds: [], columns: [] },
+            Relation { names: ["x"], kinds: [], columns: [["1"]] },
+            Relation { names: ["x", "X"], kinds: ["int", "text"], columns: [["1"], ["a"]] },
+            Relation { names: ["x", "y"], kinds: ["int", "text"], columns: [["1"], []] },
+            Relation { names: ["x"], kinds: ["float"], columns: [["1"]] },
+            Relation { names: ["x"], kinds: ["int"], columns: [["9223372036854775808"]] },
+            Relation { names: ["x"], kinds: ["date"], columns: [["1900-02-29"]] },
+            Relation { names: ["x"], kinds: ["datetime"], columns: [["2024-02-01 24:00:00"]] }
+        ] {
+            assert try { save_relation(mut db, "bad", data)?; false } catch { Error.Invalid => true, _ => ? }
+        }
+        assert try { load_relation(mut db, "bad")?; false } catch { Error.Missing => true, _ => ? }
+    }
+}

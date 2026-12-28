@@ -1,0 +1,31 @@
+namespace microlytics.core
+
+@derive(std.Json)
+pub struct Relation {
+    pub names: Vec<str>
+    pub kinds: Vec<str>
+    pub columns: Vec<Vec<str>>
+}
+
+pub fn save_relation(mut db: kv.KvDb, table: str, data: Relation)
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let created = microlytics.storage.create_relation(mut db, table, data.names, data.kinds, data.columns) catch {
+        microlytics.storage.Error.Invalid => fail Error.Invalid
+        microlytics.storage.Error.Corrupt => fail Error.Corrupt
+        microlytics.storage.Error.Limit => fail Error.Limit
+        _ => ?
+    }
+    if !created { fail Error.Conflict }
+}
+
+pub fn load_relation(mut db: kv.KvDb, table: str) -> Relation
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let result = microlytics.storage.read_relation(mut db, table) catch {
+        microlytics.storage.Error.Invalid => fail Error.Invalid
+        microlytics.storage.Error.Corrupt => fail Error.Corrupt
+        microlytics.storage.Error.Limit => fail Error.Limit
+        _ => ?
+    }
+    let .Some(data) = result else { fail Error.Missing }
+    Relation { names: move data.names, kinds: move data.kinds, columns: move data.columns }
+}

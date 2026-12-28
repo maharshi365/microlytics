@@ -1,0 +1,79 @@
+namespace microlytics.core
+
+priv fn execution_sample() -> Relation {
+    Relation {
+        names: ["city", "tag", "amount", "day"]
+        kinds: ["text", "text", "int", "date"]
+        columns: [
+            ["a|b", "a", "a|b", "a", "a"],
+            ["c", "b|c", "c", "b|c", "x"],
+            ["10", "-12", "10", "2", "7"],
+            ["2025-01-03", "2025-01-01", "2025-01-02", "2025-01-02", "2025-01-01"],
+        ]
+    }
+}
+
+test "analytical grouping separates composite keys and evaluates having before paging" {
+    let sql = "SELECT city AS place, tag, COUNT(*), COUNT(DISTINCT amount), SUM(amount), AVG(amount) AS mean FROM sales GROUP BY place, tag HAVING COUNT(*) >= 2 ORDER BY mean DESC"
+    let rows = execute_select(execution_sample(), "sales", sql)?
+    assert rows == [["a|b", "c", "2", "1", "20", "10"], ["a", "b|c", "2", "2", "-10", "-5"]]
+    assert execute_select(execution_sample(), "sales", "$sql LIMIT 1 OFFSET 1")? == [["a", "b|c", "2", "2", "-10", "-5"]]
+}
+
+test "analytical execution filters and orders by hidden expressions" {
+    let data = execution_sample()
+    let sql = "SELECT tag FROM sales WHERE amount > 0 AND city <> '' ORDER BY day, amount DESC LIMIT 2 OFFSET 1"
+    assert execute_select(data, "sales", sql)? == [["c"], ["b|c"]]
+    assert execute_select(data, "sales", "SELECT * FROM sales ORDER BY amount LIMIT 1")? == [["a", "b|c", "-12", "2025-01-01"]]
+    assert execute_select(data, "sales", "SELECT city FROM sales GROUP BY city ORDER BY SUM(amount)")? == [["a"], ["a|b"]]
+    assert execute_select(data, "sales", "SELECT MIN(day), MAX(tag), MIN(amount), MAX(amount), AVG(amount) FROM sales")? == [["2025-01-01", "x", "-12", "10", "3.4"]]
+}
+
+test "analytical grouping uses scalar expressions, aggregate arguments and hidden sort keys" {
+    let data = execution_sample()
+    let sql = "SELECT length(city) AS size, SUM(amount + 1), AVG(length(tag)), COUNT(*) FROM sales GROUP BY size HAVING COUNT(*) <> 1 ORDER BY COUNT(DISTINCT tag) DESC"
+    assert execute_select(data, "sales", sql)? == [["1", "0", "2.3333333333333335", "3"], ["3", "22", "1", "2"]]
+    assert execute_select(data, "sales", "SELECT 1, city FROM sales GROUP BY 1, city ORDER BY COUNT(*) DESC")? == [["1", "a"], ["1", "a|b"]]
+}
+
+test "analytical sums and integer ordering preserve wide signed values" {
+    let data = Relation { names: ["n"], kinds: ["int"], columns: [["9223372036854775807", "9223372036854775806", "-1"]] }
+    assert execute_select(data, "t", "select sum(n), count(distinct n) from t")? == [["18446744073709551612", "3"]]
+    assert execute_select(data, "t", "select n from t order by n limit 1 offset 1")? == [["9223372036854775806"]]
+    assert execute_select(data, "t", "select avg(n) from t where n > 0")? == [["9223372036854775806.5"]]
+}
+
+test "analytical averages retain the sign of negative fractions and sort by exact ratios" {
+    let data = Relation {
+        names: ["k", "n"], kinds: ["text", "int"],
+        columns: [["a", "a", "b", "c", "c"], ["9223372036854775806", "9223372036854775807", "9223372036854775807", "-1", "0"]]
+    }
+    assert execute_select(data, "t", "select k, avg(n) as m from t group by k order by m desc")? ==
+        [["b", "9223372036854775807"], ["a", "9223372036854775806.5"], ["c", "-0.5"]]
+}
+
+test "analytical scalar aggregates keep an empty group" {
+    let data = execution_sample()
+    assert execute_select(data, "sales", "SELECT COUNT(*), SUM(amount), COUNT(DISTINCT day) FROM sales WHERE amount > 50")? == [["0", "0", "0"]]
+    assert execute_select(data, "sales", "SELECT city FROM sales WHERE amount > 50 GROUP BY city")?.is_empty()
+    assert execute_select(data, "sales", "SELECT * FROM sales LIMIT 0")?.is_empty()
+}
+
+test "analytical integer keys compare values and preserve projected spellings" {
+    let data = Relation { names: ["n"], kinds: ["int"], columns: [["+01", "1", "0", "-0"]] }
+    assert execute_select(data, "t", "SELECT COUNT(DISTINCT n) FROM t")? == [["2"]]
+    assert execute_select(data, "t", "SELECT n, COUNT(*) FROM t GROUP BY N ORDER BY n")? == [["0", "2"], ["+01", "2"]]
+    assert execute_select(data, "t", "SELECT n FROM t ORDER BY n")? == [["0"], ["-0"], ["+01"], ["1"]]
+}
+
+test "analytical execution rejects invalid plans before scanning" {
+    let data = Relation { names: ["label"], kinds: ["text"], columns: [[]] }
+    for sql in [
+        "SELECT * FROM unknown", "SELECT label, COUNT(*) FROM sales", "SELECT SUM(label) FROM sales",
+        "SELECT label FROM sales ORDER BY missing", "SELECT COUNT(*) FROM sales HAVING SUM(label) > 0",
+        "SELECT COUNT(*) FROM sales ORDER BY label", "SELECT COUNT(label) FROM sales",
+    ] {
+        assert try { execute_select(data, "sales", sql)?; false } catch { Error.Invalid => true, _ => ? }
+    }
+    assert try { execute_select(Relation { names: ["a"], kinds: ["int"], columns: [] }, "t", "SELECT * FROM t")?; false } catch { Error.Invalid => true, _ => ? }
+}

@@ -1,0 +1,235 @@
+namespace microlytics.core
+
+pub struct Statement {
+    pub table: str = ""
+    pub fields: Vec<str> = []
+    pub aliases: Vec<str> = []
+    pub predicates: Vec<str> = []
+    pub groups: Vec<str> = []
+    pub having: str = ""
+    pub ordering: Vec<str> = []
+    pub descending: Vec<bool> = []
+    pub limit: u64 = std.u64.MAX
+    pub offset: u64 = 0
+}
+
+priv struct SelectCursor {
+    text: str
+    pos: u64 = 0
+}
+
+priv fn SelectCursor.skip_space(mut c: SelectCursor) {
+    while c.pos < c.text.len() && std.text.is_ascii_space(c.text.byte(c.pos)) { c.pos += 1 }
+}
+
+priv fn SelectCursor.take(mut c: SelectCursor, token: str) -> bool {
+    c.skip_space()
+    let end = c.pos + token.len()
+    if end > c.text.len() || !std.bytes.eq_ignore_ascii_case(c.text, c.pos, end, token) {
+        return false
+    }
+    if std.text.is_ascii_alpha(token.byte(0)) && end < c.text.len() {
+        let next = c.text.byte(end)
+        if std.text.is_ascii_alnum(next) || next == 95 { return false }
+    }
+    c.pos = end
+    true
+}
+
+priv fn SelectCursor.number(mut c: SelectCursor) -> u64 fails { Error } {
+    c.skip_space()
+    let start = c.pos
+    while c.pos < c.text.len() && std.text.is_ascii_digit(c.text.byte(c.pos)) { c.pos += 1 }
+    if start == c.pos || (c.pos < c.text.len() && std.text.is_ascii_alpha(c.text.byte(c.pos))) {
+        fail .Invalid
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(c.text[start..c.pos])
+    let .Some(value) = parsed else { fail .Invalid }
+    value
+}
+
+priv fn SelectCursor.quoted(mut c: SelectCursor) fails { Error } {
+    let quote = c.text.byte(c.pos)
+    c.pos += 1
+    while c.pos < c.text.len() {
+        let b = c.text.byte(c.pos)
+        c.pos += 1
+        if b == quote {
+            if c.pos == c.text.len() || c.text.byte(c.pos) != quote { return }
+            c.pos += 1
+        } else if b == 92 && c.pos < c.text.len() {
+            c.pos += 1
+        }
+    }
+    fail .Invalid
+}
+
+priv fn SelectCursor.identifier(mut c: SelectCursor) -> str fails { Error } {
+    c.skip_space()
+    if c.pos == c.text.len() { fail .Invalid }
+    let start = c.pos
+    let first = c.text.byte(start)
+    if first == 34 || first == 96 {
+        c.quoted()?
+        if c.pos == start + 2 { fail .Invalid }
+        return c.text[start + 1..c.pos - 1].clone()
+    }
+    if !std.text.is_ascii_alpha(first) && first != 95 { fail .Invalid }
+    while c.pos < c.text.len() {
+        let b = c.text.byte(c.pos)
+        if !std.text.is_ascii_alnum(b) && b != 95 { break }
+        c.pos += 1
+    }
+    for word in ["select", "as", "from", "where", "group", "by", "having", "order",
+        "asc", "desc", "limit", "offset", "and", "or", "when", "then", "else", "end"] {
+        if std.bytes.eq_ignore_ascii_case(c.text, start, c.pos, word) { fail .Invalid }
+    }
+    c.text[start..c.pos].clone()
+}
+
+priv fn SelectCursor.arguments(mut c: SelectCursor, depth: u64) fails { Error } {
+    loop {
+        c.expression(depth + 1, false)?
+        if !c.take(",") { break }
+    }
+    if !c.take(")") { fail .Invalid }
+}
+
+priv fn SelectCursor.operand(mut c: SelectCursor, depth: u64) fails { Error } {
+    let _ = c.take("not")
+    let _ = c.take("-") || c.take("+")
+    c.skip_space()
+    if c.pos == c.text.len() { fail .Invalid }
+    if c.take("(") {
+        c.arguments(depth)?
+    } else if c.take("case") {
+        if !c.take("when") { fail .Invalid }
+        loop {
+            c.expression(depth + 1, false)?
+            if !c.take("then") { fail .Invalid }
+            c.expression(depth + 1, false)?
+            if !c.take("when") { break }
+        }
+        if c.take("else") { c.expression(depth + 1, false)? }
+        if !c.take("end") { fail .Invalid }
+    } else if c.text.byte(c.pos) == 39 {
+        c.quoted()?
+    } else if std.text.is_ascii_digit(c.text.byte(c.pos)) {
+        while c.pos < c.text.len() && std.text.is_ascii_digit(c.text.byte(c.pos)) { c.pos += 1 }
+        if c.take(".") {
+            let start = c.pos
+            while c.pos < c.text.len() && std.text.is_ascii_digit(c.text.byte(c.pos)) { c.pos += 1 }
+            if start == c.pos { fail .Invalid }
+        }
+    } else {
+        let name = c.identifier()?
+        if c.take("(") {
+            if c.take("*") {
+                if !c.take(")") { fail .Invalid }
+            } else if !c.take(")") {
+                if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "extract") {
+                    let _ = c.identifier()?
+                    if !c.take("from") { fail .Invalid }
+                } else {
+                    let _ = c.take("distinct")
+                }
+                c.arguments(depth)?
+            }
+        } else if c.take(".") {
+            let _ = c.identifier()?
+        }
+    }
+}
+
+// Validate expression boundaries without rewriting literals or operator spacing.
+priv fn SelectCursor.expression(mut c: SelectCursor, depth: u64, split_and: bool) fails { Error } {
+    if depth > 64 { fail .Invalid }
+    loop {
+        c.operand(depth)?
+        if c.take("--") { fail .Invalid }
+        if c.take("<>") || c.take("!=") || c.take("<=") || c.take(">=") ||
+            c.take("=") || c.take("<") || c.take(">") || c.take("+") || c.take("-") ||
+            c.take("*") || c.take("/") || c.take("%") { continue }
+        let negated = c.take("not")
+        if c.take("like") { continue }
+        if c.take("in") {
+            if !c.take("(") { fail .Invalid }
+            c.arguments(depth)?
+        } else if negated { fail .Invalid }
+        if c.take("or") || (!split_and && c.take("and")) { continue }
+        break
+    }
+}
+
+priv fn SelectCursor.raw_expression(mut c: SelectCursor, split_and: bool) -> str fails { Error } {
+    c.skip_space()
+    let start = c.pos
+    c.expression(0, split_and)?
+    c.text[start..c.pos].trim()
+}
+
+priv fn Statement.resolve(s: Statement, move expr: str) -> str {
+    let quoted = (expr.starts_with("`") && expr.ends_with("`")) ||
+        (expr.starts_with("\"") && expr.ends_with("\""))
+    let edge: u64 = if quoted { 1 } else { 0 }
+    for i in 0..s.aliases.len() {
+        if std.bytes.eq_ignore_ascii_case(expr, edge, expr.len() - edge, s.aliases[i]) {
+            return s.fields[i].clone()
+        }
+    }
+    expr
+}
+
+pub fn parse_select(sql: str) -> Statement fails { Error } {
+    let c = SelectCursor { text: sql.clone() }
+    let s = Statement {}
+    if !c.take("select") { fail .Invalid }
+    loop {
+        let field = if c.take("*") { "*" } else { c.raw_expression(false)? }
+        s.fields.push(move field)
+        let alias = if c.take("as") { c.identifier()? } else { "" }
+        if !alias.is_empty() {
+            for previous in s.aliases {
+                if std.bytes.eq_ignore_ascii_case(alias, 0, alias.len(), previous) { fail .Invalid }
+            }
+        }
+        s.aliases.push(move alias)
+        if !c.take(",") { break }
+    }
+    if !c.take("from") { fail .Invalid }
+    s.table = c.identifier()?
+    if c.take("where") {
+        loop {
+            s.predicates.push(c.raw_expression(true)?)
+            if !c.take("and") { break }
+        }
+    }
+    if c.take("group") {
+        if !c.take("by") { fail .Invalid }
+        loop {
+            let group = s.resolve(c.raw_expression(false)?)
+            s.groups.push(move group)
+            if !c.take(",") { break }
+        }
+    }
+    if c.take("having") { s.having = c.raw_expression(false)? }
+    if c.take("order") {
+        if !c.take("by") { fail .Invalid }
+        loop {
+            let key = s.resolve(c.raw_expression(false)?)
+            s.ordering.push(move key)
+            let desc = c.take("desc")
+            if !desc { let _ = c.take("asc") }
+            s.descending.push(desc)
+            if !c.take(",") { break }
+        }
+    }
+    if c.take("limit") {
+        s.limit = c.number()?
+        if c.take("offset") { s.offset = c.number()? }
+    }
+    let _ = c.take(";")
+    c.skip_space()
+    if c.pos != c.text.len() { fail .Invalid }
+    s
+}
