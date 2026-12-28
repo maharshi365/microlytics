@@ -12,6 +12,8 @@ priv const LOG_QUERY: u32 = 12
 priv const STATUS: u32 = 13
 priv const SQL: u32 = 14
 priv const HEALTH: u32 = 15
+priv const BULK: u32 = 16
+pub const BULK_BYTES: u64 = 4194304
 
 @derive(Copy, std.Json)
 priv struct Health { pub ok: bool }
@@ -100,7 +102,7 @@ priv fn ack() -> http.Response {
 }
 
 priv fn can_write(route: u32) -> bool {
-    route == EVENTS || route == UPLOAD || route == OTLP || route == LOG_BATCH
+    route == EVENTS || route == BULK || route == UPLOAD || route == OTLP || route == LOG_BATCH
 }
 
 priv fn writer_route(route: u32) -> bool {
@@ -166,8 +168,14 @@ priv struct EventInput {
 @std.Json(deny_unknown_fields)
 priv struct BatchInput { pub events: Vec<EventInput> }
 
-priv fn event_batch(req: http.Request) -> microlytics.core.Batch fails { microlytics.core.Error } {
-    let .Ok(input) = try req.json<BatchInput>() else { fail .Invalid }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BulkInput { pub batches: Vec<BatchInput> }
+
+@derive(std.Json)
+priv struct BulkResult { pub receipts: Vec<microlytics.core.Receipt> }
+
+priv fn event_batch(move input: BatchInput) -> microlytics.core.Batch {
     let events = Vec.with_capacity<microlytics.core.Event>(input.events.len())
     for e in move input.events {
         events.push(microlytics.core.Event {
@@ -184,9 +192,27 @@ priv fn receive(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, r
     if now < 0 { fail .Invalid }
     let ms = now.to_u64() / 1000000
     if req.route_id == EVENTS {
-        let batch = event_batch(req)?
+        let .Ok(input) = try req.json<BatchInput>() else { fail .Invalid }
+        let batch = event_batch(move input)
         let receipt = store.with { mut db => microlytics.core.ingest(mut db, scope, batch, ms)? }
         return http.Response.json(200, receipt)
+    }
+    if req.route_id == BULK {
+        let .Ok(input) = try req.json<BulkInput>() else { fail .Invalid }
+        let count = input.batches.len()
+        if count == 0 { fail .Invalid }
+        if count > 20 { fail .Limit }
+        let batches = Vec.with_capacity<microlytics.core.Batch>(count)
+        for batch in move input.batches {
+            if batch.events.len() > 500 { fail .Limit }
+            batches.push(event_batch(move batch))
+        }
+        let times = Vec.filled<u64>(count, ms)
+        let receipts = store.with { mut db =>
+            if db.is_poisoned() { fail kv.Error.Poisoned }
+            microlytics.core.ingest_group(mut db, scope, batches, times)?
+        }
+        return http.Response.json(200, BulkResult { receipts })
     }
     let key = req.header("idempotency-key")
     let batch = if req.route_id == OTLP {
@@ -208,7 +234,7 @@ priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<micro
     scope: microlytics.core.Scope, req: http.Request, recordings: bool, admin: bool) -> http.Response
     needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, microlytics.core.Error } {
     let route = req.route_id
-    if route == EVENTS || route == OTLP || route == LOG_BATCH { return receive(store, scope, req)? }
+    if route == EVENTS || route == BULK || route == OTLP || route == LOG_BATCH { return receive(store, scope, req)? }
     if route == SCOPE { return http.Response.json(200, scope) }
     if route == 2 {
         let .Ok(q) = try req.json<microlytics.core.Query>() else { fail .Invalid }
@@ -252,13 +278,14 @@ priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<micro
 
 pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mutex<microlytics.core.ReadView>,
     scope: microlytics.core.Scope, move token: str, move write_token: Option<str>, recordings: bool,
-    backup: view std.sync.Mutex<microlytics.maintenance.BackupStatus>, move deployment_id: str, writer_only: bool):
+    backup: view std.sync.Mutex<microlytics.maintenance.BackupStatus>, move deployment_id: str, writer_only: bool, bulk: bool):
     http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/healthz", HEALTH)?
         b.add(.Get, "/v1/scope", SCOPE)?
         b.add(.Get, "/v1/status", STATUS)?
         b.add(.Post, "/v1/events", EVENTS)?
+        if bulk { b.add(.Post, "/v1/events/bulk", BULK)? }
         b.add(.Post, "/v1/query", 2)?
         b.add(.Post, "/v1/sql", SQL)?
         b.add(.Post, "/v1/timeline", 3)?
@@ -275,6 +302,8 @@ pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mut
 
     fn handle(mut req: http.Request) -> http.Response {
         let route = req.route_id
+        let limit = if route == BULK { BULK_BYTES } else { http.Config {}.max_body }
+        if req.body_bytes().len() > limit { return problem(route, 413, "limit", "Request body too large") }
         if route == HEALTH && req.head.method is .Get { return health(store, scope) }
         let header = req.header("authorization")
         let admin = matches(header, token)
