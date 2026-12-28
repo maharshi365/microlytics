@@ -47,7 +47,8 @@ priv fn forward_gateway(req: http.Request, port: u16) -> http.Response needs { h
     if !query.is_empty() { url.push("?$query") }
     let upstream = http.ClientRequest.new(req.method(), url)
     upstream.max_response_bytes = 33554432
-    for name in ["authorization", "idempotency-key", "content-type", "content-encoding"] {
+    for name in ["authorization", "idempotency-key", "content-type", "content-encoding",
+        "x-microlytics-min-sequence", "x-microlytics-min-log-sequence"] {
         if req.header(name) is .Some(value) {
             if (try upstream.headers.set(name, value)).is_err() { return http.Response.status_json(400) }
         }
@@ -104,7 +105,13 @@ priv layer GatewayWorker(initial: u16, alternate: u16, move control: str):
     }
 }
 
-priv layer GatewayRoutes: http.Exchange needs { http.WorkerHandler } {
+priv fn gateway_bulk_route(mut b: http.RouterBuilder, id: u32) fails { http.RouteConflict } {
+    b.add(.Post, "/v1/events/bulk", id, http.RoutePolicy {
+        max_body: .Some(microlytics.api.BULK_BYTES), body_plan: .Worker {}
+    })?
+}
+
+priv layer GatewayRoutes(bulk: bool): http.Exchange needs { http.WorkerHandler } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Post, "/_update/pause", PAUSE, .Worker {})?
         b.add(.Post, "/_update/resume/{port}", RESUME)?
@@ -113,6 +120,7 @@ priv layer GatewayRoutes: http.Exchange needs { http.WorkerHandler } {
         b.add_with_plan(.Post, "/v1/*path", 5, .Worker {})?
         b.add_with_plan(.Put, "/v1/*path", 6, .Worker {})?
         b.add_with_plan(.Delete, "/v1/*path", 7, .Worker {})?
+        if bulk { gateway_bulk_route(mut b, 8)? }
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -133,15 +141,16 @@ priv fn drop_gateway(move state: std.sync.Mutex<GatewayStatus>) {
 pub fn gateway(port: u16, initial: u16, alternate: u16, control: str) -> u8
     needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
     if !gateway_ports(port.to_u64(), initial.to_u64(), alternate.to_u64()) || control.is_empty() { return 2 }
+    let .Some(bulk) = bulk_enabled(std.sys.Env.var("MICROLYTICS_BULK")) else { return 2 }
     let listener = listen_with_retry(port)?
     defer std.sys.Net.close(move listener)?
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { http.LiteralLookup, http.ClientFetch(config), GatewayWorker(initial, alternate, control.clone()) } {
-        gateway_on(listener)?
+        gateway_on(listener, bulk)?
     }
 }
 
-priv fn gateway_on(listener: std.os.Fd) -> u8
+priv fn gateway_on(listener: std.os.Fd, bulk: bool = false) -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.WorkerHandler }
     fails { std.sys.IoError, http.RouteConflict } {
     provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
@@ -155,7 +164,7 @@ priv fn gateway_on(listener: std.os.Fd) -> u8
             let task = fork { pool.run() }
             defer std.tasks.Task.join_ok(move task)
             defer pool.close()
-            provide { http.WorkerLane.FromPool(pool), GatewayRoutes } {
+            provide { http.WorkerLane.FromPool(pool), GatewayRoutes(bulk) } {
                 http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(100) })?
             }
         }

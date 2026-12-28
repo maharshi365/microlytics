@@ -48,7 +48,7 @@ test "edge accepts only private DNS names ending in .internal" {
 
 test "edge authenticates controls and probes only the fixed status URL with admin credentials" {
     provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}), http.WorkerLane.None,
-        EdgeWorker("http://storage.cluster.internal:8080", "control", "admin", 7), EdgeRoutes(8) } {
+        EdgeWorker("http://storage.cluster.internal:8080", "control", "admin", 7), EdgeRoutes(8, false) } {
         assert http.call_exchange(http.TestReq.get("/healthz")).status == 200
         assert http.call_exchange(http.TestReq.get("/_update/status")).status == 401
         for path in ["/_update/pause", "/_update/resume", "/_update/probe"] {
@@ -84,9 +84,10 @@ test "edge forwards raw API traffic once without accepting an origin override" {
     headers.set("content-encoding", "gzip")?
     let config = http.ClientStubConfig { default_reply: .Some(.Ok { status: 409, headers, body: [255, 0, 128] }) }
     provide { std.sys.Clock.Test, http.Client.Stub(move config), http.WorkerLane.None,
-        EdgeWorker("http://storage.cluster.internal:8080", "control", "admin", 7), EdgeRoutes(8) } {
+        EdgeWorker("http://storage.cluster.internal:8080", "control", "admin", 7), EdgeRoutes(8, false) } {
         let bytes: Vec<u8> = [0, 255, 12]
         let request = http.TestReq.put("/v1/recordings/2/3?q=%2F").host("untrusted.example:80")
+            .header("X-Microlytics-Min-Sequence", "123").header("X-Microlytics-Min-Log-Sequence", "456")
             .header("x-forwarded-host", "untrusted.example").bearer("writer").header("idempotency-key", "chunk")
             .header("content-type", "application/octet-stream").header("content-encoding", "gzip").body_bytes(bytes)
         let answer = http.call_exchange(request)
@@ -99,6 +100,8 @@ test "edge forwards raw API traffic once without accepting an origin override" {
         assert !sent[0].headers.contains("host") && !sent[0].headers.contains("x-forwarded-host")
         assert sent[0].headers.get("authorization") == .Some("Bearer writer")
         assert sent[0].headers.get("idempotency-key") == .Some("chunk")
+        assert sent[0].headers.get("x-microlytics-min-sequence") == .Some("123")
+        assert sent[0].headers.get("x-microlytics-min-log-sequence") == .Some("456")
         assert sent[0].headers.get("content-type") == .Some("application/octet-stream")
         assert sent[0].headers.get("content-encoding") == .Some("gzip")
         assert sent[0].body == .Bytes { data: bytes }
@@ -107,7 +110,7 @@ test "edge forwards raw API traffic once without accepting an origin override" {
 
 test "edge times out waiting requests without dispatch and never retries a transport failure" {
     provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}), http.WorkerLane.None,
-        EdgeWorker("http://storage.cluster.internal:8080", "control", "admin", 7), EdgeRoutes(8) } {
+        EdgeWorker("http://storage.cluster.internal:8080", "control", "admin", 7), EdgeRoutes(8, false) } {
         assert http.call_exchange(http.TestReq.post("/_update/pause").bearer("control")).status == 200
         assert http.call_exchange(http.TestReq.post("/v1/sql")).status == 503
         assert std.sys.Clock.now() == 45000000000 && http.ClientStubCtrl.request_count() == 0
@@ -116,6 +119,32 @@ test "edge times out waiting requests without dispatch and never retries a trans
         assert http.ClientStubCtrl.request_count() == 1
         let status: EdgeStatus = http.call_exchange(http.TestReq.get("/_update/status").bearer("control")).json()?
         assert status.waiting == 0 && status.inflight == 0
+    }
+}
+
+test "edge limits larger bodies to bulk and dispatches a full batch once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}),
+        EdgeWorker("http://storage.cluster.internal:8080", "control", "admin", 1) } {
+        provide { http.WorkerLane.None, EdgeRoutes(2, true) } { check_bulk_limits() }
+        provide { http.WorkerLane.None, EdgeRoutes(2, false) } {
+            let req = http.TestReq.post("/v1/events/bulk").body_bytes(Vec.filled<u8>(1048577, 65))
+            assert http.call_exchange(req).status == 413
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+        let listener = http.listen(0)?
+        defer std.sys.Net.close(move listener)?
+        let port = std.sys.Net.local_port(listener)?
+        let bytes = Vec.filled<u8>(microlytics.api.BULK_BYTES, 65)
+        scope {
+            let server = fork { edge_on(listener, 2, true) ?? 1 }
+            defer std.tasks.Task.cancel(move server)
+            let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { http.LiteralLookup, http.ClientFetch(config) } { send_bulk_gateway(port, bytes)? }
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1
+            assert sent[0].url == "http://storage.cluster.internal:8080/v1/events/bulk"
+            assert sent[0].body == .Bytes { data: bytes }
+        }
     }
 }
 

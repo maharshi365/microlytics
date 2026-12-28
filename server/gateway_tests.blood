@@ -7,6 +7,48 @@ priv fn gateway_call(method: http.Method, port: u16, target: str) -> http.Client
     http.Client.execute(req)?
 }
 
+priv fn check_bulk_limits() needs { http.Exchange } {
+    let bytes = Vec.filled<u8>(1048577, 65)
+    assert http.call_exchange(http.TestReq.post("/v1/events").body_bytes(bytes)).status == 413
+    assert http.call_exchange(http.TestReq.put("/v1/events/bulk").body_bytes(bytes)).status == 413
+    assert http.call_exchange(http.TestReq.post("/_update/pause").bearer("control").body_bytes(bytes)).status == 413
+    let over = Vec.filled<u8>(microlytics.api.BULK_BYTES + 1, 65)
+    assert http.call_exchange(http.TestReq.post("/v1/events/bulk").body_bytes(over)).status == 413
+}
+
+priv fn send_bulk_gateway(port: u16, bytes: Vec<u8>) needs { http.Client }
+    fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.new(.Post, "http://127.0.0.1:$port/v1/events/bulk").with_bearer("writer")?
+    req.body = .Bytes { data: bytes.clone() }
+    assert http.Client.execute(req)?.status == 502
+}
+
+test "gateway limits larger bodies to bulk and dispatches a full batch once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}),
+        GatewayWorker(18081, 18082, "control") } {
+        provide { GatewayRoutes(true) } { check_bulk_limits() }
+        provide { GatewayRoutes(false) } {
+            let req = http.TestReq.post("/v1/events/bulk").body_bytes(Vec.filled<u8>(1048577, 65))
+            assert http.call_exchange(req).status == 413
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+        let listener = http.listen(0)?
+        defer std.sys.Net.close(move listener)?
+        let port = std.sys.Net.local_port(listener)?
+        let bytes = Vec.filled<u8>(microlytics.api.BULK_BYTES, 65)
+        scope {
+            let server = fork { gateway_on(listener, true) ?? 1 }
+            defer std.tasks.Task.cancel(move server)
+            let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { http.LiteralLookup, http.ClientFetch(config) } { send_bulk_gateway(port, bytes)? }
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1
+            assert sent[0].url == "http://127.0.0.1:18081/v1/events/bulk"
+            assert sent[0].body == .Bytes { data: bytes }
+        }
+    }
+}
+
 test "gateway accepts resume on the same listener while an API request waits" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}),
         GatewayWorker(18081, 18082, "control") } {
@@ -47,7 +89,7 @@ test "gateway accepts resume on the same listener while an API request waits" {
 
 test "gateway protects controls and only switches after pause" {
     provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}),
-        GatewayWorker(18081, 18082, "control"), GatewayRoutes } {
+        GatewayWorker(18081, 18082, "control"), GatewayRoutes(false) } {
         assert http.call_exchange(http.TestReq.get("/_update/status")).status == 401
         assert http.call_exchange(http.TestReq.post("/_update/pause").bearer("admin")).status == 401
         assert http.call_exchange(http.TestReq.post("/_update/resume/18082").bearer("control")).status == 409
@@ -74,9 +116,10 @@ test "gateway preserves request bytes and headers and returns upstream errors un
     headers.set("content-type", "application/x-protobuf")?
     headers.set("content-encoding", "gzip")?
     let config = http.ClientStubConfig { default_reply: .Some(.Ok { status: 409, headers, body: [255, 0, 128] }) }
-    provide { std.sys.Clock.Test, http.Client.Stub(move config), GatewayWorker(18081, 18082, "control"), GatewayRoutes } {
+    provide { std.sys.Clock.Test, http.Client.Stub(move config), GatewayWorker(18081, 18082, "control"), GatewayRoutes(false) } {
         let payload: Vec<u8> = [0, 254, 1]
         let req = http.TestReq.put("/v1/recordings/1/2?a=%2F").bearer("writer")
+            .header("X-Microlytics-Min-Sequence", "123").header("X-Microlytics-Min-Log-Sequence", "456")
             .header("idempotency-key", "chunk-2").header("content-type", "application/octet-stream")
             .header("content-encoding", "gzip").body_bytes(payload)
         let reply = http.call_exchange(req)
@@ -89,6 +132,8 @@ test "gateway preserves request bytes and headers and returns upstream errors un
         assert sent[0].method == .Put && sent[0].url == "http://127.0.0.1:18081/v1/recordings/1/2?a=%2F"
         assert sent[0].headers.get("authorization") == .Some("Bearer writer")
         assert sent[0].headers.get("idempotency-key") == .Some("chunk-2")
+        assert sent[0].headers.get("x-microlytics-min-sequence") == .Some("123")
+        assert sent[0].headers.get("x-microlytics-min-log-sequence") == .Some("456")
         assert sent[0].headers.get("content-type") == .Some("application/octet-stream")
         assert sent[0].headers.get("content-encoding") == .Some("gzip")
         assert sent[0].body == .Bytes { data: payload }
@@ -97,7 +142,7 @@ test "gateway preserves request bytes and headers and returns upstream errors un
 
 test "gateway never retries a failed dispatch and releases its inflight slot" {
     provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}),
-        GatewayWorker(18081, 18082, "control"), GatewayRoutes } {
+        GatewayWorker(18081, 18082, "control"), GatewayRoutes(false) } {
         assert http.call_exchange(http.TestReq.delete("/v1/recordings/3")).status == 502
         assert http.ClientStubCtrl.request_count() == 1
         let status: GatewayStatus = http.call_exchange(http.TestReq.get("/_update/status").bearer("control")).json()?
