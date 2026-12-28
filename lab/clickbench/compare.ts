@@ -34,9 +34,11 @@ function readRun(dir: string, label: string, engineMode: boolean) {
     return { manifest, summary, first, hot };
 }
 
-function verifyEmpty(dir: string, baseline: string): string[] {
-    const verification = JSON.parse(readFileSync(join(baseline, "verification.json"), "utf8"));
-    const empty: string[] = verification.emptyResultQueriesOnBothEngines;
+function verification(dir: string) {
+    return JSON.parse(readFileSync(join(dir, "verification.json"), "utf8"));
+}
+
+function verifyEmpty(dir: string, empty: string[]) {
     for (const engine of engines) {
         const file = `${engine}.verify.log`;
         const log = readFileSync(join(dir, file), "utf8").trim();
@@ -47,12 +49,7 @@ function verifyEmpty(dir: string, baseline: string): string[] {
     return empty;
 }
 
-function compare(dir: string, engineMode: boolean) {
-    const baseline = join(import.meta.dir, "baselines", engineMode ? "engine-100k-4e0c905" : "100k-2e0dd72");
-    const before = readRun(baseline, "baseline", engineMode);
-    const after = readRun(dir, "current", engineMode);
-    const marker = readFileSync(join(dir, "VERIFIED"), "utf8").trim();
-    assert(marker === after.manifest.revision, "VERIFIED does not match the current manifest revision");
+function checkSettings(before: ReturnType<typeof readRun>, after: ReturnType<typeof readRun>) {
     for (const key of ["clickbench", "dataset", "rows", "columns", "cpu", "cpuQuota", "memoryGiB", "memoryMode",
         "queries", "tries", "startupTries", "concurrent", "timezone", "versions", "clickhouse", "caveats"]) {
         assert.deepEqual(after.manifest[key], before.manifest[key], `Incompatible manifest: ${key}`);
@@ -66,8 +63,20 @@ function compare(dir: string, engineMode: boolean) {
     for (const key of ["queries", "method", "offsetMs"]) {
         assert.equal(after.summary?.[key], before.summary[key], `Incompatible timing summary: ${key}`);
     }
+}
 
-    const empty = engineMode ? verifyEmpty(dir, baseline) : undefined;
+function compare(dir: string, engineMode: boolean, baseline?: string) {
+    const pinned = join(import.meta.dir, "baselines", engineMode ? "engine-100k-4e0c905" : "100k-2e0dd72");
+    const before = readRun(baseline ?? pinned, "baseline", engineMode);
+    if (baseline !== undefined) {
+        checkSettings(readRun(pinned, "reference", engineMode), before);
+        assert.deepEqual(verification(baseline), verification(pinned), "Incompatible baseline verification.json");
+    }
+    const after = readRun(dir, "current", engineMode);
+    const marker = readFileSync(join(dir, "VERIFIED"), "utf8").trim();
+    assert(marker === after.manifest.revision, "VERIFIED does not match the current manifest revision");
+    checkSettings(before, after);
+    const empty = engineMode ? verifyEmpty(dir, verification(pinned).emptyResultQueriesOnBothEngines) : undefined;
     console.log(`Verified 100k local comparison: ${before.manifest.revision} -> ${after.manifest.revision}`);
     if (empty) {
         console.log(`Engine.sql; matched empty queries: ${empty.join(", ")}`);
@@ -121,10 +130,18 @@ function report(before: Times, after: Times, empty?: string[]) {
 
 try {
     const args = Bun.argv.slice(2);
-    const engineMode = args[0] === "--engine";
-    if (engineMode) args.shift();
-    assert(args.length === 1 && !args[0].startsWith("--"), "Usage: bun lab/clickbench/compare.ts [--engine] RESULTS_DIR");
-    compare(args[0], engineMode);
+    const usage = "Usage: bun lab/clickbench/compare.ts [--engine] [--baseline DIR] RESULTS_DIR";
+    let engineMode = false, baseline: string | undefined;
+    while (args[0]?.startsWith("--")) {
+        const option = args.shift();
+        if (option === "--engine" && !engineMode) engineMode = true;
+        else if (option === "--baseline" && baseline === undefined) {
+            baseline = args.shift();
+            assert(baseline && !baseline.startsWith("--"), usage);
+        } else assert.fail(usage);
+    }
+    assert(args.length === 1, usage);
+    compare(args[0], engineMode, baseline);
 } catch (error) {
     console.error(`FAIL: ${error instanceof Error ? error.message : error}`);
     process.exitCode = 1;

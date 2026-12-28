@@ -102,3 +102,58 @@ test("engine validates marker, metadata and individual trials", () => {
     writeFileSync(join(dir, "timings.json"), JSON.stringify(timings));
     expect(run("--engine", dir).err).toContain("invalid clickhouse Q43 try 3");
 });
+
+test("custom archive selects the pre-fix run and still requires candidate verification", () => {
+    const name = "engine-100k-65b8b19";
+    const { dir, manifest } = fixture(name);
+    const args = ["--engine", "--baseline", join(import.meta.dir, "baselines", name), dir];
+    const result = run(...args);
+    expect(result.code).toBe(0);
+    expect(result.out).toContain(`${manifest.revision} -> ${manifest.revision}`);
+    expect(result.out.match(/43 tied; 0 flagged/g)).toHaveLength(2);
+    writeFileSync(join(dir, "clickhouse.verify.log"), "invalid");
+    expect(run(...args).err).toContain("clickhouse.verify.log");
+    writeFileSync(join(dir, "VERIFIED"), "other");
+    expect(run(...args).err).toContain("VERIFIED");
+});
+
+test("custom archive must match the selected workload, method and settings with valid trials", () => {
+    const current = fixture();
+    const baseline = fixture();
+    const args = ["--baseline", baseline.dir, "--engine", current.dir];
+    expect(run("--engine", "--baseline", fixture("100k-2e0dd72").dir, current.dir).err).toContain("microlyticsPath");
+    for (const sample of [baseline, current]) {
+        sample.manifest.rows++;
+        sample.save();
+    }
+    expect(run(...args).err).toContain("Incompatible manifest: rows");
+    for (const sample of [baseline, current]) {
+        sample.manifest.rows--;
+        sample.save();
+    }
+    const timings = baseline.timings;
+    const method = timings.summary.method;
+    timings.summary.method = "median";
+    writeFileSync(join(baseline.dir, "timings.json"), JSON.stringify(timings));
+    expect(run(...args).err).toContain("Incompatible timing summary: method");
+    timings.summary.method = method;
+    timings.seconds.microlytics.Q30.pop();
+    writeFileSync(join(baseline.dir, "timings.json"), JSON.stringify(timings));
+    expect(run(...args).err).toContain("baseline: microlytics Q30 needs three timings");
+});
+
+test("custom archive requires a complete verification record", () => {
+    const { dir } = fixture();
+    const args = ["--engine", "--baseline", dir, fixture().dir];
+    expect(run(...args).err).toContain("verification.json");
+    const source = join(import.meta.dir, "baselines", "engine-100k-65b8b19", "verification.json");
+    const record = JSON.parse(readFileSync(source, "utf8"));
+    for (const change of [{ verifiedTrials: 257 }, { verifiedTrialsByEngine: { microlytics: 129 } },
+        { fallback: true }, { microlyticsPath: "preloaded Relation" }, { emptyResultQueriesOnBothEngines: ["Q44"] }]) {
+        writeFileSync(join(dir, "verification.json"), JSON.stringify({ ...record, ...change }));
+        const result = run(...args);
+        expect(result.code).toBe(1);
+        expect(result.err).toContain("verification.json");
+        expect(result.out).toBe("");
+    }
+});
