@@ -1,0 +1,77 @@
+namespace microlytics.custom
+
+priv fn owned_sample() -> microlytics.core.DataSet {
+    microlytics.core.DataSet {
+        schema: microlytics.core.Schema { fields: [
+            microlytics.core.Field { name: "label", kind: .Text },
+            microlytics.core.Field { name: "day", kind: .Date },
+            microlytics.core.Field { name: "moment", kind: .DateTime },
+            microlytics.core.Field { name: "ticks", kind: .Timestamp },
+            microlytics.core.Field { name: "id", kind: .UInt64 },
+            microlytics.core.Field { name: "delta", kind: .Int64 },
+            microlytics.core.Field { name: "enabled", kind: .Boolean }
+        ] },
+        batch: microlytics.core.RecordBatch { columns: [
+            .Text(["a label longer than inline storage", "b"]),
+            .Date(["2024-02-29", "2024-03-01"]),
+            .DateTime(["2024-02-29 12:00:00", "2024-03-01 00:00:00"]),
+            .Timestamp([9007199254740993, 0]), .Unsigned([1, 2]), .Signed([-1, 2]), .Boolean([true, false])
+        ] }
+    }
+}
+
+test "owned relation and execution agree with borrowed conversion" {
+    let data = owned_sample()
+    let expected = data.relation()?
+    let actual = microlytics.core.DataSet.into_relation(owned_sample())?
+    assert actual.names == expected.names
+    assert actual.kinds == expected.kinds
+    assert actual.columns == expected.columns
+    let stmt = microlytics.core.parse_select("SELECT label, day, moment, ticks, enabled FROM samples ORDER BY id DESC")?
+    let rows = data.execute("samples", stmt)?
+    assert microlytics.core.DataSet.into_execute(move data, "samples", stmt)? == rows
+}
+
+test "owned conversion validates the full batch before formatting and preserves SQL errors" {
+    let data = owned_sample()
+    data.batch.columns[3] = .Timestamp([std.u64.MAX, 0])
+    assert try { microlytics.core.DataSet.into_relation(data.clone())?; false }
+        catch { microlytics.core.Error.Limit => true, _ => ? }
+    data.batch.columns[6] = .Boolean([true])
+    assert try { microlytics.core.DataSet.into_relation(move data)?; false }
+        catch { microlytics.core.Error.Invalid => true, _ => ? }
+    let invalid = owned_sample()
+    invalid.batch.columns[1] = .Date(["2023-02-29", "2024-03-01"])
+    assert try { microlytics.core.DataSet.into_relation(move invalid)?; false }
+        catch { microlytics.core.Error.Invalid => true, _ => ? }
+    let binary = owned_sample()
+    binary.schema.fields[0].kind = .Binary
+    binary.batch.columns[0] = .Binary([[1], [2]])
+    let stmt = microlytics.core.parse_select("SELECT id FROM samples")?
+    assert try { microlytics.core.DataSet.into_execute(move binary, "samples", stmt)?; false }
+        catch { microlytics.core.Error.Invalid => true, _ => ? }
+    assert try { microlytics.core.DataSet.into_execute(owned_sample(), "other", stmt)?; false }
+        catch { microlytics.core.Error.Invalid => true, _ => ? }
+}
+
+test "owned page appends preserve row order and reject incompatible pages before mutation" {
+    let data = owned_sample()
+    let batch = data.batch.take([])?
+    batch.columns.push(.Binary([]))
+    let page = data.batch
+    page.columns.push(.Binary([[1, 2], [3]]))
+    batch.extend_move(page.clone())?
+    assert batch == page
+    batch.extend_move(page.take([1, 0])?)?
+    assert batch == page.take([0, 1, 1, 0])?
+    let before = batch.clone()
+    let bad = page.clone()
+    bad.columns[7] = .Text(["x", "y"])
+    assert try { batch.extend_move(move bad)?; false }
+        catch { microlytics.core.Error.Invalid => true, _ => ? }
+    assert batch == before
+    page.columns[0] = .Text(["short"])
+    assert try { batch.extend_move(move page)?; false }
+        catch { microlytics.core.Error.Invalid => true, _ => ? }
+    assert batch == before
+}

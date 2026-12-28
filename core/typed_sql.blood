@@ -10,47 +10,56 @@ priv fn sql_unsigned(values: [u64]) -> Vec<str> fails { Error } {
     move cells
 }
 
+priv fn Relation.push_cells(mut result: Relation, move kind: str, move cells: Vec<str>) {
+    result.kinds.push(move kind)
+    result.columns.push(move cells)
+}
+
 // The executor has no boolean or binary kind. Use lowercase boolean text and
 // reject binary columns until the caller selects an explicit encoding.
+priv fn Relation.push_column(mut result: Relation, column: Column) fails { Error } {
+    match column {
+        .Unsigned(values) | .Timestamp(values) => result.push_cells("int", sql_unsigned(values)?)
+        .Signed(values) => {
+            let cells: Vec<str> = Vec.with_capacity(values.len())
+            for value in values { cells.push("$value") }
+            result.push_cells("int", move cells)
+        }
+        .Text(values) => result.push_cells("text", values.clone())
+        .Date(values) => result.push_cells("date", values.clone())
+        .DateTime(values) => result.push_cells("datetime", values.clone())
+        .Boolean(values) => {
+            let cells: Vec<str> = Vec.with_capacity(values.len())
+            for value in values { cells.push(if value { "true" } else { "false" }) }
+            result.push_cells("text", move cells)
+        }
+        .Binary(_) => fail .Invalid
+    }
+}
+
 pub fn DataSet.relation(data: DataSet) -> Relation fails { Error } {
-    let rows = data.batch.validate(data.schema)?
+    let _ = data.batch.validate(data.schema)?
     let result = Relation { names: [], kinds: [], columns: [] }
     for i in 0..data.batch.columns.len() {
         result.names.push(data.schema.fields[i].name.clone())
-        match data.batch.columns[i] {
-            .Unsigned(values) => {
-                result.kinds.push("int")
-                result.columns.push(sql_unsigned(values)?)
-            }
-            .Timestamp(values) => {
-                result.kinds.push("int")
-                result.columns.push(sql_unsigned(values)?)
-            }
-            .Signed(values) => {
-                let cells: Vec<str> = Vec.with_capacity(rows)
-                for value in values { cells.push("$value") }
-                result.kinds.push("int")
-                result.columns.push(move cells)
-            }
-            .Text(values) => {
-                result.kinds.push("text")
-                result.columns.push(values.clone())
-            }
-            .Date(values) => {
-                result.kinds.push("date")
-                result.columns.push(values.clone())
-            }
-            .DateTime(values) => {
-                result.kinds.push("datetime")
-                result.columns.push(values.clone())
-            }
-            .Boolean(values) => {
-                let cells: Vec<str> = Vec.with_capacity(rows)
-                for value in values { cells.push(if value { "true" } else { "false" }) }
-                result.kinds.push("text")
-                result.columns.push(move cells)
-            }
-            .Binary(_) => fail .Invalid
+        result.push_column(data.batch.columns[i])?
+    }
+    move result
+}
+
+pub fn DataSet.into_relation(move data: DataSet) -> Relation fails { Error } {
+    let _ = data.batch.validate(data.schema)?
+    let count = data.batch.columns.len()
+    let result = Relation {
+        names: Vec.with_capacity(count), kinds: Vec.with_capacity(count), columns: Vec.with_capacity(count)
+    }
+    for field in move data.schema.fields { result.names.push(move field.name) }
+    for column in move data.batch.columns {
+        match move column {
+            .Text(values) => result.push_cells("text", move values)
+            .Date(values) => result.push_cells("date", move values)
+            .DateTime(values) => result.push_cells("datetime", move values)
+            other => result.push_column(other)?
         }
     }
     move result
@@ -62,4 +71,8 @@ pub fn DataSet.sql(data: DataSet, table: str, sql: str) -> Vec<Vec<str>> fails {
 
 pub fn DataSet.execute(data: DataSet, table: str, stmt: Statement) -> Vec<Vec<str>> fails { Error } {
     stmt.execute(data.relation()?, table)?
+}
+
+pub fn DataSet.into_execute(move data: DataSet, table: str, stmt: Statement) -> Vec<Vec<str>> fails { Error } {
+    stmt.execute(DataSet.into_relation(move data)?, table)?
 }

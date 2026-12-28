@@ -132,6 +132,50 @@ pub fn Column.extend(mut column: Column, other: Column) fails { Error } {
     }
 }
 
+priv fn append_matching(mut column: Column, move other: Column) fails { Error } {
+    match move other {
+        .Text(more) => {
+            let .Text(v) = std.mem.replace(mut column, .Text([])) else { fail .Invalid }
+            v.append_move(move more)
+            column = .Text(move v)
+        }
+        .Date(more) => {
+            let .Date(v) = std.mem.replace(mut column, .Date([])) else { fail .Invalid }
+            v.append_move(move more)
+            column = .Date(move v)
+        }
+        .DateTime(more) => {
+            let .DateTime(v) = std.mem.replace(mut column, .DateTime([])) else { fail .Invalid }
+            v.append_move(move more)
+            column = .DateTime(move v)
+        }
+        .Binary(more) => {
+            let .Binary(v) = std.mem.replace(mut column, .Binary([])) else { fail .Invalid }
+            v.append_move(move more)
+            column = .Binary(move v)
+        }
+        fixed => column.extend(fixed)?
+    }
+}
+
+pub fn RecordBatch.extend_move(mut batch: RecordBatch, move page: RecordBatch) fails { Error } {
+    if batch.columns.len() != page.columns.len() { fail .Invalid }
+    let rows = batch.row_count()?
+    let _ = page.row_count()?
+    for i in 0..batch.columns.len() {
+        if batch.columns[i].kind() != page.columns[i].kind() { fail .Invalid }
+    }
+    if rows == 0 {
+        batch = move page
+        return
+    }
+    let i: u64 = 0
+    for column in move page.columns {
+        append_matching(mut batch.columns[i], move column)?
+        i += 1
+    }
+}
+
 priv fn validate_calendar_column(column: Column) fails { Error } {
     match column {
         .Date(values) => for value in values {
