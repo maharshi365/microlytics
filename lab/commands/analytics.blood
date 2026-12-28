@@ -24,32 +24,84 @@ priv fn query(data: microlytics.core.Relation, table: str, sql: str) -> Answer {
     Answer { ok: true, rows: move rows, error: "" }
 }
 
+priv fn import_relation(path: str, table: str, input: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, kv.Error, microlytics.core.Error } {
+    let data = std.json.decode<microlytics.core.Relation>(std.sys.Fs.read_text(input)?)?
+    let db = kv.KvDb.open(path)?
+    defer kv.KvDb.close(move db)?
+    microlytics.core.save_relation(mut db, table, data)?
+}
+
+priv fn load(path: str, table: str) -> microlytics.core.Relation
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    let db = kv.KvDb.open(path)?
+    defer kv.KvDb.close(move db)?
+    microlytics.core.load_relation(mut db, table)?
+}
+
 priv fn run(path: str, table: str, input: str, queries: Vec<str>)
     needs { std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, std.json.Bad, kv.Error, microlytics.core.Error } {
-    if input != "-" {
-        let data = std.json.decode<microlytics.core.Relation>(std.sys.Fs.read_text(input)?)?
-        let db = kv.KvDb.open(path)?
-        defer kv.KvDb.close(move db)?
-        microlytics.core.save_relation(mut db, table, data)?
-    }
-    let data = {
-        let db = kv.KvDb.open(path)?
-        defer kv.KvDb.close(move db)?
-        microlytics.core.load_relation(mut db, table)?
-    }
+    if input != "-" { import_relation(path, table, input)? }
+    let data = load(path, table)?
     for sql in queries {
         std.sys.Stdio.write_out(std.json.encode(query(data, table, sql)))?
         std.sys.Stdio.write_out("\n")?
     }
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad, kv.Error, microlytics.core.Error } {
+priv const HEALTH: u32 = 1
+priv const SQL: u32 = 2
+
+priv layer App(data: view microlytics.core.Relation, table: str): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", HEALTH)?
+        b.add(.Post, "/sql", SQL)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id == HEALTH { return http.Response.text(200, "ok\n") }
+        let .Ok(sql) = try std.text.from_utf8_slice(req.body_bytes()) else {
+            return http.Response.text(400, "Expected UTF-8 SQL\n")
+        }
+        let answer = query(data, table, sql)
+        if !answer.ok { return http.Response.text(400, move answer.error) }
+        http.Response.json(200, answer.rows)
+    }
+}
+
+priv fn serve(path: str, table: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Poll }
+    fails { std.sys.IoError, kv.Error, microlytics.core.Error, http.RouteConflict } {
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer std.sys.Signals.close(move signals)?
+    let data = load(path, table)?
+    let listener = http.listen(8080)?
+    defer std.sys.Net.close(move listener)?
+    provide { App(data, table.clone()) } {
+        http.serve_on_signals(listener, signals, http.ServeOptions {}) { _now => .Continue }?
+    }
+}
+
+pub fn main() -> u8
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, kv.Error, microlytics.core.Error, http.RouteConflict } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() != 4 || args[0].is_empty() || args[1].is_empty() {
+        if args.len() == 3 && args[0] == "serve" && !args[1].is_empty() && !args[2].is_empty() {
+            serve(args[1], args[2])?
+            return 0
+        }
+        if args.len() != 4 || args[0].is_empty() || args[1].is_empty() || args[2].is_empty() || args[3].is_empty() {
             std.sys.Stdio.eprintln("usage: analytics DB_PATH TABLE INPUT_JSON QUERIES_JSON")
+            std.sys.Stdio.eprintln("       analytics import DB_PATH TABLE INPUT_JSON")
+            std.sys.Stdio.eprintln("       analytics serve DB_PATH TABLE")
             return 2
+        }
+        if args[0] == "import" {
+            import_relation(args[1], args[2], args[3])?
+            return 0
         }
         let queries = if args[3].trim().starts_with("[") {
             std.json.decode<Vec<str>>(args[3])?
@@ -58,6 +110,59 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad, kv.Err
         }
         run(args[0], args[1], args[2], queries)?
         0
+    }
+}
+
+priv layer PendingTerm: std.sys.Signals needs { std.sys.Signals, std.sys.Signals.TestControl } {
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        let watcher = std.sys.Signals.open(signals)?
+        assert std.sys.Signals.Test.is_watching(.Term)
+        std.sys.Signals.Test.inject(.Term)
+        move watcher
+    }
+    ..
+}
+
+priv layer EphemeralListener: std.sys.Net needs { std.sys.Net } {
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        assert addr.text() == "127.0.0.1:8080"
+        http.listen(0)?
+    }
+    ..
+}
+
+test "analytics serve drains on termination and closes its signal watcher" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Signals.Test, PendingTerm, EphemeralListener } {
+            std.sys.write_text("input.json", r#"{"names":["n"],"kinds":["int"],"columns":[["1"]]}"#)?
+            import_relation("db", "sales", "input.json")?
+            serve("db", "sales")?
+            assert std.sys.Signals.Test.open_count() == 0
+        }
+    }
+}
+
+test "analytics import preserves the first relation and HTTP executes each request after reopen" {
+    provide { std.sys.MemFs } {
+        let data = microlytics.core.Relation {
+            names: ["city"], kinds: ["text"], columns: [["Zürich", "Paris"]]
+        }
+        std.sys.write_text("input.json", std.json.encode(data))?
+        import_relation("db", "sales", "input.json")?
+        assert try { import_relation("db", "sales", "input.json")?; false } catch {
+            microlytics.core.Error.Conflict => true
+            _ => ?
+        }
+        let saved = load("db", "sales")?
+        provide { App(saved, "sales") } {
+            assert http.call(.Get, "/health").status == 200
+            let result = http.call_req(http.TestReq.post("/sql").body_text("SELECT city FROM sales WHERE city = 'Zürich'"))
+            assert result.status == 200 && result.body_text()? == "[[\"Zürich\"]]"
+            assert http.call_req(http.TestReq.post("/sql").body_bytes([255])).status == 400
+            assert http.call(.Post, "/sql", "", "bad sql").status == 400
+            let count = http.call_req(http.TestReq.post("/sql").body_text("SELECT COUNT(*) FROM sales"))
+            assert count.status == 200 && count.body_text()? == "[[\"2\"]]"
+        }
     }
 }
 
