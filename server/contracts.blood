@@ -1,0 +1,10 @@
+namespace microlytics.contracts
+
+pub const BULK_BYTES: u64 = 4194304
+
+@derive(Copy, std.Json)
+pub struct Health { pub ok: bool }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SqlInput { pub sql: str }

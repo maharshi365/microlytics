@@ -1,0 +1,115 @@
+namespace microlytics
+
+priv fn serve_args(path: str) needs { std.sys.Env.TestControl } {
+    for arg in ["serve", path.clone(), "1", "2", "8080"] {
+        std.sys.Env.Test.push_arg(arg)
+    }
+    std.sys.Env.Test.set("MICROLYTICS_TOKEN", "aaaaaaaaaaaaaaaaaaaaaaaa")
+}
+
+test "enabled checkpoints require valid bucket configuration before opening storage" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint-config")?
+        defer std.r#test.TempDir.close(move dir)?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            serve_args(dir.path())
+            std.sys.Env.Test.set("MICROLYTICS_CHECKPOINT_MS", "1000")
+            assert main()? == 2
+            assert std.sys.Fs.list(dir.path())?.is_empty()
+        }
+    }
+}
+
+priv layer PendingTerm: std.sys.Signals needs { std.sys.Signals, std.sys.Signals.TestControl } {
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        let watcher = std.sys.Signals.open(signals)?
+        assert std.sys.Signals.Test.is_watching(.Term)
+        std.sys.Signals.Test.inject(.Term)
+        move watcher
+    }
+    ..
+}
+
+priv layer EphemeralListener: std.sys.Net needs { std.sys.Net } {
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        assert addr.text() == "127.0.0.1:8080"
+        http.listen(0)?
+    }
+    ..
+}
+
+test "serve handles pending termination and releases the database" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("serve-term")?
+        defer std.r#test.TempDir.close(move dir)?
+        provide { std.sys.Env.Test, std.sys.Signals.Test, PendingTerm, EphemeralListener } {
+            serve_args(dir.path())
+            assert main()? == 0
+            assert std.sys.Signals.Test.open_count() == 0
+            let reopened = kv.KvDb.open(dir.path())?
+            kv.KvDb.close(move reopened)?
+        }
+    }
+}
+
+priv fn role_args(args: [str]) needs { std.sys.Env.TestControl } {
+    for arg in args { std.sys.Env.Test.push_arg(arg) }
+    std.sys.Env.Test.set("MICROLYTICS_TOKEN", "aaaaaaaaaaaaaaaaaaaaaaaa")
+    std.sys.Env.Test.set("MICROLYTICS_BUCKET", "test-bucket")
+    std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "test")
+    std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "test")
+}
+
+test "reader starts with ephemeral storage and ignores writer settings" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Signals.Test, PendingTerm, EphemeralListener } {
+            role_args(["reader", "1", "2", "8080"])
+            std.sys.Env.Test.set("MICROLYTICS_DENSE", "1")
+            assert main()? == 0
+            assert std.sys.Signals.Test.open_count() == 0
+        }
+    }
+}
+
+test "writer opens persistent storage and releases it on termination" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("writer-term")?
+        defer std.r#test.TempDir.close(move dir)?
+        provide { std.sys.Env.Test, std.sys.Signals.Test, PendingTerm, EphemeralListener } {
+            role_args(["writer", dir.path().clone(), "1", "2", "8080"])
+            assert main()? == 0
+            assert !std.sys.Fs.list(dir.path())?.is_empty()
+            let reopened = kv.KvDb.open(dir.path())?
+            kv.KvDb.close(move reopened)?
+        }
+    }
+}
+
+test "reader rejects a conflicting writer role" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Signals.Test, PendingTerm, EphemeralListener } {
+            role_args(["reader", "1", "2", "8080"])
+            std.sys.Env.Test.set("MICROLYTICS_ROLE", "writer")
+            assert main()? == 2
+        }
+    }
+}
+
+test "serve rejects corrupt scoped counters before binding" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("serve-corrupt")?
+        defer std.r#test.TempDir.close(move dir)?
+        {
+            let db = kv.KvDb.open(dir.path())?
+            defer kv.KvDb.close(move db)?
+            let writes = kv.WriteBatch.new()
+            writes.put("v1/1/2/sequence", "bad")
+            db.write_batch(writes)?
+        }
+        provide { std.sys.Env.Test, std.sys.Signals.Test, microlytics.listener.BusyListener(std.u64.MAX, std.os.EACCES) } {
+            serve_args(dir.path())
+            assert try { main()?; false } catch { microlytics.core.Error.Corrupt => true, _ => ? }
+            assert std.sys.Signals.Test.open_count() == 0
+        }
+    }
+}

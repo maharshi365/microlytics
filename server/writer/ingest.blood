@@ -1,0 +1,112 @@
+namespace microlytics.writer
+
+priv const BATCH_ROWS: u64 = 500
+priv const BULK_BATCHES: u64 = 20
+
+priv fn uncompressed(req: http.Request, expected: str) -> bool {
+    let .Some(media) = req.header("content-type") else { return false }
+    if !media.split(";")[0].trim().eq_ignore_ascii_case(expected) { return false }
+    if req.header("content-encoding") is .Some(encoding) {
+        return encoding.eq_ignore_ascii_case("identity")
+    }
+    true
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EventInput {
+    pub id: u64
+    pub actor: u64
+    pub session: u64
+    pub occurred_ms: u64
+    pub name: str
+    pub properties: std.json.Value = .Null
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BatchInput { pub events: Vec<EventInput> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BulkInput { pub batches: Vec<BatchInput> }
+
+@derive(std.Json)
+priv struct BulkResult { pub receipts: Vec<microlytics.core.Receipt> }
+
+priv fn event_batch(move input: BatchInput) -> microlytics.core.Batch {
+    let events = Vec.with_capacity<microlytics.core.Event>(input.events.len())
+    for e in move input.events {
+        events.push(microlytics.core.Event {
+            id: e.id, actor: e.actor, session: e.session, occurred_ms: e.occurred_ms,
+            name: move e.name, properties: move e.properties
+        })
+    }
+    microlytics.core.Batch { events }
+}
+
+priv fn bulk_batches(req: http.Request) -> Vec<microlytics.core.Batch> fails { microlytics.core.Error } {
+    let .Ok(input) = try req.json<BulkInput>() else { fail .Invalid }
+    let count = input.batches.len()
+    if count == 0 { fail .Invalid }
+    if count > BULK_BATCHES { fail .Limit }
+    let batches = Vec.with_capacity<microlytics.core.Batch>(count)
+    for batch in move input.batches {
+        if batch.events.len() > BATCH_ROWS { fail .Limit }
+        batches.push(event_batch(move batch))
+    }
+    batches
+}
+
+priv fn receive(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, req: http.Request, dense: bool)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, microlytics.core.Error } {
+    let now = std.sys.Clock.wall().ns
+    if now < 0 { fail .Invalid }
+    let ms = now.to_u64() / 1000000
+    if req.route_id == EVENTS {
+        let .Ok(input) = try req.json<BatchInput>() else { fail .Invalid }
+        let batch = event_batch(move input)
+        let receipt = store.with { mut db => microlytics.core.ingest(mut db, scope, batch, ms)? }
+        return http.Response.json(200, receipt)
+    }
+    if req.route_id == COLUMNS || req.route_id == NATIVE {
+        let columns = if req.route_id == NATIVE {
+            if !uncompressed(req, "application/octet-stream") {
+                return problem(NATIVE, 415, "format", "Expected uncompressed application/octet-stream")
+            }
+            microlytics.core.decode_native(req.body_bytes())?
+        } else {
+            let .Ok(input) = try req.json<microlytics.core.EventColumns>() else { fail .Invalid }
+            if input.ids.len() > BATCH_ROWS * BULK_BATCHES { fail .Limit }
+            move input
+        }
+        let receipts = store.with { mut db =>
+            if db.is_poisoned() { fail kv.Error.Poisoned }
+            microlytics.core.ingest_vectors(mut db, scope, columns, ms, dense)?
+        }
+        return http.Response.json(200, BulkResult { receipts })
+    }
+    if req.route_id == BULK {
+        let batches = bulk_batches(req)?
+        let times = Vec.filled<u64>(batches.len(), ms)
+        let receipts = store.with { mut db =>
+            if db.is_poisoned() { fail kv.Error.Poisoned }
+            microlytics.core.ingest_group(mut db, scope, batches, times)?
+        }
+        return http.Response.json(200, BulkResult { receipts })
+    }
+    let key = req.header("idempotency-key")
+    let batch = if req.route_id == OTLP {
+        if !uncompressed(req, "application/json") { return problem(OTLP, 415, "format", "Expected uncompressed application/json") }
+        // A keyed retry must decode to the same records even when timestamps are absent.
+        let fallback = if key.is_some() { 0 } else { ms }
+        let export = microlytics.otlp.decode_otlp(req.body_bytes(), fallback)?
+        if export.logs.is_empty() { return ack() }
+        move export
+    } else {
+        let .Ok(native) = try req.json<microlytics.core.LogBatch>() else { fail .Invalid }
+        move native
+    }
+    let receipt = store.with { mut db => microlytics.core.ingest_logs(mut db, scope, batch, key, ms)? }
+    if req.route_id == OTLP { ack() } else { http.Response.json(200, receipt) }
+}

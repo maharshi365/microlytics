@@ -1,0 +1,30 @@
+namespace microlytics.listener
+
+pub fn serve_bind(value: Option<str>) -> Option<u32> {
+    let .Some(addr) = value else { return .Some(http.LOOPBACK) }
+    if addr == "127.0.0.1" { return .Some(http.LOOPBACK) }
+    if addr == "0.0.0.0" { return .Some(http.ANY_ADDR) }
+    .None
+}
+
+pub fn listen_with_retry(port: u16, addr: u32 = http.LOOPBACK) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    // Linux can briefly retain the previous listener after SIGKILL and wait.
+    loop (retries: u64 = 0) {
+        return try { http.listen_on(addr, port)? } catch {
+            std.sys.IoError { kind, path } => {
+                let host = if addr == http.ANY_ADDR { "0.0.0.0" } else { "127.0.0.1" }
+                if kind is .Other { code } {
+                    if code == std.os.EADDRINUSE && retries < 25 {
+                        std.sys.Clock.sleep(std.time.millis(10))
+                        continue(retries + 1)
+                    }
+                    std.sys.Stdio.eprintln("microlytics: cannot listen on $host:$port (errno $code)")
+                } else {
+                    std.sys.Stdio.eprintln("microlytics: cannot listen on $host:$port ($kind)")
+                }
+                fail std.sys.IoError { kind, path }
+            }
+        }
+    }
+}

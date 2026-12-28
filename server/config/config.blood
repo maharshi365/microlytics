@@ -1,0 +1,85 @@
+namespace microlytics.config
+
+@derive(Copy)
+pub enum ServeRole { Combined, Writer, Reader }
+
+@derive(Copy)
+pub struct RoleConfig {
+    pub role: ServeRole
+    pub compact_ms: u64
+    pub checkpoint_ms: u64
+}
+
+pub fn role_config(path: str, write_token: Option<str>, command: str = "serve") -> Option<RoleConfig> needs { std.sys.Env, std.sys.Stdio } {
+    let selected = std.sys.Env.var("MICROLYTICS_ROLE").unwrap_or(if command == "serve" { "combined" } else { command.clone() })
+    if command != "serve" && selected != command {
+        std.sys.Stdio.eprintln("MICROLYTICS_ROLE conflicts with the $command command")
+        return .None
+    }
+    let role: ServeRole = match selected {
+        "combined" => .Combined,
+        "writer" => .Writer,
+        "reader" => .Reader,
+        _ => {
+            std.sys.Stdio.eprintln("invalid MICROLYTICS_ROLE (expected combined, writer or reader)")
+            return .None
+        }
+    }
+    let compact = std.sys.Env.var("MICROLYTICS_COMPACT_MS")
+    let checkpoint = std.sys.Env.var("MICROLYTICS_CHECKPOINT_MS")
+    let configured_ms: Option<u64> = if role is .Reader && compact.is_none() {
+        .Some(0)
+    } else { try microlytics.maintenance.interval(compact) }
+    let .Some(compact_ms) = configured_ms else {
+        std.sys.Stdio.eprintln("invalid MICROLYTICS_COMPACT_MS (expected milliseconds; 0 disables)")
+        return .None
+    }
+    let interval: Option<u64> = if role is .Writer && checkpoint.is_none() {
+        .Some(60000)
+    } else { try microlytics.maintenance.checkpoint_interval(checkpoint) }
+    let .Some(checkpoint_ms) = interval else {
+        std.sys.Stdio.eprintln("invalid MICROLYTICS_CHECKPOINT_MS (expected milliseconds; 0 disables)")
+        return .None
+    }
+    if role is .Writer && checkpoint_ms == 0 {
+        std.sys.Stdio.eprintln("writer requires MICROLYTICS_CHECKPOINT_MS greater than zero")
+        return .None
+    }
+    if role is .Reader && (path != "-" || write_token.is_some() || compact_ms != 0 || checkpoint_ms != 0) {
+        std.sys.Stdio.eprintln("reader requires DATA_DIR '-', no MICROLYTICS_WRITE_TOKEN and disabled compaction and checkpoint intervals")
+        return .None
+    }
+    .Some(RoleConfig { role, compact_ms, checkpoint_ms })
+}
+
+pub fn edge_ports(port: u64, backend: u64) -> bool {
+    port > 0 && port <= 65535 && backend > 0 && backend <= 65535
+}
+
+pub fn gateway_ports(port: u64, initial: u64, alternate: u64) -> bool {
+    port > 0 && port <= 65535 && initial > 0 && initial <= 65535 && alternate > 0 && alternate <= 65535 &&
+        port != initial && port != alternate && initial != alternate
+}
+
+pub fn update_token_valid(control: str, admin: str, writer: Option<str>) -> bool {
+    if writer is .Some(value) {
+        if value == control { return false }
+    }
+    control.len() >= 24 && control.trim() == control && control != admin
+}
+
+pub fn memtable_config(value: Option<str>) -> Option<kv.Config> {
+    let .Some(text) = value else { return .Some(kv.Config {}) }
+    let mib = std.num.parse_u64(text) ?? 0
+    if mib < 16 || mib > 256 { return .None }
+    .Some(kv.Config { memtable_bytes: mib * 1024 * 1024 })
+}
+
+pub fn flag(value: Option<str>) -> Option<bool> {
+    let .Some(text) = value else { return .Some(false) }
+    match text {
+        "0" => .Some(false)
+        "1" => .Some(true)
+        _ => .None
+    }
+}

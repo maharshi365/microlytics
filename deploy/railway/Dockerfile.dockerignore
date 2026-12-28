@@ -2,11 +2,11 @@
 !workspace.blood
 !package.blood
 !package.lock
-!core/*.blood
+!core/**/*.blood
 !otlp/*.blood
-!remote/*.blood
-!server/*.blood
-!lab/*.blood
+!remote/**/*.blood
+!server/**/*.blood
+!lab/**/*.blood
 !deploy/railway/Dockerfile
 !deploy/railway/railway.sh
 !deploy/railway/railway.toml

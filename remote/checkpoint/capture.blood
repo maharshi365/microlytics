@@ -1,0 +1,121 @@
+namespace microlytics.remote
+
+@derive(Copy)
+priv struct CheckpointCounters {
+    sequence: u64 = 0
+    log_sequence: u64 = 0
+    recording_revision: u64 = 0
+    revision_seen: bool = false
+    events: bool = false
+    logs: bool = false
+}
+
+priv fn observe_counter(mut c: CheckpointCounters, suffix: [u8], value: [u8]) -> bool {
+    if suffix.len() >= 2 && same(suffix[0..2], "l/") {
+        c.logs = true
+        if same(suffix, "l/sequence") {
+            if c.log_sequence != 0 || value.len() != 8 { return false }
+            c.log_sequence = std.bytes.load_u64_le(value, 0)
+            return c.log_sequence != 0
+        }
+    } else {
+        c.events = true
+        if same(suffix, "recording_revision") {
+            if c.revision_seen || value.len() != 8 { return false }
+            c.revision_seen = true
+            c.recording_revision = std.bytes.load_u64_le(value, 0)
+        }
+        if same(suffix, "sequence") {
+            if c.sequence != 0 || value.len() != 8 { return false }
+            c.sequence = std.bytes.load_u64_le(value, 0)
+            return c.sequence != 0
+        }
+    }
+    true
+}
+
+priv fn missing_counter(c: CheckpointCounters) -> bool {
+    (c.events && c.sequence == 0) || (c.logs && c.log_sequence == 0)
+}
+
+// Start a fresh block at each key family boundary. In particular, updating
+// replay metadata should not force another upload of all event properties.
+priv fn blocks(db: kv.KvDb, root: str, mut counters: CheckpointCounters) -> Vec<Vec<u8>>
+    needs { std.sys.Fs } fails { kv.Error, Remote, microlytics.core.Error } {
+    let pages: Vec<Vec<u8>> = []
+    let page = std.bytes.Bytes.new()
+    let family: u8 = 0
+    let total: u64 = 0
+    let oversized = false
+    let invalid = false
+    db.scan_prefix_each_while(root) { key, value =>
+        let length = 8 + key.len() + value.len()
+        total += length
+        if length > microlytics.core.MAX_OBJECT_BYTES || total > MAX_CHECKPOINT || key.len() <= root.len() {
+            oversized = true
+            false
+        } else if !observe_counter(mut counters, key[root.len()..key.len()], value) {
+            invalid = true
+            false
+        } else {
+            if page.len() > 0 && (family != key[root.len()] || page.len() + length > microlytics.core.MAX_OBJECT_BYTES) {
+                let finished = std.mem.replace(mut page, std.bytes.Bytes.new())
+                pages.push(std.bytes.Bytes.into_vec(move finished))
+            }
+            family = key[root.len()]
+            page.push_u32_le(key.len().to_u32())
+            page.push_u32_le(value.len().to_u32())
+            page.push_bytes(key)
+            page.push_bytes(value)
+            true
+        }
+    }?
+    if oversized { fail .TooLarge }
+    if invalid || missing_counter(counters) { fail microlytics.core.Error.Corrupt }
+    if page.len() > 0 { pages.push(std.bytes.Bytes.into_vec(move page)) }
+    move pages
+}
+
+priv fn read_pending(mut db: kv.KvDb, marker: str) -> Pending
+    needs { std.sys.Fs } fails { kv.Error, Remote } {
+    let parent = ""
+    if db.get(marker)? is .Some(data) {
+        let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .Damaged }
+        if text.len() != 64 { fail .Damaged }
+        parent = text
+    }
+    let .Some(data) = db.get("${marker}pending")? else { return Pending { parent } }
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .Damaged }
+    let .Ok(pending) = try std.json.decode<Pending>(text) else { fail .Damaged }
+    if pending.parent != parent { fail .Stale }
+    move pending
+}
+
+pub fn capture(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Capture
+    needs { std.sys.Fs } fails { kv.Error, Remote, microlytics.core.Error } {
+    let root = microlytics.core.prefix(s)
+    let counters = CheckpointCounters {}
+    let pages = blocks(db, root, mut counters)?
+    if pages.is_empty() { fail .Empty }
+    let sequence = counters.sequence
+    let log_sequence = counters.log_sequence
+    let m = Manifest { scope: s, sequence, log_sequence }
+    for page in pages {
+        m.blocks.push(digest(page))
+        m.bytes += page.len()
+    }
+    let body = std.bytes.of_str(std.json.encode(m))
+    let generation = digest(body)
+    let marker = catalog(b, s)
+    let pending = read_pending(mut db, marker)?
+    // Each distinct retry may lose its PUT response. Keep all local proposals
+    // until one is acknowledged. Never learn a candidate from a remote GET.
+    if !pending.proposed.contains(generation) {
+        pending.proposed.push(generation.clone())
+        let writes = kv.WriteBatch.new()
+        writes.put("${marker}pending", std.json.encode(pending))
+        db.write_batch(writes)?
+    }
+    Capture { marker, pending: move pending, manifest: move m, recording_revision: counters.recording_revision,
+        pages: move pages, body: move body, generation }
+}

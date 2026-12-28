@@ -1,0 +1,207 @@
+namespace microlytics.proxy
+
+@derive(Copy, std.Json)
+priv struct EdgeStatus {
+    pub paused: bool = false
+    pub inflight: u64 = 0
+    pub waiting: u64 = 0
+}
+
+priv const EDGE_HEALTH: u32 = 1
+priv const EDGE_STATUS: u32 = 2
+priv const EDGE_PAUSE: u32 = 3
+priv const EDGE_RESUME: u32 = 4
+priv const EDGE_PROBE: u32 = 5
+
+priv fn edge_host_valid(host: str) -> bool {
+    if host.len() > 253 || !host.ends_with(".internal") { return false }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") {
+            return false
+        }
+        for c in label.chars() {
+            if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+                !(c >= '0' && c <= '9') && c != '-' { return false }
+        }
+    }
+    true
+}
+
+priv fn edge_request(req: http.Request, origin: str) -> http.ClientRequest
+    fails { std.Malformed, http.InvalidHeader } {
+    let path = std.text.from_utf8_slice(req.path())?
+    let query = std.text.from_utf8_slice(req.query())?
+    let url = "$origin$path"
+    if !query.is_empty() { url.push("?$query") }
+    let upstream = http.ClientRequest.new(req.method(), url)
+    upstream.max_response_bytes = 33554432
+    for name in ["authorization", "idempotency-key", "content-type", "content-encoding",
+        "x-microlytics-min-sequence", "x-microlytics-min-log-sequence"] {
+        if req.header(name) is .Some(value) { upstream.headers.set(name, value)? }
+    }
+    if req.body_bytes().len() != 0 {
+        let body = std.bytes.Bytes.new()
+        body.push_bytes(req.body_bytes())
+        upstream.body = .Bytes { data: std.bytes.Bytes.into_vec(move body) }
+    }
+    upstream
+}
+
+priv fn edge_send(upstream: http.ClientRequest) -> http.Response needs { http.Client } {
+    let .Ok(reply) = try http.Client.execute(upstream) else { return http.Response.status_json(502) }
+    let content_type = reply.header("content-type").unwrap_or("application/octet-stream")
+    let headers = ""
+    if reply.header("content-encoding") is .Some(encoding) { headers.push("Content-Encoding: $encoding\r\n") }
+    http.Response { status: reply.status, content_type, headers, body: .Bytes(move reply.body) }
+}
+
+priv fn edge_acquire(state: std.sync.Mutex<EdgeStatus>, capacity: u64) -> bool needs { std.sys.Clock } {
+    let acquired: Option<bool> = state.with { mut s =>
+        if s.paused {
+            if s.waiting >= capacity { return .Some(false) }
+            s.waiting += 1
+            return .None
+        }
+        s.inflight += 1
+        .Some(true)
+    }
+    if acquired is .Some(ready) { return ready }
+    let deadline = std.sys.Clock.now() + 45000000000
+    loop {
+        std.sys.Clock.sleep(std.time.millis(10))
+        let expired = std.sys.Clock.now() >= deadline
+        let ready = state.with { mut s =>
+            if expired || !s.paused { s.waiting -= 1 }
+            if expired || s.paused { return false }
+            s.inflight += 1
+            true
+        }
+        if ready || expired { return ready }
+    }
+}
+
+priv fn edge_control(state: std.sync.Mutex<EdgeStatus>, req: http.Request,
+    origin: str, control: str, admin: str) -> http.Response needs { http.Client } {
+    let auth = req.header("authorization").unwrap_or("")
+    if !auth.starts_with("Bearer ") || !std.crypto.ct_eq(auth[7..auth.len()], control) {
+        return http.Response.status_json(401)
+    }
+    if req.route_id == EDGE_PROBE {
+        let admitted = state.with { mut s =>
+            if !s.paused || s.inflight != 0 { return false }
+            s.inflight += 1
+            true
+        }
+        if !admitted { return http.Response.status_json(409) }
+        defer edge_finish(state)
+        let .Ok(probe) = try http.ClientRequest.get("$origin/v1/status").with_bearer(admin) else {
+            return http.Response.status_json(500)
+        }
+        probe.timeout = http.ClientTimeout { total_ms: 5000 }
+        return edge_send(probe)
+    }
+    state.with { mut s =>
+        if req.route_id == EDGE_PAUSE { s.paused = true }
+        if req.route_id == EDGE_RESUME && s.paused {
+            if s.inflight != 0 { return http.Response.status_json(409) }
+            s.paused = false
+        }
+        http.Response.json(200, s)
+    }
+}
+
+priv fn edge_finish(state: std.sync.Mutex<EdgeStatus>) {
+    state.with { mut s => s.inflight -= 1 }
+}
+
+priv fn new_edge() -> std.sync.Mutex<EdgeStatus> {
+    std.sync.Mutex.new(EdgeStatus {})
+}
+
+priv fn drop_edge(move state: std.sync.Mutex<EdgeStatus>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv layer EdgeWorker(move origin: str, move control: str, move admin: str, capacity: u64):
+    http.WorkerHandler needs { http.Client, std.sys.Clock } {
+    let state: std.sync.Mutex<EdgeStatus> = new_edge()
+    defer drop_edge(move state)
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id <= EDGE_PROBE {
+            return .Reply(edge_control(state, req, origin, control, admin))
+        }
+        let request: Option<http.ClientRequest> = try edge_request(req, origin)
+        let .Some(upstream) = request else { return .Reply(http.Response.status_json(400)) }
+        if !edge_acquire(state, capacity) { return .Reply(http.Response.status_json(503)) }
+        defer edge_finish(state)
+        .Reply(edge_send(upstream))
+    }
+}
+
+priv layer EdgeRoutes(workers: u64, bulk: bool): http.Exchange needs { http.WorkerHandler, http.WorkerLane } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", EDGE_HEALTH)?
+        b.add(.Get, "/_update/status", EDGE_STATUS)?
+        b.add(.Post, "/_update/pause", EDGE_PAUSE)?
+        b.add(.Post, "/_update/resume", EDGE_RESUME)?
+        b.add_with_plan(.Post, "/_update/probe", EDGE_PROBE, .Worker {})?
+        b.add_with_plan(.Get, "/v1/*path", 6, .Worker {})?
+        b.add_with_plan(.Post, "/v1/*path", 7, .Worker {})?
+        b.add_with_plan(.Put, "/v1/*path", 8, .Worker {})?
+        b.add_with_plan(.Delete, "/v1/*path", 9, .Worker {})?
+        if bulk { gateway_bulk_route(mut b, 10)? }
+    }
+
+    fn check_head(meta: http.RequestMeta, _req: http.Request) -> http.ExchangeHeadVerdict {
+        // Keep a worker available to probe storage even when the pause queue is full.
+        if meta.route_id > EDGE_PROBE && http.WorkerLane.in_flight() >= workers - 1 {
+            return .Reply(http.Response.status_json(503))
+        }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(answer) }
+        if req.route_id == EDGE_HEALTH {
+            return .Reply(http.Response { status: 200, content_type: "application/json", headers: "", body: .Text("{\"ok\":true}") })
+        }
+        http.WorkerHandler.handle(meta, mut req, body)
+    }
+}
+
+priv fn edge_on(listener: std.os.Fd, workers: u64, bulk: bool = false) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.WorkerHandler }
+    fails { std.sys.IoError, http.RouteConflict } {
+    provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+        let .Ok(pool) = try http.WorkerPool.new(http.WorkerConfig {
+            workers, offload: http.OffloadOptions { max_in_flight: workers }, max_response_bytes: 34603008
+        }) else { return 1 }
+        defer pool.release()
+        scope {
+            let task = fork { pool.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer pool.close()
+            provide { http.WorkerLane.FromPool(pool), EdgeRoutes(workers, bulk) } {
+                http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(100) })?
+            }
+        }
+    }
+    0
+}
+
+pub fn edge(port: u16, host: str, backend: u16, control: str, admin: str) -> u8
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    if port == 0 || backend == 0 || !edge_host_valid(host) || admin.is_empty() ||
+        control.is_empty() || admin == control { return 2 }
+    let .Some(bulk) = microlytics.config.flag(std.sys.Env.var("MICROLYTICS_BULK")) else { return 2 }
+    let workers = std.num.min(32, http.WorkerPool.max_workers())
+    if workers < 2 { return 1 }
+    let listener = http.listen_on(http.ANY_ADDR, port)?
+    defer std.sys.Net.close(move listener)?
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let origin = "http://$host:$backend"
+    provide { http.DnsLookup, http.ClientFetch(config), EdgeWorker(move origin, control.clone(), admin.clone(), workers - 1) } {
+        edge_on(listener, workers, bulk)?
+    }
+}

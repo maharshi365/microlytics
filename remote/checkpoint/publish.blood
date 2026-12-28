@@ -1,0 +1,116 @@
+namespace microlytics.remote
+
+priv fn publish_block(b: Bucket, path: str, move page: Vec<u8>, key: str)
+    needs { http.Client, std.sys.Clock } fails { Remote } {
+    try {
+        let _ = request(b, path, .Some(move page), .Some("*"))?
+    } catch {
+        Remote.Stale => {
+            let existing = request(b, path, .None, .None)?
+            if existing.status != 200 || digest(existing.body) != key { fail Remote.Damaged }
+        }
+        _ => ?
+    }
+}
+
+priv fn part_binding(m: Manifest, generation: str, revision: u64, key: str) -> str {
+    let binding = PartBinding { version: 1, generation: generation.clone(), scope: m.scope,
+        sequence: m.sequence, log_sequence: m.log_sequence, recording_revision: revision,
+        index_key: key.clone(), checksum: "" }
+    binding.checksum = digest(std.json.encode(binding))
+    std.json.encode(binding)
+}
+
+priv fn publish_binding(b: Bucket, snapshot: Capture, root: str)
+    needs { http.Client, std.sys.Clock } fails { Remote } {
+    let m = snapshot.manifest
+    if m.sequence == 0 || m.sequence > 100000 { return }
+    let key = try { publish_parts(b, m.scope, m.sequence, snapshot.pages)? } catch {
+        Remote.TooLarge => return,
+        _ => ?
+    }
+    if !checkpoint_digest(key) { fail .Damaged }
+    let body = std.bytes.of_str(part_binding(m, snapshot.generation, snapshot.recording_revision, key))
+    let checksum = digest(body)
+    publish_block(b, "${root}indexes/${snapshot.generation}", move body, checksum)?
+}
+
+pub fn part_head(b: Bucket, s: microlytics.core.Scope) -> Option<PartHead>
+    needs { http.Client, std.sys.Clock } fails { Remote } {
+    if !b.parts { return .None }
+    let root = microlytics.core.prefix(s)
+    let head = request(b, "${root}latest", .None, .None)?
+    if head.status == 404 { fail .Empty }
+    let m = parse_manifest(head.body, s)?
+    let generation = digest(head.body)
+    let sidecar = request(b, "${root}indexes/$generation", .None, .None)?
+    if sidecar.status == 404 { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(sidecar.body) else { fail .Damaged }
+    let .Ok(binding) = try std.json.decode<PartBinding>(text) else { fail .Damaged }
+    // Rebuild the canonical bytes from latest to verify the scope, positions and checksum together.
+    if m.sequence == 0 || m.sequence > 100000 || !checkpoint_digest(binding.index_key) ||
+        text != part_binding(m, generation, binding.recording_revision, binding.index_key) { fail .Damaged }
+    let receipt = Checkpoint { sequence: m.sequence, log_sequence: m.log_sequence,
+        recording_revision: binding.recording_revision, bytes: m.bytes, blocks: m.blocks.len(),
+        uploaded: 0, generation }
+    .Some(PartHead { checkpoint: move receipt, index_key: binding.index_key })
+}
+
+pub fn publish(move snapshot: Capture, b: Bucket) -> Checkpoint
+    needs { http.Client, std.sys.Clock } fails { Remote } {
+    let s = snapshot.manifest.scope
+    if snapshot.marker != catalog(b, s) { fail .Config }
+    let root = microlytics.core.prefix(s)
+    let head = "${root}latest"
+    let remote = request(b, head, .None, .None)?
+    let old = Manifest { scope: s, sequence: 0, log_sequence: 0 }
+    let condition = "*"
+    if remote.status == 200 {
+        old = parse_manifest(remote.body, s)?
+        let .Some(tag) = remote.headers.get("etag") else { fail .Rejected }
+        condition = tag
+    }
+    let sequence = snapshot.manifest.sequence
+    let log_sequence = snapshot.manifest.log_sequence
+    let unchanged = remote.status == 200 && remote.body == snapshot.body
+    if remote.status == 200 && !unchanged {
+        let prior = digest(remote.body)
+        if (snapshot.pending.parent != prior && !snapshot.pending.proposed.contains(prior)) ||
+            old.sequence > sequence || old.log_sequence > log_sequence { fail .Stale }
+    } else if remote.status == 404 && !snapshot.pending.parent.is_empty() { fail .Stale }
+    if b.parts { publish_binding(b, snapshot, root)? }
+    let uploaded: u64 = 0
+    while !snapshot.pages.is_empty() {
+        let key = snapshot.manifest.blocks[snapshot.pages.len() - 1]
+        let page = snapshot.pages.pop() ?? []
+        let path = "${root}blocks/$key"
+        if old.blocks.contains(key) {
+            let retained = request(b, path, .None, .None)?
+            if retained.status == 200 {
+                if digest(retained.body) != key { fail .Damaged }
+                continue
+            }
+        }
+        publish_block(b, path, move page, key)?
+        uploaded += 1
+    }
+    if b.parts {
+        publish_block(b, "${root}manifests/${snapshot.generation}", snapshot.body.clone(), snapshot.generation)?
+    }
+    if !unchanged {
+        let _ = request(b, head, .Some(move snapshot.body), .Some(move condition))?
+    }
+    Checkpoint { sequence, log_sequence, recording_revision: snapshot.recording_revision,
+        bytes: snapshot.manifest.bytes, blocks: snapshot.manifest.blocks.len(), uploaded, generation: snapshot.generation }
+}
+
+pub fn acknowledge(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket, receipt: Checkpoint)
+    needs { std.sys.Fs } fails { kv.Error, Remote } {
+    let marker = catalog(b, s)
+    let pending = read_pending(mut db, marker)?
+    if pending.proposed.is_empty() || pending.proposed[pending.proposed.len() - 1] != receipt.generation { fail .Stale }
+    let writes = kv.WriteBatch.new()
+    writes.put(marker, receipt.generation)
+    writes.delete("${marker}pending")
+    db.write_batch(writes)?
+}

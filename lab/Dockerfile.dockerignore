@@ -4,7 +4,7 @@
 !package.lock
 !lab
 lab/*
-!lab/*.blood
+!lab/**/*.blood
 !lab/mixed.sh
 !lab/load.ts
 !lab/recovery.ts
@@ -23,13 +23,13 @@ client/*
 !lab/sql_parity.ts
 !core
 core/*
-!core/*.blood
+!core/**/*.blood
 !otlp
 otlp/*
 !otlp/*.blood
 !remote
 remote/*
-!remote/*.blood
+!remote/**/*.blood
 !server
 server/*
-!server/*.blood
+!server/**/*.blood

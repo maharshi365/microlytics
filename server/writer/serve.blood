@@ -1,0 +1,84 @@
+namespace microlytics.writer
+
+pub fn serve(path: str, scope: microlytics.core.Scope, port: u16, addr: u32, move token: str,
+    move write_token: Option<str>, config: microlytics.config.RoleConfig, configured_bucket: Option<microlytics.remote.Bucket>) -> u8
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, kv.Error, http.RouteConflict, microlytics.core.Error } {
+    let compact_ms = config.compact_ms
+    let checkpoint_ms = config.checkpoint_ms
+    let writer_only = config.role is .Writer
+    let .Some(bulk) = microlytics.config.flag(std.sys.Env.var("MICROLYTICS_BULK")) else {
+        std.sys.Stdio.eprintln("invalid MICROLYTICS_BULK (expected 0 or 1)")
+        return 2
+    }
+    let .Some(dense) = microlytics.config.flag(std.sys.Env.var("MICROLYTICS_DENSE")) else {
+        std.sys.Stdio.eprintln("invalid MICROLYTICS_DENSE (expected 0 or 1)")
+        return 2
+    }
+    if dense && !bulk {
+        std.sys.Stdio.eprintln("MICROLYTICS_DENSE requires MICROLYTICS_BULK=1")
+        return 2
+    }
+    let .Some(db_config) = microlytics.config.memtable_config(std.sys.Env.var("MICROLYTICS_MEMTABLE_MIB")) else {
+        std.sys.Stdio.eprintln("invalid MICROLYTICS_MEMTABLE_MIB (expected an integer from 16 to 256)")
+        return 2
+    }
+    let .Some(binary) = microlytics.config.flag(std.sys.Env.var("MICROLYTICS_BINARY_WRITES")) else {
+        std.sys.Stdio.eprintln("invalid MICROLYTICS_BINARY_WRITES (expected 0 or 1)")
+        return 2
+    }
+    let recordings = std.sys.Env.var("MICROLYTICS_RECORDINGS") == .Some("1")
+    // Linux worker threads must inherit the blocked signal mask.
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer std.sys.Signals.close(move signals)?
+    let store = std.sync.Mutex.new(kv.KvDb.open_with(path, db_config)?)
+    defer close(move store)?
+    let _ = store.with { mut db => microlytics.core.status(mut db, scope)? }
+    store.with { mut db => microlytics.core.binary_writes(mut db, scope, binary)? }
+    let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+    defer drop_cache(move cache)
+    let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus { enabled: checkpoint_ms != 0 })
+    defer microlytics.maintenance.drop_backup(move backup)
+    let listener = microlytics.listener.listen_with_retry(port, addr)?
+    defer std.sys.Net.close(move listener)?
+    provide { Api(store, cache, scope, move token, move write_token, recordings, backup, std.sys.Env.var("MICROLYTICS_DEPLOYMENT_ID") ?? "", writer_only, bulk, dense) } {
+        let .Some(bucket) = configured_bucket else {
+            return run(store, scope, listener, signals, compact_ms, bulk)?
+        }
+        scope {
+            let worker = fork { microlytics.maintenance.run_backup(store, scope, bucket, backup, checkpoint_ms) }
+            defer std.tasks.Task.cancel(move worker)
+            run(store, scope, listener, signals, compact_ms, bulk)?
+        }
+    }
+}
+
+priv fn run(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, listener: std.os.Fd,
+    signals: std.sys.SignalWatcher, compact_ms: u64, bulk: bool) -> u8
+    needs { http.App, std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
+    let tick_ms: Option<u64> = if compact_ms == 0 { .None } else { .Some(compact_ms) }
+    let schedule = microlytics.maintenance.Schedule.new(compact_ms, std.sys.Clock.now() / 1000000)
+    let maintenance_failed = false
+    let config = if bulk { http.Config { max_body: microlytics.contracts.BULK_BYTES } } else { http.Config {} }
+    http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms, config }) { now_ms =>
+        if !schedule.due(now_ms) { return .Continue }
+        let _ = try {
+            store.try_with { mut db => microlytics.core.compact(mut db, scope, 1)? }
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("microlytics: periodic local compaction failed; stopping server")
+                maintenance_failed = true
+                return .Stop
+            }
+        }
+        .Continue
+    }?
+    if maintenance_failed { 1 } else { 0 }
+}
+
+priv fn drop_cache(move cache: std.sync.Mutex<microlytics.core.ReadView>) {
+    let _ = std.sync.Mutex.into_inner(move cache)
+}
+
+priv fn close(move store: std.sync.Mutex<kv.KvDb>) needs { std.sys.Fs } fails { kv.Error } {
+    kv.KvDb.close(std.sync.Mutex.into_inner(move store))?
+}

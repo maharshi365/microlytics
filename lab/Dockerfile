@@ -11,17 +11,17 @@ COPY otlp/package.blood ./otlp/
 COPY remote/package.blood ./remote/
 COPY lab/package.blood ./lab/
 RUN blood pkg fetch
-COPY lab/*.blood ./lab/
-COPY core/*.blood ./core/
+COPY lab/ ./lab/
+COPY core/ ./core/
 COPY otlp/*.blood ./otlp/
-COPY remote/*.blood ./remote/
-COPY server/*.blood ./server/
+COPY remote/ ./remote/
+COPY server/ ./server/
 RUN blood --frozen check && blood --frozen test && blood --frozen build microlytics.lab.main -o /usr/local/bin/lab \
-    && blood --frozen build microlytics.archive.main -o /usr/local/bin/archive \
+    && blood --frozen build microlytics.lab.archive.main -o /usr/local/bin/archive \
     && blood --frozen build microlytics.main -o /usr/local/bin/microlytics \
-    && blood --frozen build microlytics.sender.main -o /usr/local/bin/sender \
-    && blood --frozen build microlytics.actors.main -o /usr/local/bin/actors \
-    && blood --frozen build microlytics.log_parity.main -o /usr/local/bin/log-parity
+    && blood --frozen build microlytics.lab.sender.main -o /usr/local/bin/sender \
+    && blood --frozen build microlytics.lab.actors.main -o /usr/local/bin/actors \
+    && blood --frozen build microlytics.lab.log_parity.main -o /usr/local/bin/log-parity
 
 FROM debian:trixie-slim AS server
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \

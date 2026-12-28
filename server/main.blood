@@ -45,8 +45,12 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
     }
     let is_gateway = args.len() == 4 && args[0] == "gateway"
     let is_edge = args.len() == 4 && args[0] == "edge"
-    if !is_gateway && !is_edge && (args.len() != 5 || args[0] != "serve") {
+    let is_reader = args.len() == 4 && args[0] == "reader"
+    let is_local = args.len() == 5 && (args[0] == "serve" || args[0] == "writer")
+    if !is_gateway && !is_edge && !is_reader && !is_local {
         std.sys.Stdio.eprintln("usage: microlytics serve DATA_DIR PROJECT ENVIRONMENT PORT (set MICROLYTICS_TOKEN)")
+        std.sys.Stdio.eprintln("       microlytics writer DATA_DIR PROJECT ENVIRONMENT PORT")
+        std.sys.Stdio.eprintln("       microlytics reader PROJECT ENVIRONMENT PORT")
         std.sys.Stdio.eprintln("       microlytics gateway PORT INITIAL_PORT ALTERNATE_PORT (set MICROLYTICS_TOKEN and MICROLYTICS_UPDATE_TOKEN)")
         std.sys.Stdio.eprintln("       microlytics edge PORT HOST BACKEND_PORT (set MICROLYTICS_TOKEN and MICROLYTICS_UPDATE_TOKEN)")
         std.sys.Stdio.eprintln("       microlytics compact|checkpoint|restore DATA_DIR PROJECT ENVIRONMENT")
@@ -68,309 +72,53 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
         let port = std.num.parse_u64(args[1]) ?? 0
         let initial = if is_gateway { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
         let backend = std.num.parse_u64(args[3]) ?? 0
-        if is_gateway && !gateway_ports(port, initial, backend) {
+        if is_gateway && !microlytics.config.gateway_ports(port, initial, backend) {
             std.sys.Stdio.eprintln("gateway requires three distinct ports from 1 to 65535")
             return 2
         }
-        if is_edge && !edge_ports(port, backend) {
+        if is_edge && !microlytics.config.edge_ports(port, backend) {
             std.sys.Stdio.eprintln("edge requires ports from 1 to 65535")
             return 2
         }
         let control = std.sys.Env.var("MICROLYTICS_UPDATE_TOKEN").unwrap_or("")
-        if !update_token_valid(control, token, write_token) {
+        if !microlytics.config.update_token_valid(control, token, write_token) {
             std.sys.Stdio.eprintln("MICROLYTICS_UPDATE_TOKEN must differ from admin and writer tokens and contain at least 24 bytes without surrounding whitespace")
             return 2
         }
         provide { std.tasks.PoolTasks } {
-            if is_edge { return edge(port.to_u16(), args[2], backend.to_u16(), control, token)? }
-            return gateway(port.to_u16(), initial.to_u16(), backend.to_u16(), control)?
+            if is_edge { return microlytics.proxy.edge(port.to_u16(), args[2], backend.to_u16(), control, token)? }
+            return microlytics.proxy.gateway(port.to_u16(), initial.to_u16(), backend.to_u16(), control)?
         }
     }
-    let project = std.num.parse_u64(args[2]) ?? 0
-    let environment = std.num.parse_u64(args[3]) ?? std.u64.MAX
-    let port = std.num.parse_u64(args[4]) ?? 0
+    let path = if is_reader { "-" } else { args[1].clone() }
+    let start = args.len() - 3
+    let project = std.num.parse_u64(args[start]) ?? 0
+    let environment = std.num.parse_u64(args[start + 1]) ?? std.u64.MAX
+    let port = std.num.parse_u64(args[start + 2]) ?? 0
     if project == 0 || environment == std.u64.MAX || port == 0 || port > 65535 {
         std.sys.Stdio.eprintln("invalid scope or port")
         return 2
     }
-    let .Some(addr) = serve_bind(std.sys.Env.var("MICROLYTICS_BIND")) else {
+    let .Some(addr) = microlytics.listener.serve_bind(std.sys.Env.var("MICROLYTICS_BIND")) else {
         std.sys.Stdio.eprintln("invalid MICROLYTICS_BIND (expected 127.0.0.1 or 0.0.0.0)")
         return 2
     }
-    let .Some(config) = role_config(args[1], write_token) else { return 2 }
+    let .Some(config) = microlytics.config.role_config(path, write_token, args[0]) else { return 2 }
     let scope = microlytics.core.Scope { project, environment }
-    let compact_ms = config.compact_ms
-    let checkpoint_ms = config.checkpoint_ms
-    let writer_only = config.role is .Writer
-    let .Some(bulk) = bulk_enabled(std.sys.Env.var("MICROLYTICS_BULK")) else {
-        std.sys.Stdio.eprintln("invalid MICROLYTICS_BULK (expected 0 or 1)")
-        return 2
-    }
-    let .Some(dense) = bulk_enabled(std.sys.Env.var("MICROLYTICS_DENSE")) else {
-        std.sys.Stdio.eprintln("invalid MICROLYTICS_DENSE (expected 0 or 1)")
-        return 2
-    }
-    if dense && !bulk {
-        std.sys.Stdio.eprintln("MICROLYTICS_DENSE requires MICROLYTICS_BULK=1")
-        return 2
-    }
-    let configured_bucket: Option<microlytics.remote.Bucket> = if checkpoint_ms != 0 || config.role is .Reader {
+    let configured_bucket: Option<microlytics.remote.Bucket> = if config.checkpoint_ms != 0 || config.role is .Reader {
         let .Ok(bucket) = try microlytics.remote.bucket_config() else {
             std.sys.Stdio.eprintln("reading or publishing checkpoints requires valid S3 bucket configuration")
             return 2
         }
-        if config.role is .Reader { return serve_reader(scope, port.to_u16(), addr, token, bucket)? }
+        if config.role is .Reader { return microlytics.reader.serve(scope, port.to_u16(), addr, token, bucket)? }
         .Some(move bucket)
     } else { .None }
-    let .Some(db_config) = memtable_config(std.sys.Env.var("MICROLYTICS_MEMTABLE_MIB")) else {
-        std.sys.Stdio.eprintln("invalid MICROLYTICS_MEMTABLE_MIB (expected an integer from 16 to 256)")
-        return 2
+    provide { std.tasks.PoolTasks } {
+        microlytics.writer.serve(path, scope, port.to_u16(), addr, move token, move write_token, config, configured_bucket)?
     }
-    let .Some(binary) = bulk_enabled(std.sys.Env.var("MICROLYTICS_BINARY_WRITES")) else {
-        std.sys.Stdio.eprintln("invalid MICROLYTICS_BINARY_WRITES (expected 0 or 1)")
-        return 2
-    }
-    let recordings = std.sys.Env.var("MICROLYTICS_RECORDINGS") == .Some("1")
-    // Linux worker threads must inherit the blocked signal mask.
-    let signals = std.sys.Signals.open([.Term, .Int])?
-    defer std.sys.Signals.close(move signals)?
-    let store = std.sync.Mutex.new(kv.KvDb.open_with(args[1], db_config)?)
-    defer close(move store)?
-    let _ = store.with { mut db => microlytics.core.status(mut db, scope)? }
-    store.with { mut db => microlytics.core.binary_writes(mut db, scope, binary)? }
-    let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
-    defer drop_cache(move cache)
-    let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus { enabled: checkpoint_ms != 0 })
-    defer microlytics.maintenance.drop_backup(move backup)
-    let listener = listen_with_retry(port.to_u16(), addr)?
-    defer std.sys.Net.close(move listener)?
-    provide { microlytics.api.Api(store, cache, scope, move token, move write_token, recordings, backup, std.sys.Env.var("MICROLYTICS_DEPLOYMENT_ID") ?? "", writer_only, bulk, dense) } {
-        let .Some(bucket) = configured_bucket else {
-            return serve(store, scope, listener, signals, compact_ms, bulk)?
-        }
-        provide { std.tasks.PoolTasks } {
-            scope {
-                let worker = fork { microlytics.maintenance.run_backup(store, scope, bucket, backup, checkpoint_ms) }
-                defer std.tasks.Task.cancel(move worker)
-                serve(store, scope, listener, signals, compact_ms, bulk)?
-            }
-        }
-    }
-}
-
-@derive(Copy)
-priv enum ServeRole { Combined, Writer, Reader }
-
-@derive(Copy)
-priv struct RoleConfig {
-    priv role: ServeRole
-    priv compact_ms: u64
-    priv checkpoint_ms: u64
-}
-
-priv fn role_config(path: str, write_token: Option<str>) -> Option<RoleConfig> needs { std.sys.Env, std.sys.Stdio } {
-    let role: ServeRole = match std.sys.Env.var("MICROLYTICS_ROLE").unwrap_or("combined") {
-        "combined" => .Combined,
-        "writer" => .Writer,
-        "reader" => .Reader,
-        _ => {
-            std.sys.Stdio.eprintln("invalid MICROLYTICS_ROLE (expected combined, writer or reader)")
-            return .None
-        }
-    }
-    let compact = std.sys.Env.var("MICROLYTICS_COMPACT_MS")
-    let checkpoint = std.sys.Env.var("MICROLYTICS_CHECKPOINT_MS")
-    let configured_ms: Option<u64> = if role is .Reader && compact.is_none() {
-        .Some(0)
-    } else { try microlytics.maintenance.interval(compact) }
-    let .Some(compact_ms) = configured_ms else {
-        std.sys.Stdio.eprintln("invalid MICROLYTICS_COMPACT_MS (expected milliseconds; 0 disables)")
-        return .None
-    }
-    let interval: Option<u64> = if role is .Writer && checkpoint.is_none() {
-        .Some(60000)
-    } else { try microlytics.maintenance.checkpoint_interval(checkpoint) }
-    let .Some(checkpoint_ms) = interval else {
-        std.sys.Stdio.eprintln("invalid MICROLYTICS_CHECKPOINT_MS (expected milliseconds; 0 disables)")
-        return .None
-    }
-    if role is .Writer && checkpoint_ms == 0 {
-        std.sys.Stdio.eprintln("writer requires MICROLYTICS_CHECKPOINT_MS greater than zero")
-        return .None
-    }
-    if role is .Reader && (path != "-" || write_token.is_some() || compact_ms != 0 || checkpoint_ms != 0) {
-        std.sys.Stdio.eprintln("reader requires DATA_DIR '-', no MICROLYTICS_WRITE_TOKEN and disabled compaction and checkpoint intervals")
-        return .None
-    }
-    .Some(RoleConfig { role, compact_ms, checkpoint_ms })
-}
-
-test "serve defaults to combined and rejects unknown roles" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
-        let .Some(config) = role_config("data", .None) else { assert false; return }
-        assert config.role is .Combined
-        assert config.compact_ms == 1000 && config.checkpoint_ms == 0
-        std.sys.Env.Test.set("MICROLYTICS_ROLE", "combined")
-        assert role_config("data", .None).is_some()
-        std.sys.Env.Test.set("MICROLYTICS_ROLE", "unknown")
-        assert role_config("data", .None).is_none()
-    }
-}
-
-test "writer defaults to minute checkpoints and cannot disable them" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
-        std.sys.Env.Test.set("MICROLYTICS_ROLE", "writer")
-        let .Some(config) = role_config("data", .None) else { assert false; return }
-        assert config.role is .Writer
-        assert config.checkpoint_ms == 60000
-        std.sys.Env.Test.set("MICROLYTICS_CHECKPOINT_MS", "2500")
-        let .Some(custom) = role_config("data", .None) else { assert false; return }
-        assert custom.checkpoint_ms == 2500
-        std.sys.Env.Test.set("MICROLYTICS_CHECKPOINT_MS", "0")
-        assert role_config("data", .None).is_none()
-    }
-}
-
-test "reader requires ephemeral storage, one token and no local maintenance" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
-        std.sys.Env.Test.set("MICROLYTICS_ROLE", "reader")
-        let .Some(config) = role_config("-", .None) else { assert false; return }
-        assert config.role is .Reader
-        assert config.compact_ms == 0 && config.checkpoint_ms == 0
-        assert role_config("data", .None).is_none()
-        assert role_config("-", .Some("bbbbbbbbbbbbbbbbbbbbbbbb")).is_none()
-        std.sys.Env.Test.set("MICROLYTICS_COMPACT_MS", "1")
-        assert role_config("-", .None).is_none()
-        std.sys.Env.Test.set("MICROLYTICS_COMPACT_MS", "0")
-        std.sys.Env.Test.set("MICROLYTICS_CHECKPOINT_MS", "1")
-        assert role_config("-", .None).is_none()
-        std.sys.Env.Test.set("MICROLYTICS_CHECKPOINT_MS", "0")
-        assert role_config("-", .None).is_some()
-    }
-}
-
-priv fn edge_ports(port: u64, backend: u64) -> bool {
-    port > 0 && port <= 65535 && backend > 0 && backend <= 65535
-}
-
-test "edge accepts equal ports on separate hosts and rejects invalid ports" {
-    assert edge_ports(8080, 8080)
-    assert edge_ports(1, 65535)
-    assert edge_ports(65535, 1)
-    assert !edge_ports(0, 8080)
-    assert !edge_ports(65536, 8080)
-    assert !edge_ports(8080, 0)
-    assert !edge_ports(8080, 65536)
-}
-
-priv fn gateway_ports(port: u64, initial: u64, alternate: u64) -> bool {
-    port > 0 && port <= 65535 && initial > 0 && initial <= 65535 && alternate > 0 && alternate <= 65535 &&
-        port != initial && port != alternate && initial != alternate
-}
-
-priv fn update_token_valid(control: str, admin: str, writer: Option<str>) -> bool {
-    if writer is .Some(value) {
-        if value == control { return false }
-    }
-    control.len() >= 24 && control.trim() == control && control != admin
-}
-
-test "gateway requires three distinct nonzero ports within u16 range" {
-    assert gateway_ports(18080, 18081, 18082)
-    assert gateway_ports(1, 2, 65535)
-    assert !gateway_ports(0, 2, 3)
-    assert !gateway_ports(1, 65536, 3)
-    assert !gateway_ports(1, 2, 65536)
-    assert !gateway_ports(1, 1, 3)
-    assert !gateway_ports(1, 2, 1)
-    assert !gateway_ports(1, 2, 2)
-}
-
-test "gateway control token is independent of admin and optional writer" {
-    let admin = "aaaaaaaaaaaaaaaaaaaaaaaa"
-    let writer = "bbbbbbbbbbbbbbbbbbbbbbbb"
-    let control = "cccccccccccccccccccccccc"
-    assert update_token_valid(control, admin, .None)
-    assert update_token_valid(control, admin, .Some(writer.clone()))
-    assert !update_token_valid("", admin, .None)
-    assert !update_token_valid(control[0..23], admin, .None)
-    assert !update_token_valid("$control ", admin, .None)
-    assert !update_token_valid(admin, admin, .None)
-    assert !update_token_valid(writer, admin, .Some(writer.clone()))
-}
-
-priv fn memtable_config(value: Option<str>) -> Option<kv.Config> {
-    let .Some(text) = value else { return .Some(kv.Config {}) }
-    let mib = std.num.parse_u64(text) ?? 0
-    if mib < 16 || mib > 256 { return .None }
-    .Some(kv.Config { memtable_bytes: mib * 1024 * 1024 })
-}
-
-test "memtable uses the KV default when unset and converts inclusive MiB limits to bytes" {
-    let defaults = kv.Config {}
-    let .Some(unset) = memtable_config(.None) else { assert false; return }
-    let .Some(low) = memtable_config(.Some("16")) else { assert false; return }
-    let .Some(high) = memtable_config(.Some("256")) else { assert false; return }
-    assert unset.memtable_bytes == defaults.memtable_bytes
-    assert low.memtable_bytes == 16777216
-    assert high.memtable_bytes == 268435456
-}
-
-test "memtable rejects malformed, overflowing and out-of-range MiB values" {
-    for text in ["", "abc", "-16", "16.5", "64MiB", "0", "15", "257", "18446744073709551632"] {
-        assert memtable_config(.Some(text.clone())).is_none()
-    }
-}
-
-priv fn bulk_enabled(value: Option<str>) -> Option<bool> {
-    let .Some(text) = value else { return .Some(false) }
-    match text {
-        "0" => .Some(false)
-        "1" => .Some(true)
-        _ => .None
-    }
-}
-
-test "bulk events require explicit opt-in with 1" {
-    assert bulk_enabled(.None) == .Some(false)
-    assert bulk_enabled(.Some("0")) == .Some(false)
-    assert bulk_enabled(.Some("1")) == .Some(true)
-    assert bulk_enabled(.Some("2")).is_none()
-    assert bulk_enabled(.Some("invalid")).is_none()
-}
-
-priv fn serve(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, listener: std.os.Fd,
-    signals: std.sys.SignalWatcher, compact_ms: u64, bulk: bool) -> u8
-    needs { http.App, std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
-    let tick_ms: Option<u64> = if compact_ms == 0 { .None } else { .Some(compact_ms) }
-    let schedule = microlytics.maintenance.Schedule.new(compact_ms, std.sys.Clock.now() / 1000000)
-    let maintenance_failed = false
-    let config = if bulk { http.Config { max_body: microlytics.api.BULK_BYTES } } else { http.Config {} }
-    http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms, config }) { now_ms =>
-        if !schedule.due(now_ms) { return .Continue }
-        let _ = try {
-            store.try_with { mut db => microlytics.core.compact(mut db, scope, 1)? }
-        } catch {
-            _ => {
-                std.sys.Stdio.eprintln("microlytics: periodic local compaction failed; stopping server")
-                maintenance_failed = true
-                return .Stop
-            }
-        }
-        .Continue
-    }?
-    if maintenance_failed { 1 } else { 0 }
 }
 
 priv fn problem(message: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(message)
     1
-}
-
-priv fn drop_cache(move cache: std.sync.Mutex<microlytics.core.ReadView>) {
-    let _ = std.sync.Mutex.into_inner(move cache)
-}
-
-priv fn close(move store: std.sync.Mutex<kv.KvDb>) needs { std.sys.Fs } fails { kv.Error } {
-    kv.KvDb.close(std.sync.Mutex.into_inner(move store))?
 }

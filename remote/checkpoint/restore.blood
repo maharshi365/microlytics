@@ -1,0 +1,69 @@
+namespace microlytics.remote
+
+@derive(Copy, Eq)
+priv enum Materialization { Full, Analytics }
+
+priv fn analytics_key(suffix: [u8]) -> bool {
+    if suffix.len() >= 2 && suffix[1] == '/' {
+        let family = suffix[0]
+        return family == 'c' || family == 'p' || family == 'z' || family == 'l'
+    }
+    same(suffix, "sequence") || same(suffix, "sealed") || same(suffix, "recording_revision")
+}
+
+priv fn unpack(mut writes: kv.WriteBatch, data: [u8], root: str, mut counters: CheckpointCounters,
+    mode: Materialization) fails { Remote } {
+    let at: u64 = 0
+    while at < data.len() {
+        if data.len() - at < 8 { fail .Damaged }
+        let k = std.bytes.load_u32_le(data, at).to_u64()
+        let v = std.bytes.load_u32_le(data, at + 4).to_u64()
+        at += 8
+        if k <= root.len() || k > 65535 || k + v > data.len() - at { fail .Damaged }
+        let key = data[at..at + k]
+        if !same(key[0..root.len()], root) { fail .Damaged }
+        let value = data[at + k..at + k + v]
+        let suffix = key[root.len()..k]
+        if !observe_counter(mut counters, suffix, value) { fail .Damaged }
+        if mode == .Full || analytics_key(suffix) { writes.put(key, value) }
+        at += k + v
+    }
+}
+
+pub fn restore(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Checkpoint
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Remote, kv.Error } {
+    let root = microlytics.core.prefix(s)
+    let existing = db.scan_prefix_each_while(root) { _k, _v => false }?
+    if existing.rows != 0 { fail .Occupied }
+    let head = request(b, "${root}latest", .None, .None)?
+    if head.status == 404 { fail .Empty }
+    let manifest = parse_manifest(head.body, s)?
+    let generation = digest(head.body)
+    let writes = kv.WriteBatch.new()
+    let receipt = download(mut writes, b, manifest, generation, .Full)?
+    writes.put(catalog(b, s), generation)
+    writes.delete("${catalog(b, s)}pending")
+    db.write_batch(writes)?
+    move receipt
+}
+
+priv fn download(mut writes: kv.WriteBatch, b: Bucket, manifest: Manifest, generation: str,
+    mode: Materialization) -> Checkpoint
+    needs { http.Client, std.sys.Clock } fails { Remote } {
+    let root = microlytics.core.prefix(manifest.scope)
+    let bytes: u64 = 0
+    let counters = CheckpointCounters {}
+    for key in manifest.blocks {
+        let page = request(b, "${root}blocks/$key", .None, .None)?
+        bytes += page.body.len()
+        if page.status != 200 || page.body.is_empty() || page.body.len() > microlytics.core.MAX_OBJECT_BYTES ||
+            bytes > manifest.bytes || digest(page.body) != key { fail .Damaged }
+        unpack(mut writes, page.body, root, mut counters, mode)?
+    }
+    if missing_counter(counters) || counters.sequence != manifest.sequence ||
+        counters.log_sequence != manifest.log_sequence || bytes != manifest.bytes { fail .Damaged }
+    let latest = request(b, "${root}latest", .None, .None)?
+    if latest.status != 200 || digest(latest.body) != generation { fail .Stale }
+    Checkpoint { sequence: manifest.sequence, log_sequence: manifest.log_sequence,
+        recording_revision: counters.recording_revision, bytes, blocks: manifest.blocks.len(), uploaded: 0, generation: generation.clone() }
+}

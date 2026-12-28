@@ -1,0 +1,92 @@
+namespace microlytics.remote
+
+// Keep the manifest small enough for one conditional PUT. Limit the first
+// restore implementation to one bounded, atomic KV transaction.
+pub const MAX_CHECKPOINT: u64 = 134217728
+
+priv fn same(a: [u8], b: [u8]) -> bool { a == b }
+
+@derive(std.Json)
+priv struct Manifest {
+    version: u64 = 1
+    scope: microlytics.core.Scope
+    sequence: u64
+    log_sequence: u64
+    bytes: u64 = 0
+    blocks: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Checkpoint {
+    pub sequence: u64
+    pub log_sequence: u64
+    pub recording_revision: u64 = 0
+    pub bytes: u64
+    pub blocks: u64
+    pub uploaded: u64
+    pub generation: str
+}
+
+pub struct PartHead {
+    pub checkpoint: Checkpoint
+    pub index_key: str
+}
+
+@derive(std.Json)
+priv struct PartBinding {
+    version: u64
+    generation: str
+    scope: microlytics.core.Scope
+    sequence: u64
+    log_sequence: u64
+    recording_revision: u64
+    index_key: str
+    checksum: str
+}
+
+@derive(std.Json)
+priv struct Pending {
+    parent: str
+    proposed: Vec<str> = []
+}
+
+pub struct Capture {
+    priv marker: str
+    priv pending: Pending
+    priv manifest: Manifest
+    priv recording_revision: u64
+    priv pages: Vec<Vec<u8>>
+    priv body: Vec<u8>
+    priv generation: str
+}
+
+priv fn catalog(b: Bucket, s: microlytics.core.Scope) -> str {
+    "checkpoints/${b.host}/${b.bucket}/${microlytics.core.prefix(s)}"
+}
+
+priv fn checkpoint_digest(key: str) -> bool {
+    if key.len() != 64 { return false }
+    for c in key.chars() {
+        if !(c >= 'a' && c <= 'f') && !(c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+priv fn parse_manifest(data: [u8], scope: microlytics.core.Scope) -> Manifest fails { Remote } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .Damaged }
+    let .Ok(m) = try std.json.decode<Manifest>(text) else { fail .Damaged }
+    if m.version != 1 || m.scope != scope || m.bytes > MAX_CHECKPOINT || m.blocks.is_empty() ||
+        m.blocks.len() > 1024 || (m.sequence == 0 && m.log_sequence == 0) { fail .Damaged }
+    for key in m.blocks {
+        if !checkpoint_digest(key) { fail .Damaged }
+    }
+    move m
+}
+
+pub fn checkpoint(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Checkpoint
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Remote, kv.Error, microlytics.core.Error } {
+    let snapshot = capture(mut db, s, b)?
+    let receipt = publish(move snapshot, b)?
+    acknowledge(mut db, s, b, receipt)?
+    move receipt
+}

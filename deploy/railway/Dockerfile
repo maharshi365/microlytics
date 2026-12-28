@@ -11,11 +11,11 @@ COPY otlp/package.blood ./otlp/
 COPY remote/package.blood ./remote/
 COPY lab/package.blood ./lab/
 RUN blood pkg fetch
-COPY lab/*.blood ./lab/
-COPY core/*.blood ./core/
+COPY lab/ ./lab/
+COPY core/ ./core/
 COPY otlp/*.blood ./otlp/
-COPY remote/*.blood ./remote/
-COPY server/*.blood ./server/
+COPY remote/ ./remote/
+COPY server/ ./server/
 RUN blood --frozen build microlytics.main -o /usr/local/bin/microlytics
 
 FROM --platform=linux/amd64 debian:trixie-slim

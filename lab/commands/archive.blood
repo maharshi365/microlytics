@@ -1,0 +1,127 @@
+namespace microlytics.lab.archive
+
+// Dedicated, disposable RustFS scope. No user-provided endpoint or secrets.
+priv fn exercise(root: str, scope: microlytics.core.Scope, bucket: microlytics.remote.Bucket, seed: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client }
+    fails { kv.Error, microlytics.core.Error, microlytics.remote.Remote, std.sys.IoError } {
+    let primary = kv.KvDb.open("$root/primary")?
+    defer kv.KvDb.close(move primary)?
+    let stale = kv.KvDb.open("$root/stale")?
+    defer kv.KvDb.close(move stale)?
+    let recovered = kv.KvDb.open("$root/recovered")?
+    defer kv.KvDb.close(move recovered)?
+    let actor = 1 + seed % 1000000
+    let logs = microlytics.core.LogBatch { logs: [
+        microlytics.core.LogRecord { occurred_ms: 7, service: "checkout", severity: 9, body: .Str("order $seed paid") },
+    ] }
+    microlytics.core.ingest_logs(mut primary, scope, logs, .Some("archive"), 10)?
+    let logs_only = microlytics.remote.checkpoint(mut primary, scope, bucket)?
+    if logs_only.sequence != 0 || logs_only.log_sequence != 1 || logs_only.recording_revision != 0 {
+        fail std.sys.io(.Invalid, "log-only checkpoint")
+    }
+    let log_query = microlytics.core.LogQuery { start_ms: 0, end_ms: 100 }
+    {
+        let early = kv.KvDb.open("$root/logs")?
+        defer kv.KvDb.close(move early)?
+        let revived = microlytics.remote.restore(mut early, scope, bucket)?
+        let sample = microlytics.core.query_logs(mut early, scope, log_query)?
+        if revived.sequence != 0 || revived.log_sequence != 1 || revived.recording_revision != 0 ||
+            sample.matched != 1 || sample.logs.len() != 1 || sample.logs[0].body != logs.logs[0].body {
+            fail std.sys.io(.Invalid, "log-only restore")
+        }
+    }
+    let refunds: u64 = 0
+    for i in 0..67 {
+        let events: Vec<microlytics.core.Event> = []
+        for j in 0..500 {
+            let id = 500 * i + j + 1
+            let name = if (seed ^ id) % 5 == 0 { "refund" } else { "purchase" }
+            if name == "refund" { refunds += 1 }
+            events.push(microlytics.core.Event { id, session: 1, actor, occurred_ms: id, name })
+        }
+        microlytics.core.ingest(mut primary, scope, microlytics.core.Batch { events: move events }, i)?
+    }
+    let replay = microlytics.lab.fixtures.snapshot_bytes(seed, 1, 262144)
+    microlytics.core.append_chunk(mut primary, scope, 1, 0, replay)?
+    let start = std.perf.now_ns()
+    let sealed = microlytics.core.compact(mut primary, scope, 1)?
+    let publication = std.perf.now_ns()
+    let first = microlytics.remote.checkpoint(mut primary, scope, bucket)?
+    let end = std.perf.now_ns()
+    let retry = microlytics.remote.checkpoint(mut primary, scope, bucket)?
+    if sealed.through != 64 || first.sequence != 67 || first.log_sequence != 1 ||
+        first.recording_revision != 1 || retry.recording_revision != first.recording_revision ||
+        first.uploaded == 0 || retry.uploaded != 0 || retry.generation != first.generation {
+        fail std.sys.io(.Invalid, "checkpoint retry")
+    }
+    let before_erase = microlytics.remote.restore(mut stale, scope, bucket)?
+    if before_erase.recording_revision != first.recording_revision ||
+        microlytics.core.chunk(mut stale, scope, 1, 0)? != replay {
+        fail std.sys.io(.Invalid, "recording did not survive restore")
+    }
+    microlytics.core.erase_recording(mut primary, scope, 1)?
+    let erased = microlytics.remote.checkpoint(mut primary, scope, bucket)?
+    if erased.sequence != first.sequence || erased.log_sequence != first.log_sequence ||
+        erased.recording_revision != 2 || erased.generation == first.generation || erased.uploaded != 2 {
+        fail std.sys.io(.Invalid, "recording-only checkpoint")
+    }
+    let blocked = try {
+        microlytics.remote.checkpoint(mut stale, scope, bucket)?
+        false
+    } catch { microlytics.remote.Remote.Stale => true, _ => ? }
+    if !blocked { fail std.sys.io(.Invalid, "stale publisher resurrected a recording") }
+    let restore_start = std.perf.now_ns()
+    let restored = microlytics.remote.restore(mut recovered, scope, bucket)?
+    let restore_ns = std.perf.now_ns() - restore_start
+    if restored.recording_revision != erased.recording_revision ||
+        microlytics.core.recording_revision(mut recovered, scope)? != restored.recording_revision {
+        fail std.sys.io(.Invalid, "restored recording revision mismatch")
+    }
+    let repeated = microlytics.core.ingest_logs(mut recovered, scope, logs, .Some("archive"), 20)?
+    let result = microlytics.core.query_logs(mut recovered, scope, log_query)?
+    if restored.log_sequence != 1 || repeated.sequence != 1 || result.matched != 1 ||
+        result.logs.len() != 1 || result.logs[0].body != logs.logs[0].body {
+        fail std.sys.io(.Invalid, "restored log or idempotency key mismatch")
+    }
+    let state = microlytics.core.session(mut recovered, scope, 1)?
+    if !state.erased || state.chunks != 0 || state.events != 33500 || state.actor != actor ||
+        restored.generation != erased.generation {
+        fail std.sys.io(.Invalid, "session state mismatch")
+    }
+    let cuts: Vec<u64> = [0, 1, 63, 64, 65, 67]
+    for cut in cuts {
+        let q = microlytics.core.Query { start_ms: 0, end_ms: 40000, at_sequence: .Some(cut) }
+        let answer = microlytics.core.query(mut recovered, scope, q)?
+        if answer.events != 500 * cut { fail std.sys.io(.Invalid, "incorrect restored cut") }
+    }
+    let refund_query = microlytics.core.Query { start_ms: 0, end_ms: 40000, actor: .Some(actor), name: .Some("refund") }
+    if microlytics.core.query(mut recovered, scope, refund_query)?.events != refunds {
+        fail std.sys.io(.Invalid, "restored refund count mismatch")
+    }
+    let protected = try {
+        microlytics.remote.restore(mut recovered, scope, bucket)?
+        false
+    } catch { microlytics.remote.Remote.Occupied => true, _ => ? }
+    if !protected { fail std.sys.io(.Invalid, "restore overwrote existing data") }
+    std.sys.Stdio.write_out("{\"generator\":\"archive_v2\",\"seed\":$seed,\"project\":${scope.project},\"compact_ns\":${publication - start},\"checkpoint_ns\":${end - publication},\"restore_ns\":$restore_ns,\"initial\":${std.json.encode(first)},\"after_delete\":${std.json.encode(erased)}}\n")?
+}
+
+pub fn main() needs { std.sys.Host }
+    fails { std.sys.IoError, kv.Error, microlytics.core.Error, microlytics.remote.Remote } {
+    let args = std.os.args()
+    if args.len() > 1 { fail std.sys.io(.Invalid, "archive [SEED]") }
+    let seed: u64 = 42
+    if args.len() == 1 {
+        let parsed: Option<u64> = try std.num.parse_u64(args[0])
+        let .Some(value) = parsed else { fail std.sys.io(.Invalid, "invalid seed") }
+        seed = value
+    }
+    let dir = std.r#test.TempDir.with_prefix("archive")?
+    defer std.r#test.TempDir.close(move dir)?
+    let scope = microlytics.core.Scope { project: std.sys.Clock.wall().ns.to_u64(), environment: 1 }
+    let bucket = microlytics.remote.bucket_config()?
+    if !bucket.lab { fail microlytics.remote.Remote.Config }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        exercise(dir.path(), scope, bucket, seed)?
+    }
+}

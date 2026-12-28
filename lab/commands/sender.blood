@@ -1,0 +1,207 @@
+namespace microlytics.lab.sender
+
+priv struct Journey {
+    seed: u64
+    id: u64
+    start: u64
+    events: microlytics.core.Batch
+    otlp: str
+    native: microlytics.core.LogRecord
+    chunks: Vec<str>
+    fingerprint: u64 = 0
+}
+
+priv fn native_payload(j: Journey) -> str {
+    std.json.encode(microlytics.core.LogBatch { logs: [j.native.clone()] })
+}
+
+priv fn fingerprint(j: Journey) -> u64 {
+    let h = std.hash.xxh64(std.json.encode(j.events), 0)
+    h = std.hash.xxh64(j.otlp, h)
+    h = std.hash.xxh64(native_payload(j), h)
+    for chunk in j.chunks { h = std.hash.xxh64(chunk, h) }
+    h
+}
+
+priv fn journey(seed: u64, index: u64) -> Journey fails { std.json.Bad } {
+    let hash = std.hash.xxh64("$index", seed)
+    let id = 1 + hash % 1000000000000000
+    let start = 1767225600000 + hash % 86400000
+    let sku = "KIT-${100 + hash % 97}"
+    let price = 1900 + hash % 8 * 500
+    let mobile = hash % 2 == 0
+    let purchased = hash % 3 != 0
+    let outcome = if purchased { "order_confirmed" } else { "checkout_failed" }
+    let names = ["product_viewed", "cart_added", "checkout_started", outcome.clone()]
+    let events: Vec<microlytics.core.Event> = []
+    for i in 0..names.len() {
+        let client_ms = 1704067200000 + std.hash.xxh64("client/$index/$i", seed) % 86400000
+        let properties: std.json.Value = std.json.decode(
+            "{\"product\":{\"sku\":\"$sku\",\"price_cents\":$price,\"currency\":\"USD\"},\"mobile\":$mobile,\"step\":$i,\"channel\":\"search\",\"received_ms\":$client_ms}")?
+        events.push(microlytics.core.Event { id: id * 4 + i, actor: id, session: id,
+            occurred_ms: start + i * 3000, name: names[i].clone(), properties: move properties })
+    }
+    let span = "${1000000000000000 + id}"
+    let trace = "a100000000000001$span"
+    let otlp = catalog_log(id, start, trace, span, sku, 15 + hash % 180)
+    let duration = if purchased { 45 + hash % 360 } else { 2000 + hash % 250 }
+    let status: u64 = if purchased { 201 } else { 504 }
+    let attributes: std.json.Value = std.json.decode(
+        "{\"http.request.method\":\"POST\",\"http.response.status_code\":$status,\"duration_ms\":$duration,\"product.sku\":\"$sku\",\"amount_cents\":$price}")?
+    let native = microlytics.core.LogRecord { occurred_ms: start + 9000, service: "checkout",
+        severity: if purchased { 9 } else { 17 }, severity_text: if purchased { "INFO" } else { "ERROR" },
+        body: .Str("POST /orders $outcome status=$status duration_ms=$duration"), session: .Some(id),
+        trace_id: trace, span_id: "${3000000000000000 + id}", attributes: move attributes }
+    let chunks = microlytics.lab.fixtures.recording(seed, id, start, sku, outcome)
+    let j = Journey { seed, id, start, events: microlytics.core.Batch { events: move events },
+        otlp, native: move native, chunks: move chunks }
+    j.fingerprint = fingerprint(j)
+    move j
+}
+
+priv fn catalog_log(id: u64, start: u64, trace: str, span: str, sku: str, duration: u64) -> str {
+    let body = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"catalog\"}}]},"
+    body.push("\"scopeLogs\":[{\"scope\":{\"name\":\"storefront\"},\"logRecords\":[{")
+    body.push("\"timeUnixNano\":\"${start}000000\",\"severityNumber\":9,\"severityText\":\"INFO\",")
+    body.push("\"traceId\":\"$trace\",\"spanId\":\"$span\",\"body\":{\"stringValue\":\"GET /products/$sku status=200 duration_ms=$duration\"},")
+    body.push("\"attributes\":[{\"key\":\"session.id\",\"value\":{\"intValue\":\"$id\"}},")
+    body.push("{\"key\":\"duration_ms\",\"value\":{\"intValue\":\"$duration\"}},")
+    body.push("{\"key\":\"product.sku\",\"value\":{\"stringValue\":\"$sku\"}}]}]}]}]}")
+    move body
+}
+
+priv struct Client { port: u64, token: str }
+
+priv fn request(c: Client, j: Journey, operation: str, method: http.Method, path: str, body: str, key: str)
+    -> str needs { http.Client, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let req = http.ClientRequest.new(method, "http://127.0.0.1:${c.port}$path")
+    if method is .Post { req = req.with_json_body(body) }
+    if method is .Put { req = req.with_bytes_body(std.bytes.of_str(body)) }
+    req = try { req.with_bearer(c.token)? } catch { _ => fail std.sys.io(.Invalid, "invalid token") }
+    if !key.is_empty() {
+        req = try { req.with_header("Idempotency-Key", key)? } catch { _ => fail std.sys.io(.Invalid, "invalid key") }
+    }
+    let start = std.sys.Clock.now()
+    let .Ok(reply) = try http.Client.execute(req) else { fail std.sys.io(.Invalid, "$operation transport failure") }
+    let elapsed = std.sys.Clock.now() - start
+    std.sys.Stdio.write_out("{\"generator\":\"mixed_v2\",\"seed\":${j.seed},\"fingerprint\":\"${j.fingerprint}\",\"operation\":\"$operation\",\"session\":${j.id},\"elapsed_ns\":$elapsed,\"request_bytes\":${body.len()},\"response_bytes\":${reply.body.len()},\"status\":${reply.status}}\n")?
+    if reply.status != 200 { fail std.sys.io(.Invalid, "$operation returned ${reply.status}") }
+    let .Ok(text) = try std.text.from_utf8_slice(reply.body) else { fail std.sys.io(.Invalid, "$operation invalid response") }
+    move text
+}
+
+priv fn check_receipt(body: str, n: u64, attempt: u64) -> Option<u64> fails { std.sys.IoError, std.json.Bad } {
+    let receipt = std.json.decode<microlytics.core.Receipt>(body)?
+    if receipt.accepted == 0 && receipt.duplicates == n { return .None }
+    if attempt == 0 && receipt.accepted == n && receipt.duplicates == 0 { return .Some(receipt.received_ms) }
+    fail std.sys.io(.Invalid, "deduplication mismatch")
+}
+
+priv fn upload(c: Client, j: Journey) -> Option<u64>
+    needs { http.Client, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    let id = j.id
+    let batch = std.json.encode(j.events)
+    let native = native_payload(j)
+    let original: Option<u64> = .None
+    for attempt in 0..2 {
+        let suffix = if attempt == 0 { "" } else { "_retry" }
+        let result = request(c, j, "events$suffix", .Post, "/v1/events", batch, "")?
+        let accepted = check_receipt(result, j.events.events.len(), attempt)?
+        if attempt == 0 { original = accepted }
+        request(c, j, "otlp$suffix", .Post, "/v1/logs", j.otlp, "catalog-$id")?
+        let logs = request(c, j, "native$suffix", .Post, "/v1/logs/batch", native, "checkout-$id")?
+        check_receipt(logs, 1, attempt)?
+        for i in 0..j.chunks.len() {
+            request(c, j, "put_chunk$suffix", .Put, "/v1/recordings/$id/$i", j.chunks[i], "")?
+        }
+    }
+    original
+}
+
+priv fn logs_match(j: Journey, result: microlytics.core.LogResult) -> bool {
+    if result.matched != 2 || result.logs.len() != 2 { return false }
+    let .Ok(expected) = try microlytics.otlp.decode_otlp(j.otlp, 0) else { return false }
+    if expected.logs.len() != 1 { return false }
+    let catalog = false
+    let checkout = false
+    for row in result.logs {
+        if row.session != .Some(j.id) || row.trace_id != j.native.trace_id { return false }
+        if row.service == "catalog" && std.json.encode(row) == std.json.encode(expected.logs[0]) { catalog = true }
+        if row.service == "checkout" && std.json.encode(row) == std.json.encode(j.native) { checkout = true }
+    }
+    catalog && checkout
+}
+
+priv fn event_matches(item: microlytics.core.Item, expected: microlytics.core.Event, original: Option<u64>) -> bool {
+    if item.event != expected { return false }
+    let .Ok(client) = try expected.properties.get("received_ms") else { return false }
+    let .Some(client_ms) = client.as_u64() else { return false }
+    let received = item.microlytics.received_ms
+    if received == 0 || received == client_ms { return false }
+    if original is .Some(ms) && received != ms { return false }
+    if received < expected.occurred_ms { return item.microlytics.ingest_delay_ms.is_none() }
+    item.microlytics.ingest_delay_ms == .Some(received - expected.occurred_ms)
+}
+
+priv fn verify_session(c: Client, j: Journey, original: Option<u64>)
+    needs { http.Client, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    let id = j.id
+    let filter = "\"start_ms\":${j.start},\"end_ms\":${j.start + 10000},\"session\":$id"
+    let counts = request(c, j, "query", .Post, "/v1/query", "{$filter}", "")?
+    let n = j.events.events.len()
+    if std.json.decode<microlytics.core.Counts>(counts)?.events != n {
+        fail std.sys.io(.Invalid, "event count mismatch")
+    }
+    let page = request(c, j, "timeline", .Post, "/v1/timeline", "{\"session\":$id}", "")?
+    let timeline = std.json.decode<microlytics.core.Timeline>(page)?
+    if timeline.more || timeline.events.len() != n || timeline.session.events != n ||
+        timeline.session.session != id || timeline.session.chunks != j.chunks.len() || timeline.session.erased {
+        fail std.sys.io(.Invalid, "session mismatch")
+    }
+    for i in 0..n {
+        if !event_matches(timeline.events[i], j.events.events[i], original) {
+            fail std.sys.io(.Invalid, "event or receipt mismatch")
+        }
+    }
+    let logs = request(c, j, "logs_query", .Post, "/v1/logs/query", "{$filter,\"limit\":10}", "")?
+    if !logs_match(j, std.json.decode<microlytics.core.LogResult>(logs)?) {
+        fail std.sys.io(.Invalid, "log mismatch")
+    }
+    let bytes: u64 = 0
+    for i in 0..j.chunks.len() {
+        let chunk = request(c, j, "get_chunk", .Get, "/v1/recordings/$id/$i", "", "")?
+        if chunk != j.chunks[i] { fail std.sys.io(.Invalid, "chunk mismatch") }
+        bytes += chunk.len()
+    }
+    if bytes != timeline.session.recording_bytes { fail std.sys.io(.Invalid, "recording size mismatch") }
+}
+
+priv fn token(name: str) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    let value = std.sys.Env.var(name).unwrap_or("")
+    if value.is_empty() { fail std.sys.io(.Invalid, "missing $name") }
+    move value
+}
+
+priv fn run(args: [str]) needs { std.sys.Env, http.Client, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, std.json.Bad } {
+    let verify_only = args.len() == 4 && args[3] == "verify"
+    if args.len() != 3 && !verify_only { fail std.sys.io(.Invalid, "sender PORT SEED SESSIONS [verify]") }
+    let port = std.num.parse_u64(args[0]) ?? 0
+    let parsed: Option<u64> = try std.num.parse_u64(args[1])
+    let .Some(seed) = parsed else { fail std.sys.io(.Invalid, "invalid seed") }
+    let sessions = std.num.parse_u64(args[2]) ?? 0
+    if port == 0 || port > 65535 || sessions == 0 { fail std.sys.io(.Invalid, "invalid port or sessions") }
+    let admin = Client { port, token: token("MICROLYTICS_TOKEN")? }
+    let writer = Client { port, token: if verify_only { "" } else { token("MICROLYTICS_WRITE_TOKEN")? } }
+    for i in 0..sessions {
+        let j = journey(seed, i)?
+        let original: Option<u64> = if verify_only { .None } else { upload(writer, j)? }
+        verify_session(admin, j, original)?
+    }
+}
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad } {
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        run(std.os.args())?
+    }
+}
