@@ -9,6 +9,12 @@ const sessionLength = Number(args[2] ?? 1);
 const format = args[3] ?? "bulk";
 const clients = Number(args[4] ?? 2);
 const memtable = process.env.MICROLYTICS_MEMTABLE_MIB;
+const perWriter = process.env.MICROLYTICS_LAB_MEMTABLES?.split(",");
+if (perWriter) {
+    assert(!memtable && perWriter.length === writers &&
+        perWriter.every(x => /^\d+$/.test(x) && Number(x) >= 16 && Number(x) <= 256),
+        "expected one memtable size in MiB per writer, without a global override");
+}
 const total = writers * events;
 assert(args.length <= 5 && [writers, events, sessionLength, clients].every(n => Number.isSafeInteger(n) && n > 0)
     && writers <= 16 && clients <= 16 && events % 10000 === 0 && events <= 1000000 && total <= 16000000
@@ -74,6 +80,7 @@ async function start(server: Writer, root: string, recovered: boolean) {
     const signal = deadline(120000);
     signal.throwIfAborted();
     const project = server.project;
+    const size = perWriter?.[project - 1] ?? memtable;
     if (recovered) server.port += writers;
     const child = server.child = Bun.spawn([
         "microlytics", "serve", `${root}/db-${project}`, String(project), "1", String(server.port),
@@ -85,7 +92,7 @@ async function start(server: Writer, root: string, recovered: boolean) {
             MICROLYTICS_WRITE_TOKEN: token,
             MICROLYTICS_BULK: "1",
             MICROLYTICS_COMPACT_MS: "0",
-            ...(memtable !== undefined ? { MICROLYTICS_MEMTABLE_MIB: memtable } : {}),
+            ...(size !== undefined ? { MICROLYTICS_MEMTABLE_MIB: size } : {}),
         },
         stdin: "ignore", stdout: 2, stderr: "inherit",
     });
@@ -186,7 +193,9 @@ async function measure(bodies: string[]) {
     latency.sort((a, b) => a - b);
     return {
         elapsed_ms: round(elapsed), eps: round(total * 1000 / elapsed), per_second: perSecond,
-        p95_ms: round(latency[Math.ceil(latency.length * .95) - 1]), cpu_ms, rss_mib: round(rss_kib / 1024),
+        p95_ms: round(latency[Math.ceil(latency.length * .95) - 1]),
+        p99_ms: round(latency[Math.ceil(latency.length * .99) - 1]), max_ms: round(latency.at(-1)!),
+        cpu_ms, rss_mib: round(rss_kib / 1024),
     };
 }
 
@@ -230,7 +239,7 @@ try {
     const metrics = await run();
     console.log(JSON.stringify({
         ok: true, writers, events_per_writer: events, session_length: sessionLength, format,
-        clients_per_writer: clients, memtable_mib: memtable, total_events: total, ...metrics, recovered_writers: writers,
+        clients_per_writer: clients, memtable_mib: perWriter ?? memtable, total_events: total, ...metrics, recovered_writers: writers,
     }));
 } finally {
     clearTimeout(timer);
