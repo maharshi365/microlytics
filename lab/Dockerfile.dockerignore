@@ -8,6 +8,9 @@ storage/*
 !core
 core/*
 !core/*.blood
+!custom
+custom/*
+!custom/*.blood
 !logs
 logs/*
 !logs/*.blood

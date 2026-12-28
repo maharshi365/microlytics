@@ -8,6 +8,9 @@ storage/*
 !core
 core/*
 !core/*.blood
+!custom
+custom/*
+!custom/*.blood
 !product
 product/*
 !product/codec

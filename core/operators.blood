@@ -1,0 +1,94 @@
+namespace microlytics.core
+
+pub fn DataSet.project(data: DataSet, names: [str]) -> DataSet fails { Error } {
+    let _ = data.batch.validate(data.schema)?
+    let fields: Vec<Field> = []
+    let positions: Vec<u64> = []
+    for name in names {
+        let i = data.schema.position(name)?
+        fields.push(data.schema.fields[i].clone())
+        positions.push(i)
+    }
+    let schema = Schema { fields: move fields }
+    schema.validate()?
+    let columns: Vec<Column> = []
+    for i in positions { columns.push(data.batch.columns[i].clone()) }
+    DataSet { schema: move schema, batch: RecordBatch { columns: move columns } }
+}
+
+pub fn DataSet.take(data: DataSet, rows: [u64]) -> DataSet fails { Error } {
+    let _ = data.batch.validate(data.schema)?
+    DataSet { schema: data.schema.clone(), batch: data.batch.take(rows)? }
+}
+
+priv fn ordered_rows<T>(values: Vec<T>, descending: bool, compare: (T, T) -> Ordering) -> Vec<u64> {
+    let rows: Vec<u64> = Vec.with_capacity(values.len())
+    for i in 0..values.len() { rows.push(i) }
+    rows.sort_by { a, b =>
+        let order = compare(values[a], values[b])
+        if order == .Equal { a.cmp(b) } else if descending { order.reverse() } else { order }
+    }
+    move rows
+}
+
+pub fn DataSet.order_by(data: DataSet, name: str, descending: bool) -> DataSet fails { Error } {
+    let _ = data.batch.validate(data.schema)?
+    let i = data.schema.position(name)?
+    let rows = match data.batch.columns[i] {
+        .Unsigned(v) => ordered_rows(v, descending) { a, b => a.cmp(b) },
+        .Signed(v) => ordered_rows(v, descending) { a, b => a.cmp(b) },
+        .Text(v) => ordered_rows(v, descending) { a, b => a.cmp(b) },
+        .Boolean(v) => ordered_rows(v, descending) { a, b => a.cmp(b) },
+        .Timestamp(v) => ordered_rows(v, descending) { a, b => a.cmp(b) },
+        .Binary(v) => ordered_rows(v, descending) { a, b => std.bytes.cmp(a, b) },
+    }
+    DataSet { schema: data.schema.clone(), batch: data.batch.take(rows)? }
+}
+
+priv fn matching_rows<T>(values: Vec<T>, op: SqlComparison, value: T, compare: (T, T) -> Ordering) -> Selection {
+    let rows: Vec<u64> = []
+    for i in 0..values.len() {
+        let order = compare(values[i], value)
+        let keep = match op {
+            .Equal => order == .Equal,
+            .Different => order != .Equal,
+            .Less => order == .Less,
+            .AtMost => order != .Greater,
+            .Greater => order == .Greater,
+            .AtLeast => order != .Less,
+        }
+        if keep { rows.push(i) }
+    }
+    Selection.from_rows(rows)
+}
+
+pub fn Column.select_where(column: Column, op: SqlComparison, value: Scalar) -> Selection fails { Error } {
+    match column {
+        .Unsigned(v) => { if value is .Unsigned(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
+        .Signed(v) => { if value is .Signed(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
+        .Text(v) => { if value is .Text(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
+        .Boolean(v) => { if value is .Boolean(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
+        .Timestamp(v) => { if value is .Timestamp(x) { return matching_rows(v, op, x) { a, b => a.cmp(b) } } }
+        .Binary(v) => { if value is .Binary(x) { return matching_rows(v, op, x) { a, b => std.bytes.cmp(a, b) } } }
+    }
+    fail .Invalid
+}
+
+pub fn DataSet.filter(data: DataSet, name: str, op: SqlComparison, value: Scalar) -> DataSet fails { Error } {
+    let _ = data.batch.validate(data.schema)?
+    let i = data.schema.position(name)?
+    let selection = data.batch.columns[i].select_where(op, value)?
+    DataSet { schema: data.schema.clone(), batch: data.batch.take(selection.rows())? }
+}
+
+pub fn DataSet.with_column(data: DataSet, field: Field, compute: DataSet -> Column fails E) -> DataSet fails { Error, E } {
+    let count = data.batch.validate(data.schema)?
+    let schema = data.schema.clone()
+    schema.fields.push(field.clone())
+    schema.validate()?
+    let column = compute(data)?
+    if column.kind() != field.kind || column.len() != count { fail .Invalid }
+    let batch = data.batch.clone()
+    batch.columns.push(move column)
+    DataSet { schema: move schema, batch: move batch }
+}

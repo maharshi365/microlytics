@@ -1,0 +1,87 @@
+namespace microlytics.core
+
+priv fn aggregate_fixture() -> DataSet {
+    DataSet {
+        schema: Schema { fields: [
+            Field { name: "key", kind: .Text },
+            Field { name: "tag", kind: .Binary },
+            Field { name: "value", kind: .Int64 },
+            Field { name: "time", kind: .Timestamp },
+            Field { name: "active", kind: .Boolean }
+        ] }
+        batch: RecordBatch { columns: [
+            .Text(["ab", "a", "ab", "ab"]),
+            .Binary([[99], [98, 99], [99], [0, 255]]),
+            .Signed([-5, 2, 7, -5]),
+            .Timestamp([std.u64.MAX, 6, 9, 1]),
+            .Boolean([true, true, false, false])
+        ] }
+    }
+}
+
+test "aggregate preserves composite key boundaries, input order and typed extrema" {
+    let data = aggregate_fixture()
+    let result = data.aggregate(["KEY", "tag"], [
+        Measure { column: "*", op: .Count, name: "rows" },
+        Measure { column: "VALUE", op: .Sum, name: "net" },
+        Measure { column: "time", op: .Max, name: "last" },
+        Measure { column: "active", op: .Min, name: "all" }
+    ])?
+    assert result.batch.validate(result.schema)? == 3
+    assert result.schema.fields[3] == Field { name: "net", kind: .Int64 }
+    assert result.batch.columns == [
+        .Text(["ab", "a", "ab"]), .Binary([[99], [98, 99], [0, 255]]),
+        .Unsigned([2, 1, 1]), .Signed([2, 2, -5]),
+        .Timestamp([std.u64.MAX, 6, 1]), .Boolean([false, true, false])
+    ]
+    let total = result.aggregate([], [Measure { column: "rows", op: .Sum, name: "total" }])?
+    assert total.batch.columns == [.Unsigned([4])]
+}
+
+test "aggregate distinct counts and custom reductions share first-seen row order" {
+    let data = aggregate_fixture()
+    let result = data.aggregate(["key"], [
+        Measure { column: "value", op: .Distinct, name: "values" },
+        Measure { column: "tag", op: .Distinct, name: "tags" },
+        Measure { column: "tag", op: .Min, name: "smallest" }
+    ])?
+    assert result.batch.columns == [
+        .Text(["ab", "a"]), .Unsigned([2, 1]), .Unsigned([2, 1]), .Binary([[0, 255], [98, 99]])
+    ]
+    let spans: Vec<u64> = data.map_groups(["key"]) { rows => rows[rows.len() - 1] - rows[0] }?
+    assert spans == [3, 0]
+}
+
+test "aggregate sums reject out-of-range totals and allow signed cancellation" {
+    let data = DataSet {
+        schema: Schema { fields: [Field { name: "n", kind: .Int64 }] }
+        batch: RecordBatch { columns: [.Signed([std.i64.MAX, 1, -1])] }
+    }
+    let sums = [Measure { column: "n", op: .Sum, name: "total" }]
+    assert data.aggregate([], sums)?.batch.columns == [.Signed([std.i64.MAX])]
+    data.batch.columns = [.Signed([std.i64.MIN, -1])]
+    assert try { data.aggregate([], sums)?; false } catch { Error.Limit => true, _ => ? }
+    data.schema.fields[0].kind = .UInt64
+    data.batch.columns = [.Unsigned([std.u64.MAX, 1])]
+    assert try { data.aggregate([], sums)?; false } catch { Error.Limit => true, _ => ? }
+}
+
+test "aggregate defines empty groups and rejects invalid measure types and names" {
+    let data = DataSet {
+        schema: Schema { fields: [Field { name: "n", kind: .Int64 }] }
+        batch: RecordBatch { columns: [.Signed([])] }
+    }
+    let measures = [
+        Measure { column: "n", op: .Count, name: "rows" },
+        Measure { column: "n", op: .Sum, name: "total" },
+        Measure { column: "n", op: .Distinct, name: "values" }
+    ]
+    assert data.aggregate([], measures)?.batch.columns == [.Unsigned([0]), .Signed([0]), .Unsigned([0])]
+    assert data.aggregate(["n"], measures)?.batch.columns == [.Signed([]), .Unsigned([]), .Signed([]), .Unsigned([])]
+    let low = [Measure { column: "n", op: .Min, name: "low" }]
+    assert try { data.aggregate([], low)?; false } catch { Error.Invalid => true, _ => ? }
+    let bad = [Measure { column: "key", op: .Sum, name: "sum" }]
+    assert try { aggregate_fixture().aggregate([], bad)?; false } catch { Error.Invalid => true, _ => ? }
+    let duplicate = [Measure { column: "*", op: .Count, name: "N" }]
+    assert try { data.aggregate(["n"], duplicate)?; false } catch { Error.Invalid => true, _ => ? }
+}

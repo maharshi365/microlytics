@@ -13,5 +13,6 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 - `otlp/` owns OpenTelemetry protocol handling. Route decoded logs through the logs API. Keep protocol details out of core.
 
 Keep workload-specific schemas and policies in their engine. Exercise the public API from a consumer that does not import product analytics, logs, or OpenTelemetry.
+Use `custom/` for this check. Its only dependency is `microlytics.core`. Cover each new public primitive with a behavior test, and use the same public API in built-in engines where the behavior fits.
 
 For new query work, favor typed batches and row selections so operators can share results and skip unused columns. Keep index choice, projection layout, and storage placement independent of query semantics. Distinguish persistent local data from an evictable cache. For performance changes, measure cold and warm reads separately in `lab/` and verify that results agree.

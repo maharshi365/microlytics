@@ -1,0 +1,177 @@
+namespace microlytics.core
+
+@derive(Copy, Eq)
+pub enum TypedReduction { Count, Sum, Min, Max, Distinct }
+
+pub struct Measure { pub column: str, pub op: TypedReduction, pub name: str }
+
+pub struct DataSet { pub schema: Schema, pub batch: RecordBatch }
+
+// Each key has a fixed schema. Prefix variable-width fields with their byte
+// lengths so no delimiter or embedded byte can change field boundaries.
+priv fn append_group_key(column: Column, mut keys: Vec<std.bytes.Bytes>) {
+    match column {
+        .Unsigned(xs) => for i in 0..keys.len() { keys[i].push_u64_le(xs[i]) }
+        .Timestamp(xs) => for i in 0..keys.len() { keys[i].push_u64_le(xs[i]) }
+        .Signed(xs) => for i in 0..keys.len() {
+            keys[i].push_i64(xs[i])
+            keys[i].push_byte(0)
+        }
+        .Boolean(xs) => for i in 0..keys.len() { keys[i].push_byte(if xs[i] { 1 } else { 0 }) }
+        .Text(xs) => for i in 0..keys.len() {
+            keys[i].push_u64_le(xs[i].len())
+            keys[i].push_str(xs[i])
+        }
+        .Binary(xs) => for i in 0..keys.len() {
+            keys[i].push_u64_le(xs[i].len())
+            keys[i].push_bytes(xs[i])
+        }
+    }
+}
+
+priv fn aggregate_groups(data: DataSet, keys: [str]) -> Vec<Vec<u64>> fails { Error } {
+    let count = data.batch.validate(data.schema)?
+    if keys.len() == 0 {
+        let rows: Vec<u64> = Vec.with_capacity(count)
+        for i in 0..count { rows.push(i) }
+        return [move rows]
+    }
+    let encoded: Vec<std.bytes.Bytes> = Vec.with_capacity(count)
+    for i in 0..count { encoded.push(std.bytes.Bytes.new()) }
+    for key in keys {
+        let pos = data.schema.position(key)?
+        append_group_key(data.batch.columns[pos], mut encoded)
+    }
+    let groups: Vec<Vec<u64>> = []
+    let ids: Map<Vec<u8>, u64> = Map.new()
+    for i in 0..count {
+        let key = encoded[i].view_of()
+        if ids.index_of_slice_opt(key) is .Some(id) {
+            groups[id].push(i)
+        } else {
+            ids.insert(key.to_vec(), groups.len())
+            groups.push([i])
+        }
+    }
+    move groups
+}
+
+/// Apply a custom reduction to each group in first-seen order. Rows index
+/// the original batch. No keys selects one group, even for an empty batch.
+pub fn DataSet.map_groups<T>(data: DataSet, keys: [str], reduce: ([u64]) -> T fails E) -> Vec<T> fails { Error, E } {
+    let groups = aggregate_groups(data, keys)?
+    let out: Vec<T> = Vec.with_capacity(groups.len())
+    for rows in groups { out.push(reduce(rows)?) }
+    move out
+}
+
+priv fn aggregate_distinct<T: std.Eq + std.Hash + std.Clone>(xs: Vec<T>, groups: Vec<Vec<u64>>) -> Column {
+    let counts: Vec<u64> = []
+    for rows in groups {
+        let seen: Set<T> = Set.new()
+        for row in rows { let _ = seen.insert(xs[row].clone()) }
+        counts.push(seen.len())
+    }
+    .Unsigned(move counts)
+}
+
+priv fn aggregate_ordered<T: std.Ord>(xs: Vec<T>, groups: Vec<Vec<u64>>, op: TypedReduction) -> Vec<u64> fails { Error } {
+    let selected: Vec<u64> = []
+    let target: Ordering = if op == .Min { .Less } else { .Greater }
+    for rows in groups {
+        if rows.is_empty() { fail Error.Invalid }
+        let best = rows[0]
+        for row in rows {
+            if xs[row].cmp(xs[best]) == target { best = row }
+        }
+        selected.push(best)
+    }
+    move selected
+}
+
+priv fn aggregate_column(column: Column, groups: Vec<Vec<u64>>, op: TypedReduction) -> Column fails { Error } {
+    if op == .Distinct {
+        return match column {
+            .Unsigned(xs) => aggregate_distinct(xs, groups)
+            .Signed(xs) => aggregate_distinct(xs, groups)
+            .Timestamp(xs) => aggregate_distinct(xs, groups)
+            .Boolean(xs) => aggregate_distinct(xs, groups)
+            .Text(xs) => aggregate_distinct(xs, groups)
+            .Binary(xs) => aggregate_distinct(xs, groups)
+        }
+    }
+    if op == .Sum {
+        match column {
+            .Unsigned(xs) => {
+                let totals: Vec<u64> = []
+                for rows in groups {
+                    let sum: u64 = 0
+                    for row in rows { sum = sum.checked_add(xs[row]) ?? fail Error.Limit }
+                    totals.push(sum)
+                }
+                return .Unsigned(move totals)
+            }
+            .Signed(xs) => {
+                let totals: Vec<i64> = []
+                for rows in groups {
+                    let sum: i64 = 0
+                    let wide = std.bigint.BigInt.zero()
+                    for row in rows {
+                        let next: Option<i64> = try sum.checked_add(xs[row])
+                        if next is .Some(n) { sum = n } else {
+                            wide = wide.add(std.bigint.BigInt.from_i64(sum))
+                            sum = xs[row]
+                        }
+                    }
+                    totals.push(wide.add(std.bigint.BigInt.from_i64(sum)).to_i64_checked() ?? fail Error.Limit)
+                }
+                return .Signed(move totals)
+            }
+            _ => fail Error.Invalid
+        }
+    }
+    let selected = match column {
+        .Unsigned(xs) => aggregate_ordered(xs, groups, op)?
+        .Signed(xs) => aggregate_ordered(xs, groups, op)?
+        .Timestamp(xs) => aggregate_ordered(xs, groups, op)?
+        .Boolean(xs) => aggregate_ordered(xs, groups, op)?
+        .Text(xs) => aggregate_ordered(xs, groups, op)?
+        .Binary(xs) => aggregate_ordered(xs, groups, op)?
+    }
+    column.take(selected)?
+}
+
+/// Keys precede measures in first-seen group order. Count accepts "*" or
+/// a field name. Empty global extrema fail because columns have no nulls.
+pub fn DataSet.aggregate(data: DataSet, keys: [str], measures: [Measure]) -> DataSet fails { Error } {
+    if keys.len() == 0 && measures.len() == 0 { fail Error.Invalid }
+    let groups = aggregate_groups(data, keys)?
+    let first: Vec<u64> = []
+    if keys.len() > 0 {
+        for rows in groups { first.push(rows[0]) }
+    }
+    let fields: Vec<Field> = []
+    let columns: Vec<Column> = []
+    for key in keys {
+        let pos = data.schema.position(key)?
+        fields.push(data.schema.fields[pos].clone())
+        columns.push(data.batch.columns[pos].take(first)?)
+    }
+    for measure in measures {
+        let kind: DataType = .UInt64
+        if measure.op == .Count {
+            if measure.column != "*" && !measure.column.is_empty() { let _ = data.schema.position(measure.column)? }
+            let counts: Vec<u64> = []
+            for rows in groups { counts.push(rows.len()) }
+            columns.push(.Unsigned(move counts))
+        } else {
+            let pos = data.schema.position(measure.column)?
+            if measure.op != .Distinct { kind = data.schema.fields[pos].kind }
+            columns.push(aggregate_column(data.batch.columns[pos], groups, measure.op)?)
+        }
+        fields.push(Field { name: measure.name.clone(), kind })
+    }
+    let schema = Schema { fields: move fields }
+    schema.validate()?
+    DataSet { schema: move schema, batch: RecordBatch { columns: move columns } }
+}

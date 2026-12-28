@@ -1,0 +1,294 @@
+namespace microlytics.core
+
+@derive(Copy)
+pub struct QueryStats {
+    pub pages_read: u64 = 0
+    pub bytes_read: u64 = 0
+    pub bounds_read: u64 = 0
+    pub index_hits: u64 = 0
+    pub index_builds: u64 = 0
+    pub batches_visited: u64 = 0
+    pub batches_skipped: u64 = 0
+    pub rows_returned: u64 = 0
+}
+
+priv struct Condition { name: str, op: SqlComparison, value: Scalar }
+priv struct SortKey { name: str, descending: bool }
+
+pub struct Query {
+    priv table: str
+    priv filters: Vec<Condition> = []
+    priv fields: Vec<str> = []
+    priv keys: Vec<str> = []
+    priv measures: Vec<Measure> = []
+    priv ordering: Option<SortKey> = .None
+    priv maximum: u64 = std.u64.MAX
+    priv cut: Option<Snapshot> = .None
+}
+
+pub fn Query.new(move table: str) -> Query { Query { table: move table } }
+
+pub fn Query.filter(move q: Query, move name: str, op: SqlComparison, move value: Scalar) -> Query {
+    q.filters.push(Condition { name: move name, op, value: move value })
+    move q
+}
+
+pub fn Query.select(move q: Query, move fields: Vec<str>) -> Query {
+    q.fields = move fields
+    move q
+}
+
+pub fn Query.group_by(move q: Query, move names: Vec<str>) -> Query {
+    q.keys = move names
+    move q
+}
+
+pub fn Query.measure(move q: Query, move column: str, op: TypedReduction, move name: str) -> Query {
+    q.measures.push(Measure { column: move column, op, name: move name })
+    move q
+}
+
+pub fn Query.order_by(move q: Query, move name: str, descending: bool) -> Query {
+    q.ordering = .Some(SortKey { name: move name, descending })
+    move q
+}
+
+pub fn Query.limit(move q: Query, rows: u64) -> Query {
+    q.maximum = rows
+    move q
+}
+
+pub fn Query.at(q: Query, cut: Snapshot) -> Query {
+    let pinned = q.clone()
+    pinned.cut = .Some(cut.clone())
+    move pinned
+}
+
+pub fn Engine.stats(engine: Engine) -> QueryStats { engine.last }
+
+pub fn Engine.scan(mut engine: Engine, table: str) -> DataSet needs { std.sys.Fs } fails { kv.Error, Error } {
+    engine.query(Query.new(table.clone()))?
+}
+
+priv fn empty_vector(kind: DataType) -> Column {
+    match kind {
+        .UInt64 => .Unsigned([])
+        .Int64 => .Signed([])
+        .Text => .Text([])
+        .Timestamp => .Timestamp([])
+        .Boolean => .Boolean([])
+        .Binary => .Binary([])
+    }
+}
+
+priv fn Query.sources(q: Query, schema: Schema) -> Vec<u64> fails { Error } {
+    let ids: Vec<u64> = []
+    if !q.measures.is_empty() || !q.keys.is_empty() {
+        for key in q.keys { ids.push(schema.position(key)?) }
+        for measure in q.measures {
+            if measure.op == .Count && (measure.column == "*" || measure.column.is_empty()) { continue }
+            let id = schema.position(measure.column)?
+            if !ids.contains(id) { ids.push(id) }
+        }
+        if ids.is_empty() { ids.push(0) }
+    } else if q.fields.is_empty() {
+        for i in 0..schema.fields.len() { ids.push(i) }
+    } else {
+        for name in q.fields {
+            let id = schema.position(name)?
+            if ids.contains(id) { fail .Invalid }
+            ids.push(id)
+        }
+        if q.ordering is .Some(sort) {
+            let id = schema.position(sort.name)?
+            if !ids.contains(id) { ids.push(id) }
+        }
+    }
+    move ids
+}
+
+priv fn Engine.read_vector(mut engine: Engine, key: str) -> Column needs { std.sys.Fs } fails { kv.Error, Error } {
+    let .Some(page) = engine.db.get(key)? else { fail Error.Corrupt }
+    engine.last.pages_read += 1
+    engine.last.bytes_read += page.len()
+    Column.decode_page(page)?
+}
+
+priv fn Engine.select_page(mut engine: Engine, key: str, filter: Condition, index: Option<IndexKind>,
+    mut loaded: Map<str, Column>) -> Selection
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    if index.is_some() && filter.op is .Equal {
+        if engine.indexes.get_view(key) is .Some(cached) {
+            engine.last.index_hits += 1
+            return cached.lookup(filter.value)?
+        }
+    }
+    if index is .Some(.Sparse) && !loaded.contains(key) {
+        let .Some(page) = engine.db.get("$key/bounds")? else { fail Error.Corrupt }
+        engine.last.bounds_read += 1
+        engine.last.bytes_read += page.len()
+        let bounds = Column.decode_page(page)?
+        if bounds.len() != 2 { fail Error.Corrupt }
+        let low = bounds.scalar(0)?
+        let high = bounds.scalar(1)?
+        if low > high || bounds.kind() != index_type(filter.value) { fail Error.Corrupt }
+        let possible = match filter.op {
+            .Equal => low <= filter.value && high >= filter.value
+            .Different => low != filter.value || high != filter.value
+            .Less => low < filter.value
+            .AtMost => low <= filter.value
+            .Greater => high > filter.value
+            .AtLeast => high >= filter.value
+        }
+        if !possible { return Selection.range(0, 0) }
+    }
+    if !loaded.contains(key) { loaded.insert(key.clone(), engine.read_vector(key)?) }
+    let .Some(column) = loaded.get_view(key) else { fail Error.Corrupt }
+    if index is .Some(kind) && filter.op is .Equal {
+        let built = ColumnIndex.build(kind, column)
+        let result = built.lookup(filter.value)?
+        engine.last.index_builds += 1
+        if engine.options.index_cache_pages > 0 {
+            if engine.indexes.len() >= engine.options.index_cache_pages { engine.indexes = Map.new() }
+            engine.indexes.insert(key.clone(), move built)
+        }
+        return move result
+    }
+    column.select_where(filter.op, filter.value)?
+}
+
+@derive(Copy)
+priv struct BoundFilter { column: u64, index: Option<IndexKind> }
+
+priv fn TableSpec.bind(spec: TableSpec, filter: Condition) -> BoundFilter fails { Error } {
+    let id = spec.schema.position(filter.name)?
+    let _ = empty_vector(spec.schema.fields[id].kind).select_where(filter.op, filter.value)?
+    for index in spec.indexes {
+        if spec.schema.position(index.column)? == id && (filter.op is .Equal || index.kind == .Sparse) {
+            return BoundFilter { column: id, index: .Some(index.kind) }
+        }
+    }
+    BoundFilter { column: id, index: .None }
+}
+
+pub struct QueryPlan {
+    pub sources: Schema
+    pub indexes: Vec<IndexSpec>
+    pub batches: u64
+    pub early_limit: bool
+    pub metadata_count: bool
+    priv rows: u64
+    priv generation: u64
+    priv ids: Vec<u64>
+    priv bound: Vec<BoundFilter>
+}
+
+pub fn Engine.explain(mut engine: Engine, q: Query) -> QueryPlan needs { std.sys.Fs } fails { kv.Error, Error } {
+    let entry = catalog_entry(mut engine, q.table)?
+    let batches = entry.batches
+    let rows = entry.rows
+    if q.cut is .Some(cut) {
+        if cut.path != engine.path || cut.table != catalog_key(q.table)? || cut.generation != entry.generation { fail .Conflict }
+        if cut.batches > batches { fail .Behind }
+        batches = cut.batches
+        rows = cut.rows
+    }
+    let bound: Vec<BoundFilter> = []
+    let indexes: Vec<IndexSpec> = []
+    for filter in q.filters {
+        let binding = entry.spec.bind(filter)?
+        if binding.index is .Some(kind) { indexes.push(IndexSpec { column: filter.name.clone(), kind }) }
+        bound.push(binding)
+    }
+    let ids = q.sources(entry.spec.schema)?
+    let sources = Schema { fields: [] }
+    for id in ids { sources.fields.push(entry.spec.schema.fields[id].clone()) }
+    sources.validate()?
+    let early_limit = q.keys.is_empty() && q.measures.is_empty() && q.ordering.is_none()
+    let metadata_count = q.filters.is_empty() && q.keys.is_empty() && q.measures.len() == 1 &&
+        q.measures[0].op == .Count
+    QueryPlan { sources, indexes, batches, early_limit, metadata_count, rows, generation: entry.generation, ids, bound }
+}
+
+priv fn Engine.read_batches(mut engine: Engine, plan: QueryPlan, q: Query, each: DataSet -> bool fails E)
+    needs { std.sys.Fs } fails { kv.Error, Error, E } {
+    engine.last = QueryStats {}
+    let remaining = if plan.early_limit { q.maximum } else { std.u64.MAX }
+    for batch in 0..plan.batches {
+        if remaining == 0 { break }
+        engine.last.batches_visited += 1
+        let loaded: Map<str, Column> = Map.new()
+        let selected: Option<Selection> = .None
+        for i in 0..plan.bound.len() {
+            let key = page_key(plan.generation, batch, plan.bound[i].column)
+            let hits = engine.select_page(key, q.filters[i], plan.bound[i].index, mut loaded)?
+            if selected is .Some(prior) {
+                selected = .Some(prior.intersection(hits))
+            } else { selected = .Some(move hits) }
+            if selected is .Some(set) && set.len() == 0 { break }
+        }
+        let rows: Vec<u64> = []
+        if selected is .Some(set) {
+            if set.len() == 0 {
+                engine.last.batches_skipped += 1
+                continue
+            }
+            rows = set.rows()
+        }
+        let n: u64 = 0
+        let width: u64 = 0
+        let columns: Vec<Column> = []
+        for id in plan.ids {
+            let key = page_key(plan.generation, batch, id)
+            let column = loaded.remove(key) ?? engine.read_vector(key)?
+            if columns.is_empty() {
+                width = column.len()
+                n = std.num.min(remaining, if selected.is_some() { rows.len() } else { width })
+                if selected.is_none() && n < width { rows = Selection.range(0, n).rows() }
+            }
+            if column.len() != width || width == 0 || column.kind() != plan.sources.fields[columns.len()].kind {
+                fail Error.Corrupt
+            }
+            if rows.is_empty() {
+                columns.push(move column)
+            } else {
+                columns.push(column.take(rows[0..n])?)
+            }
+        }
+        remaining -= n
+        engine.last.rows_returned += n
+        if !each(DataSet { schema: plan.sources.clone(), batch: RecordBatch { columns } })? { break }
+    }
+}
+
+/// Stream filtered, projected batches. Returning false stops before the next batch.
+pub fn Engine.visit(mut engine: Engine, q: Query, each: DataSet -> bool fails E)
+    needs { std.sys.Fs } fails { kv.Error, Error, E } {
+    let plan = engine.explain(q)?
+    if !plan.early_limit { fail .Invalid }
+    engine.read_batches(plan, q, each)?
+}
+
+pub fn Engine.query(mut engine: Engine, q: Query) -> DataSet needs { std.sys.Fs } fails { kv.Error, Error } {
+    let plan = engine.explain(q)?
+    let result = DataSet { schema: plan.sources.clone(), batch: RecordBatch { columns: [] } }
+    let grouped = !q.keys.is_empty() || !q.measures.is_empty()
+    if plan.metadata_count {
+        engine.last = QueryStats {}
+        result.schema.fields = [Field { name: q.measures[0].name.clone(), kind: .UInt64 }]
+        result.schema.validate()?
+        result.batch.columns.push(.Unsigned([plan.rows]))
+    } else {
+        for field in plan.sources.fields { result.batch.columns.push(empty_vector(field.kind)) }
+        engine.read_batches(plan, q) { page =>
+            for i in 0..page.batch.columns.len() { result.batch.columns[i].extend(page.batch.columns[i])? }
+            true
+        }?
+        if grouped { result = result.aggregate(q.keys, q.measures)? }
+    }
+    if q.ordering is .Some(sort) { result = result.order_by(sort.name, sort.descending)? }
+    if !q.fields.is_empty() && (grouped || plan.ids.len() != q.fields.len()) { result = result.project(q.fields)? }
+    if result.batch.columns[0].len() > q.maximum { result = result.take(Selection.range(0, q.maximum).rows())? }
+    engine.last.rows_returned = result.batch.columns[0].len()
+    move result
+}

@@ -1,0 +1,57 @@
+namespace microlytics.core
+
+// SQL predicates and arithmetic parse int cells as i64. Keep timestamp ticks exact.
+priv fn sql_unsigned(values: [u64]) -> Vec<str> fails { Error } {
+    let cells: Vec<str> = Vec.with_capacity(values.len())
+    for value in values {
+        if value > std.i64.MAX.to_u64() { fail .Limit }
+        cells.push("$value")
+    }
+    move cells
+}
+
+// The executor has no boolean or binary kind. Use lowercase boolean text and
+// reject binary columns until the caller selects an explicit encoding.
+pub fn DataSet.relation(data: DataSet) -> Relation fails { Error } {
+    let rows = data.batch.validate(data.schema)?
+    let result = Relation { names: [], kinds: [], columns: [] }
+    for i in 0..data.batch.columns.len() {
+        result.names.push(data.schema.fields[i].name.clone())
+        match data.batch.columns[i] {
+            .Unsigned(values) => {
+                result.kinds.push("int")
+                result.columns.push(sql_unsigned(values)?)
+            }
+            .Timestamp(values) => {
+                result.kinds.push("int")
+                result.columns.push(sql_unsigned(values)?)
+            }
+            .Signed(values) => {
+                let cells: Vec<str> = Vec.with_capacity(rows)
+                for value in values { cells.push("$value") }
+                result.kinds.push("int")
+                result.columns.push(move cells)
+            }
+            .Text(values) => {
+                result.kinds.push("text")
+                result.columns.push(values.clone())
+            }
+            .Boolean(values) => {
+                let cells: Vec<str> = Vec.with_capacity(rows)
+                for value in values { cells.push(if value { "true" } else { "false" }) }
+                result.kinds.push("text")
+                result.columns.push(move cells)
+            }
+            .Binary(_) => fail .Invalid
+        }
+    }
+    move result
+}
+
+pub fn DataSet.sql(data: DataSet, table: str, sql: str) -> Vec<Vec<str>> fails { Error } {
+    data.execute(table, parse_select(sql)?)?
+}
+
+pub fn DataSet.execute(data: DataSet, table: str, stmt: Statement) -> Vec<Vec<str>> fails { Error } {
+    stmt.execute(data.relation()?, table)?
+}

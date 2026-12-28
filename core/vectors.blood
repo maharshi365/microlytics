@@ -1,0 +1,142 @@
+namespace microlytics.core
+
+@derive(Copy, Eq, std.Json)
+pub enum DataType { UInt64, Int64, Text, Boolean, Timestamp, Binary }
+
+@derive(Eq, std.Json)
+pub struct Field { pub name: str, pub kind: DataType }
+
+@derive(Eq, std.Json)
+pub struct Schema { pub fields: Vec<Field> }
+
+@derive(Eq)
+pub enum Column {
+    Unsigned(Vec<u64>)
+    Signed(Vec<i64>)
+    Text(Vec<str>)
+    Boolean(Vec<bool>)
+    Timestamp(Vec<u64>)
+    Binary(Vec<Vec<u8>>)
+}
+
+@derive(Eq)
+pub struct RecordBatch { pub columns: Vec<Column> }
+
+pub fn Schema.validate(schema: Schema) fails { Error } {
+    if schema.fields.is_empty() { fail .Invalid }
+    let names: Set<str> = Set.new()
+    for field in schema.fields {
+        if field.name.is_empty() || !names.insert(std.text.ascii_lower_str(field.name)) { fail .Invalid }
+    }
+}
+
+pub fn Schema.position(schema: Schema, name: str) -> u64 fails { Error } {
+    for i in 0..schema.fields.len() {
+        if std.text.eq_ignore_ascii_case(schema.fields[i].name, name) { return i }
+    }
+    fail .Missing
+}
+
+pub fn Column.kind(column: Column) -> DataType {
+    match column {
+        .Unsigned(_) => .UInt64
+        .Signed(_) => .Int64
+        .Text(_) => .Text
+        .Boolean(_) => .Boolean
+        .Timestamp(_) => .Timestamp
+        .Binary(_) => .Binary
+    }
+}
+
+pub fn Column.len(column: Column) -> u64 {
+    match column {
+        .Unsigned(v) => v.len()
+        .Signed(v) => v.len()
+        .Text(v) => v.len()
+        .Boolean(v) => v.len()
+        .Timestamp(v) => v.len()
+        .Binary(v) => v.len()
+    }
+}
+
+priv fn gather<T: std.Clone>(values: Vec<T>, rows: [u64]) -> Vec<T> fails { Error } {
+    let result: Vec<T> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let .Some(value) = values.get_cloned(row) else { fail .Invalid }
+        result.push(move value)
+    }
+    result
+}
+
+pub fn Column.take(column: Column, rows: [u64]) -> Column fails { Error } {
+    match column {
+        .Unsigned(v) => .Unsigned(gather(v, rows)?)
+        .Signed(v) => .Signed(gather(v, rows)?)
+        .Text(v) => .Text(gather(v, rows)?)
+        .Boolean(v) => .Boolean(gather(v, rows)?)
+        .Timestamp(v) => .Timestamp(gather(v, rows)?)
+        .Binary(v) => .Binary(gather(v, rows)?)
+    }
+}
+
+pub fn Column.extend(mut column: Column, other: Column) fails { Error } {
+    if column.kind() != other.kind() { fail .Invalid }
+    let original = std.mem.replace(mut column, .Unsigned([]))
+    column = match move original {
+        .Unsigned(v) => {
+            let .Unsigned(more) = other else { fail .Invalid }
+            v.append_copy(more)
+            .Unsigned(move v)
+        }
+        .Signed(v) => {
+            let .Signed(more) = other else { fail .Invalid }
+            v.append_copy(more)
+            .Signed(move v)
+        }
+        .Text(v) => {
+            let .Text(more) = other else { fail .Invalid }
+            v.append_cloned(more)
+            .Text(move v)
+        }
+        .Boolean(v) => {
+            let .Boolean(more) = other else { fail .Invalid }
+            v.append_copy(more)
+            .Boolean(move v)
+        }
+        .Timestamp(v) => {
+            let .Timestamp(more) = other else { fail .Invalid }
+            v.append_copy(more)
+            .Timestamp(move v)
+        }
+        .Binary(v) => {
+            let .Binary(more) = other else { fail .Invalid }
+            v.append_cloned(more)
+            .Binary(move v)
+        }
+    }
+}
+
+priv fn RecordBatch.row_count(batch: RecordBatch) -> u64 fails { Error } {
+    let .Some(first) = batch.columns.get_view(0) else { fail .Invalid }
+    let count = first.len()
+    for i in 1..batch.columns.len() {
+        if batch.columns[i].len() != count { fail .Invalid }
+    }
+    count
+}
+
+pub fn RecordBatch.validate(batch: RecordBatch, schema: Schema) -> u64 fails { Error } {
+    schema.validate()?
+    if batch.columns.len() != schema.fields.len() { fail .Invalid }
+    for i in 0..batch.columns.len() {
+        if batch.columns[i].kind() != schema.fields[i].kind { fail .Invalid }
+    }
+    batch.row_count()?
+}
+
+pub fn RecordBatch.take(batch: RecordBatch, rows: [u64]) -> RecordBatch fails { Error } {
+    let _ = batch.row_count()?
+    let columns: Vec<Column> = Vec.with_capacity(batch.columns.len())
+    for column in batch.columns { columns.push(column.take(rows)?) }
+    RecordBatch { columns }
+}

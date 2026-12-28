@@ -1,0 +1,65 @@
+namespace microlytics.core
+
+priv fn operator_sample() -> DataSet {
+    DataSet {
+        schema: Schema { fields: [
+            Field { name: "id", kind: .Text },
+            Field { name: "score", kind: .Int64 },
+            Field { name: "key", kind: .Binary },
+        ] }
+        batch: RecordBatch { columns: [
+            .Text(["a", "b", "c", "d"]),
+            .Signed([2, -1, 10, 2]),
+            .Binary([[255], [0, 1], [0], [0, 1]]),
+        ] }
+    }
+}
+
+test "typed operators compose and preserve requested row and field order" {
+    let data = operator_sample()
+    let filtered = data.filter("score", .AtLeast, .Signed(2))?
+    let result = filtered.project(["SCORE", "id"])?.take([2, 1, 2])?
+    assert result.schema.fields == [data.schema.fields[1].clone(), data.schema.fields[0].clone()]
+    assert result.batch.columns == [.Signed([2, 10, 2]), .Text(["d", "c", "d"])]
+    assert try { data.project(["id", "ID"])?; false } catch { Error.Invalid => true, _ => ? }
+    assert try { data.project(["unknown"])?; false } catch { Error.Missing => true, _ => ? }
+    assert try { data.take([4])?; false } catch { Error.Invalid => true, _ => ? }
+}
+
+test "typed ordering keeps ties stable and compares binary prefixes" {
+    let data = operator_sample()
+    assert data.order_by("score", false)?.batch.columns[0] == .Text(["b", "a", "d", "c"])
+    assert data.order_by("score", true)?.batch.columns[0] == .Text(["c", "a", "d", "b"])
+    assert data.order_by("key", false)?.batch.columns[0] == .Text(["c", "b", "d", "a"])
+}
+
+test "column selections compare typed values and reject mismatches even without rows" {
+    let times: Column = .Timestamp([std.u64.MAX, 1, 2])
+    assert times.select_where(.Greater, .Timestamp(2))?.rows() == [0]
+    assert times.select_where(.AtMost, .Timestamp(2))?.rows() == [1, 2]
+    let flags: Column = .Boolean([true, false])
+    assert flags.select_where(.Different, .Boolean(true))?.rows() == [1]
+    let data = operator_sample()
+    assert data.batch.columns[2].select_where(.Equal, .Binary([0, 1]))?.rows() == [1, 3]
+    assert data.batch.columns[0].select_where(.Less, .Text("c"))?.rows() == [0, 1]
+    let empty: Column = .Unsigned([])
+    assert empty.select_where(.AtLeast, .Unsigned(0))?.rows().is_empty()
+    assert try { empty.select_where(.Less, .Timestamp(0))?; false } catch { Error.Invalid => true, _ => ? }
+    assert try { empty.select_where(.Equal, .Signed(0))?; false } catch { Error.Invalid => true, _ => ? }
+}
+
+test "computed columns use the current batch and enforce the declared type and length" {
+    let data = operator_sample().take([1, 2])?
+    let field = Field { name: "positive", kind: .Boolean }
+    let result = data.with_column(field) { input =>
+        let flags: Vec<bool> = []
+        if input.batch.columns[1] is .Signed(scores) {
+            for score in scores { flags.push(score > 0) }
+        }
+        Column.Boolean(move flags)
+    }?
+    assert result.schema.fields[3] == field
+    assert result.batch.columns[3] == .Boolean([false, true])
+    assert try { data.with_column(field) { _ => Column.Boolean([true]) }?; false } catch { Error.Invalid => true, _ => ? }
+    assert try { data.with_column(field) { _ => Column.Signed([1, 2]) }?; false } catch { Error.Invalid => true, _ => ? }
+}

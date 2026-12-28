@@ -1,0 +1,59 @@
+namespace microlytics.core
+
+test "typed pages preserve kinds, empty values and numeric extremes" {
+    let columns: Vec<Column> = [
+        .Unsigned([0, std.u64.MAX]),
+        .Signed([std.i64.MIN, -1, 0, 1, std.i64.MAX]),
+        .Text(["", "δ", "a string longer than twenty-three bytes"]),
+        .Boolean([true, false, true]),
+        .Timestamp([1700000000000, 1700000000012, 1700000000001]),
+        .Binary([[], [0, 255, 128]]),
+        .Unsigned([]), .Signed([]), .Text([]), .Boolean([]), .Timestamp([]), .Binary([])
+    ]
+    for column in columns {
+        assert Column.decode_page(column.encode_page()?)? == column
+    }
+}
+
+test "typed pages compress numeric blocks across the storage row boundary" {
+    let values = Vec.filled<u64>(500, std.u64.MAX)
+    values.push(42)
+    let column = Column.Unsigned(move values)
+    let data = column.encode_page()?
+    assert data.len() < 100
+    assert Column.decode_page(data)? == column
+}
+
+test "typed pages reject truncation and single byte corruption" {
+    let data = Column.Text(["abc", ""]).encode_page()?
+    for i in 0..data.len() {
+        assert (try Column.decode_page(data[0..i])).is_err()
+        let damaged = data.clone()
+        damaged[i] = damaged[i] ^ 1
+        assert (try Column.decode_page(damaged)).is_err()
+    }
+}
+
+priv fn page_test_invalid(version: u8, tag: u8, rows: u64, payload: [u8]) -> bool {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(version)
+    out.push_byte(tag)
+    out.push_u64_le(rows)
+    out.push_bytes(payload)
+    let checksum = std.hash.crc32c(out.view_of())
+    out.push_u32_le(checksum)
+    (try Column.decode_page(out.view_of())).is_err()
+}
+
+test "typed pages validate structure even with a valid checksum" {
+    assert page_test_invalid(2, 4, 1, [1])
+    assert page_test_invalid(1, 99, 0, [])
+    assert page_test_invalid(1, 4, 1, [2])
+    assert page_test_invalid(1, 4, 2, [1])
+    assert page_test_invalid(1, 1, std.u64.MAX, [])
+    assert page_test_invalid(1, 2, 1, [255, 255])
+    assert page_test_invalid(1, 5, 1, [9, 0, 57, 0, 0, 0, 0, 0, 0, 0, 0])
+    assert page_test_invalid(1, 3, 1, [1, 0, 0, 0, 0, 0, 0, 0, 255])
+    assert page_test_invalid(1, 6, 1, [255, 255, 255, 255, 255, 255, 255, 255])
+    assert page_test_invalid(1, 6, 0, [0])
+}

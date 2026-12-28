@@ -1,0 +1,60 @@
+namespace microlytics.core
+
+test "typed SQL preserves integer precision and exposes boolean text and timestamp ticks" {
+    let data = DataSet {
+        schema: Schema { fields: [
+            Field { name: "label", kind: .Text },
+            Field { name: "amount", kind: .Int64 },
+            Field { name: "id", kind: .UInt64 },
+            Field { name: "active", kind: .Boolean },
+            Field { name: "ticks", kind: .Timestamp },
+        ] }
+        batch: RecordBatch { columns: [
+            .Text(["west", "east"]), .Signed([-3, 8]), .Unsigned([9223372036854775807, 2]),
+            .Boolean([true, false]), .Timestamp([9007199254740993, 9007199254740992]),
+        ] }
+    }
+    let relation = data.relation()?
+    assert relation.kinds == ["text", "int", "int", "text", "int"]
+    assert data.sql("items", "SELECT * FROM items ORDER BY id")? == [
+        ["east", "8", "2", "false", "9007199254740992"],
+        ["west", "-3", "9223372036854775807", "true", "9007199254740993"],
+    ]
+    let stmt = parse_select("SELECT SUM(amount) FROM items WHERE active = 'true' AND ticks > 9007199254740992")?
+    assert data.execute("items", stmt)? == [["-3"]]
+    assert try { data.execute("other", stmt)?; false } catch { Error.Invalid => true, _ => ? }
+}
+
+test "typed SQL rejects unsigned values outside the executor integer range" {
+    let ids = DataSet {
+        schema: Schema { fields: [Field { name: "id", kind: .UInt64 }] }
+        batch: RecordBatch { columns: [.Unsigned([0, std.i64.MAX.to_u64() + 1])] }
+    }
+    assert try { ids.relation()?; false } catch { Error.Limit => true, _ => ? }
+    let times = DataSet {
+        schema: Schema { fields: [Field { name: "ticks", kind: .Timestamp }] }
+        batch: RecordBatch { columns: [.Timestamp([std.u64.MAX])] }
+    }
+    assert try { times.sql("t", "SELECT ticks FROM t")?; false } catch { Error.Limit => true, _ => ? }
+}
+
+test "typed SQL rejects binary columns and validates schema before conversion" {
+    let data = DataSet {
+        schema: Schema { fields: [Field { name: "payload", kind: .Binary }] }
+        batch: RecordBatch { columns: [.Binary([[0, 255]])] }
+    }
+    assert try { data.relation()?; false } catch { Error.Invalid => true, _ => ? }
+    let mismatch = DataSet {
+        schema: Schema { fields: [Field { name: "amount", kind: .Int64 }] }
+        batch: RecordBatch { columns: [.Text(["12"])] }
+    }
+    assert try { mismatch.relation()?; false } catch { Error.Invalid => true, _ => ? }
+}
+
+test "typed SQL retains column kinds for empty input" {
+    let data = DataSet {
+        schema: Schema { fields: [Field { name: "amount", kind: .Int64 }] }
+        batch: RecordBatch { columns: [.Signed([])] }
+    }
+    assert data.sql("items", "SELECT COUNT(*) FROM items WHERE amount > 0")? == [["0"]]
+}

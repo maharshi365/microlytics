@@ -1,0 +1,172 @@
+namespace microlytics.core
+
+@derive(Copy, Eq, std.Json)
+pub enum IndexKind { Hash, Inverted, Bitmap, Sparse }
+
+@derive(Eq, Hash, Ord)
+pub enum Scalar {
+    Unsigned(u64)
+    Signed(i64)
+    Text(str)
+    Boolean(bool)
+    Timestamp(u64)
+    Binary(Vec<u8>)
+}
+
+priv struct IndexPair { key: Scalar, row: u64 }
+
+pub struct ColumnIndex {
+    priv strategy: IndexKind
+    priv column_type: DataType
+    priv heads: Map<Scalar, u64>
+    priv previous: Vec<u64>
+    priv postings: Map<Scalar, Vec<u64>>
+    priv bitmaps: Map<Scalar, Selection>
+    priv pairs: Vec<IndexPair>
+}
+
+pub fn ColumnIndex.kind(index: ColumnIndex) -> IndexKind { index.strategy }
+
+priv fn bounds_positions<T>(xs: Vec<T>, compare: (T, T) -> Ordering) -> Vec<u64> {
+    let low: u64 = 0
+    let high: u64 = 0
+    for i in 1..xs.len() {
+        if compare(xs[i], xs[low]) == .Less { low = i }
+        if compare(xs[i], xs[high]) == .Greater { high = i }
+    }
+    [low, high]
+}
+
+priv fn column_bounds(column: Column) -> Column fails { Error } {
+    if column.len() == 0 { fail .Invalid }
+    let ids = match column {
+        .Unsigned(xs) => bounds_positions(xs) { a, b => a.cmp(b) }
+        .Signed(xs) => bounds_positions(xs) { a, b => a.cmp(b) }
+        .Timestamp(xs) => bounds_positions(xs) { a, b => a.cmp(b) }
+        .Boolean(xs) => bounds_positions(xs) { a, b => a.cmp(b) }
+        .Text(xs) => bounds_positions(xs) { a, b => a.cmp(b) }
+        .Binary(xs) => bounds_positions(xs) { a, b => std.bytes.cmp(a, b) }
+    }
+    column.take(ids)?
+}
+
+pub fn Column.scalar(column: Column, row: u64) -> Scalar fails { Error } {
+    if row >= column.len() { fail .Invalid }
+    match column {
+        .Unsigned(xs) => .Unsigned(xs[row])
+        .Signed(xs) => .Signed(xs[row])
+        .Text(xs) => .Text(xs[row].clone())
+        .Boolean(xs) => .Boolean(xs[row])
+        .Timestamp(xs) => .Timestamp(xs[row])
+        .Binary(xs) => .Binary(xs[row].clone())
+    }
+}
+
+priv fn index_scan<T: Eq>(xs: Vec<T>, value: T) -> Selection {
+    let rows: Vec<u64> = []
+    for i in 0..xs.len() {
+        if xs[i] == value { rows.push(i) }
+    }
+    Selection.from_rows(rows)
+}
+
+pub fn Column.select_equal(column: Column, value: Scalar) -> Selection fails { Error } {
+    match column {
+        .Unsigned(xs) => { if value is .Unsigned(v) { return index_scan(xs, v) } }
+        .Signed(xs) => { if value is .Signed(v) { return index_scan(xs, v) } }
+        .Text(xs) => { if value is .Text(v) { return index_scan(xs, v) } }
+        .Boolean(xs) => { if value is .Boolean(v) { return index_scan(xs, v) } }
+        .Timestamp(xs) => { if value is .Timestamp(v) { return index_scan(xs, v) } }
+        .Binary(xs) => { if value is .Binary(v) { return index_scan(xs, v) } }
+    }
+    fail .Invalid
+}
+
+priv fn index_build<T>(kind: IndexKind, column_type: DataType, xs: Vec<T>, scalar: T -> Scalar) -> ColumnIndex {
+    let index = ColumnIndex {
+        strategy: kind, column_type
+        heads: Map.new(), previous: [], postings: Map.new(), bitmaps: Map.new(), pairs: []
+    }
+    let postings: Map<Scalar, Vec<u64>> = Map.new()
+    for row in 0..xs.len() {
+        let key = scalar(xs[row])
+        match kind {
+            .Hash => {
+                index.previous.push(index.heads.replace(move key, row) ?? std.u64.MAX)
+            }
+            .Inverted | .Bitmap => postings.push_entry(move key, row)
+            .Sparse => index.pairs.push(IndexPair { key: move key, row })
+        }
+    }
+    if kind == .Inverted {
+        index.postings = move postings
+    } else if kind == .Bitmap {
+        let keys = postings.keys_view()
+        let lists = postings.values_view()
+        for i in 0..keys.len() {
+            index.bitmaps.insert(keys[i].clone(), Selection.from_rows(lists[i]))
+        }
+    } else if kind == .Sparse {
+        index.pairs.sort_by { a, b =>
+            let order = a.key.cmp(b.key)
+            if order == .Equal { a.row.cmp(b.row) } else { order }
+        }
+    }
+    index
+}
+
+pub fn ColumnIndex.build(kind: IndexKind, column: Column) -> ColumnIndex {
+    match column {
+        .Unsigned(xs) => index_build(kind, .UInt64, xs) { x => .Unsigned(x) }
+        .Signed(xs) => index_build(kind, .Int64, xs) { x => .Signed(x) }
+        .Text(xs) => index_build(kind, .Text, xs) { x => .Text(x.clone()) }
+        .Boolean(xs) => index_build(kind, .Boolean, xs) { x => .Boolean(x) }
+        .Timestamp(xs) => index_build(kind, .Timestamp, xs) { x => .Timestamp(x) }
+        .Binary(xs) => index_build(kind, .Binary, xs) { x => .Binary(x.clone()) }
+    }
+}
+
+priv fn index_type(value: Scalar) -> DataType {
+    match value {
+        .Unsigned(_) => .UInt64
+        .Signed(_) => .Int64
+        .Text(_) => .Text
+        .Boolean(_) => .Boolean
+        .Timestamp(_) => .Timestamp
+        .Binary(_) => .Binary
+    }
+}
+
+pub fn ColumnIndex.lookup(index: ColumnIndex, value: Scalar) -> Selection fails { Error } {
+    if index.column_type != index_type(value) { fail .Invalid }
+    let rows: Vec<u64> = []
+    match index.strategy {
+        .Hash => {
+            let row = index.heads.lookup(value) ?? std.u64.MAX
+            while row != std.u64.MAX {
+                rows.push(row)
+                row = index.previous[row]
+            }
+            rows.reverse()
+        }
+        .Inverted => {
+            if index.postings.get_view(value) is .Some(found) { return Selection.from_rows(found.view_of()) }
+        }
+        .Bitmap => {
+            if index.bitmaps.lookup(value) is .Some(found) { return move found }
+        }
+        .Sparse => {
+            let lo: u64 = 0
+            let hi = index.pairs.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if index.pairs[mid].key < value { lo = mid + 1 } else { hi = mid }
+            }
+            while lo < index.pairs.len() && index.pairs[lo].key == value {
+                rows.push(index.pairs[lo].row)
+                lo += 1
+            }
+        }
+    }
+    Selection.from_rows(rows)
+}

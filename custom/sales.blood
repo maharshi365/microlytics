@@ -1,0 +1,18 @@
+namespace microlytics.custom
+
+pub fn sales() -> microlytics.core.TableSpec {
+    microlytics.core.TableSpec.new()
+        .column("city", .Text)
+        .column("units", .UInt64)
+        .column("paid", .Boolean)
+        .index("city", .Inverted)
+        .index("paid", .Bitmap)
+}
+
+pub fn paid_by_city() -> microlytics.core.Query {
+    microlytics.core.Query.new("sales")
+        .filter("paid", .Equal, .Boolean(true))
+        .group_by(["city"])
+        .measure("units", .Sum, "total")
+        .order_by("total", true)
+}

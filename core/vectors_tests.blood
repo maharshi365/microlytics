@@ -1,0 +1,79 @@
+namespace microlytics.core
+
+priv fn vector_schema() -> Schema {
+    Schema { fields: [
+        Field { name: "id", kind: .UInt64 },
+        Field { name: "delta", kind: .Int64 },
+        Field { name: "Label", kind: .Text },
+        Field { name: "active", kind: .Boolean },
+        Field { name: "time", kind: .Timestamp },
+        Field { name: "payload", kind: .Binary }
+    ] }
+}
+
+priv fn vector_batch() -> RecordBatch {
+    RecordBatch { columns: [
+        .Unsigned([0, std.u64.MAX]), .Signed([-4, 5]), .Text(["λ", ""]),
+        .Boolean([true, false]), .Timestamp([12, 34]), .Binary([[255, 0], []])
+    ] }
+}
+
+test "vector schema preserves names and kinds and resolves ASCII case" {
+    let schema = vector_schema()
+    let restored: Schema = std.json.decode(std.json.encode(schema))?
+    assert restored == schema
+    assert restored.position("lABEL")? == 2
+    assert try { restored.position("absent")?; false } catch { Error.Missing => true, _ => ? }
+    for bad in [
+        Schema { fields: [] },
+        Schema { fields: [Field { name: "", kind: .Text }] },
+        Schema { fields: [Field { name: "ID", kind: .UInt64 }, Field { name: "id", kind: .Text }] }
+    ] {
+        assert try { bad.validate()?; false } catch { Error.Invalid => true, _ => ? }
+    }
+}
+
+test "vector selections retain row order duplicates and typed empty columns" {
+    let batch = vector_batch()
+    let schema = vector_schema()
+    assert batch.validate(schema)? == 2
+    let rows: Vec<u64> = [1, 0, 1]
+    let selected = batch.take(rows)?
+    assert selected.validate(schema)? == 3
+    assert selected == RecordBatch { columns: [
+        .Unsigned([std.u64.MAX, 0, std.u64.MAX]), .Signed([5, -4, 5]), .Text(["", "λ", ""]),
+        .Boolean([false, true, false]), .Timestamp([34, 12, 34]), .Binary([[], [255, 0], []])
+    ] }
+    let empty: Vec<u64> = []
+    let rebuilt = batch.take(empty)?
+    assert rebuilt.validate(schema)? == 0
+    let combined: Vec<u64> = [0, 1, 1, 0, 1]
+    let expected = batch.take(combined)?
+    for i in 0..batch.columns.len() {
+        let column = rebuilt.columns[i].clone()
+        assert column.kind() == schema.fields[i].kind
+        column.extend(batch.columns[i])?
+        column.extend(selected.columns[i])?
+        assert column.len() == 5
+        assert column == expected.columns[i]
+    }
+}
+
+test "vector validation rejects malformed batches and invalid operations" {
+    let schema = Schema { fields: [Field { name: "id", kind: .UInt64 }, Field { name: "ts", kind: .Timestamp }] }
+    let ragged = RecordBatch { columns: [.Unsigned([1]), .Timestamp([])] }
+    for bad in [
+        RecordBatch { columns: [.Unsigned([1])] },
+        RecordBatch { columns: [.Unsigned([1]), .Unsigned([2])] },
+        ragged.clone()
+    ] {
+        assert try { bad.validate(schema)?; false } catch { Error.Invalid => true, _ => ? }
+    }
+    let empty: Vec<u64> = []
+    assert try { ragged.take(empty)?; false } catch { Error.Invalid => true, _ => ? }
+    let rows: Vec<u64> = [0, 2]
+    assert try { vector_batch().take(rows)?; false } catch { Error.Invalid => true, _ => ? }
+    let ids = Column.Unsigned([1])
+    assert try { ids.extend(.Timestamp([2]))?; false } catch { Error.Invalid => true, _ => ? }
+    assert ids == Column.Unsigned([1])
+}

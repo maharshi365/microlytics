@@ -8,6 +8,7 @@ WORKDIR /work
 COPY workspace.blood package.blood package.lock ./
 COPY storage/package.blood ./storage/
 COPY core/package.blood ./core/
+COPY custom/package.blood ./custom/
 COPY product/package.blood ./product/
 COPY logs/package.blood ./logs/
 COPY otlp/package.blood ./otlp/
@@ -17,6 +18,7 @@ RUN blood pkg fetch
 COPY lab/ ./lab/
 COPY storage/*.blood ./storage/
 COPY core/*.blood ./core/
+COPY custom/*.blood ./custom/
 COPY product/ ./product/
 COPY logs/ ./logs/
 COPY otlp/*.blood ./otlp/

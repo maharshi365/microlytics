@@ -1,0 +1,142 @@
+namespace microlytics.core
+
+priv const PAGE_BLOCK_ROWS: u64 = 500
+
+priv fn page_write_numbers(mut out: std.bytes.Bytes, values: [u64]) fails { Error } {
+    let pos: u64 = 0
+    while pos < values.len() {
+        let end = pos + std.num.min(PAGE_BLOCK_ROWS, values.len() - pos)
+        let low = values[pos]
+        let high = low
+        for value in values[pos..end] {
+            if value < low { low = value }
+            if value > high { high = value }
+        }
+        let block = microlytics.storage.encode_numbers(values[pos..end], low, high)
+        if block.is_empty() || block.len() > std.u16.MAX.to_u64() { fail .Limit }
+        out.push_u16_le(block.len().to_u16())
+        out.push_bytes(block)
+        pos = end
+    }
+}
+
+priv fn page_read_numbers(data: [u8], rows: u64) -> Vec<u64> fails { Error } {
+    // Grow only from validated blocks. The row count comes from disk.
+    let values = Vec.new<u64>()
+    let pos: u64 = 0
+    while values.len() < rows {
+        if data.len() - pos < 2 { fail .Corrupt }
+        let size = std.bytes.load_u16_le(data, pos).to_u64()
+        pos += 2
+        if size > data.len() - pos { fail .Corrupt }
+        let count = std.num.min(PAGE_BLOCK_ROWS, rows - values.len())
+        let .Ok(block) = try microlytics.storage.decode_numbers(data[pos..pos + size], count)
+            else { fail .Corrupt }
+        for value in block { values.push(value) }
+        pos += size
+    }
+    if pos != data.len() { fail .Corrupt }
+    values
+}
+
+// Version, type, little-endian row count, payload, CRC32C of all preceding bytes.
+pub fn Column.encode_page(column: Column) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1)
+    let tag: u8 = match column {
+        .Unsigned(_) => 1
+        .Signed(_) => 2
+        .Text(_) => 3
+        .Boolean(_) => 4
+        .Timestamp(_) => 5
+        .Binary(_) => 6
+    }
+    out.push_byte(tag)
+    out.push_u64_le(column.len())
+    match column {
+        .Unsigned(values) => page_write_numbers(mut out, values)?
+        .Timestamp(values) => page_write_numbers(mut out, values)?
+        .Signed(values) => {
+            let words = Vec.with_capacity<u64>(values.len())
+            for value in values {
+                // Zigzag without negating the minimum signed integer.
+                if value < 0 { words.push((-(value + 1)).to_u64() * 2 + 1) }
+                else { words.push(value.to_u64() * 2) }
+            }
+            page_write_numbers(mut out, words)?
+        }
+        .Boolean(values) => {
+            for value in values { out.push_byte(if value { 1 } else { 0 }) }
+        }
+        .Text(values) => {
+            for value in values {
+                out.push_u64_le(value.len())
+                out.push_str(value)
+            }
+        }
+        .Binary(values) => {
+            for value in values {
+                out.push_u64_le(value.len())
+                out.push_bytes(value)
+            }
+        }
+    }
+    let checksum = std.hash.crc32c(out.view_of())
+    out.push_u32_le(checksum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn page_read_bytes(data: [u8], rows: u64, text: bool) -> Column fails { Error } {
+    let strings = Vec.new<str>()
+    let blobs = Vec.new<Vec<u8>>()
+    let pos: u64 = 0
+    for i in 0..rows {
+        if data.len() - pos < 8 { fail .Corrupt }
+        let size = std.bytes.load_u64_le(data, pos)
+        pos += 8
+        if size > data.len() - pos { fail .Corrupt }
+        let bytes = data[pos..pos + size]
+        if text {
+            let .Ok(value) = try std.text.from_utf8_slice(bytes) else { fail .Corrupt }
+            strings.push(move value)
+        } else {
+            blobs.push(bytes.to_vec())
+        }
+        pos += size
+    }
+    if pos != data.len() { fail .Corrupt }
+    if text { .Text(move strings) } else { .Binary(move blobs) }
+}
+
+pub fn Column.decode_page(data: [u8]) -> Column fails { Error } {
+    if data.len() < 14 || data[0] != 1 { fail .Corrupt }
+    let end = data.len() - 4
+    if std.hash.crc32c(data[0..end]) != std.bytes.load_u32_le(data, end) { fail .Corrupt }
+    let rows = std.bytes.load_u64_le(data, 2)
+    let payload = data[10..end]
+    match data[1] {
+        1 => .Unsigned(page_read_numbers(payload, rows)?)
+        2 => {
+            let words = page_read_numbers(payload, rows)?
+            let values = Vec.with_capacity<i64>(words.len())
+            for word in words {
+                let magnitude = (word >> 1).to_i64()
+                values.push(if (word & 1) == 0 { magnitude } else { -magnitude - 1 })
+            }
+            .Signed(move values)
+        }
+        3 => page_read_bytes(payload, rows, true)?
+        4 => {
+            if payload.len() != rows { fail .Corrupt }
+            let values = Vec.with_capacity<bool>(rows)
+            for byte in payload {
+                if byte > 1 { fail .Corrupt }
+                values.push(byte == 1)
+            }
+            .Boolean(move values)
+        }
+        5 => .Timestamp(page_read_numbers(payload, rows)?)
+        6 => page_read_bytes(payload, rows, false)?
+        _ => fail .Corrupt
+    }
+}

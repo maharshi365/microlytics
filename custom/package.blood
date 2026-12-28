@@ -1,0 +1,6 @@
+Package {
+    name: "microlytics.custom"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [Dep { name: "microlytics.core", caps: [.Fs] }]
+}

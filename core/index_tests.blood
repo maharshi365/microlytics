@@ -1,0 +1,40 @@
+namespace microlytics.core
+
+priv fn index_parity(column: Column, value: Scalar, expected: Vec<u64>) fails { Error } {
+    let scan = column.select_equal(value)?
+    assert scan.rows() == expected
+    for row in expected { assert column.scalar(row)? == value }
+    for kind in [IndexKind.Hash, IndexKind.Inverted, IndexKind.Bitmap, IndexKind.Sparse] {
+        let index = ColumnIndex.build(kind, column)
+        assert index.kind() == kind
+        assert index.lookup(value)?.rows() == scan.rows()
+    }
+}
+
+test "column indexes agree with typed scans on duplicates and misses" {
+    index_parity(.Unsigned([std.u64.MAX, 0, std.u64.MAX]), .Unsigned(std.u64.MAX), [0, 2])?
+    index_parity(.Signed([-3, 0, -3]), .Signed(-3), [0, 2])?
+    index_parity(.Text(["α", "", "α"]), .Text("α"), [0, 2])?
+    index_parity(.Boolean([true, false, false]), .Boolean(false), [1, 2])?
+    index_parity(.Timestamp([3, 1, 3]), .Timestamp(3), [0, 2])?
+    index_parity(.Binary([[255, 0], [255], [], [255, 0]]), .Binary([255, 0]), [0, 3])?
+    index_parity(.Signed([-1, 1]), .Signed(0), [])?
+    index_parity(.Text([]), .Text(""), [])?
+}
+
+test "column indexes preserve row order across bitmap word boundaries" {
+    let xs = Vec.filled<u64>(194, 0)
+    let rows: Vec<u64> = [0, 63, 64, 65, 193]
+    for row in rows { xs[row] = 1 }
+    index_parity(.Unsigned(move xs), .Unsigned(1), rows)?
+}
+
+test "column indexes reject mismatched scalars even when empty" {
+    let column = Column.Timestamp([])
+    assert try { column.scalar(0)?; false } catch { Error.Invalid => true, _ => ? }
+    assert try { column.select_equal(.Unsigned(0))?; false } catch { Error.Invalid => true, _ => ? }
+    for kind in [IndexKind.Hash, IndexKind.Inverted, IndexKind.Bitmap, IndexKind.Sparse] {
+        let index = ColumnIndex.build(kind, column)
+        assert try { index.lookup(.Unsigned(0))?; false } catch { Error.Invalid => true, _ => ? }
+    }
+}

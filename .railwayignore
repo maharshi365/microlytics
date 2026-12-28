@@ -6,6 +6,8 @@
 !/storage/*.blood
 !/core/
 !/core/*.blood
+!/custom/
+!/custom/*.blood
 !/product/
 !/product/**/
 !/product/**/*.blood

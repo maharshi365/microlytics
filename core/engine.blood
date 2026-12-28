@@ -1,0 +1,206 @@
+namespace microlytics.core
+
+@derive(std.Json)
+pub struct IndexSpec {
+    pub column: str
+    pub kind: IndexKind
+}
+
+@derive(std.Json)
+pub struct TableSpec {
+    pub schema: Schema
+    pub indexes: Vec<IndexSpec> = []
+}
+
+pub fn TableSpec.new() -> TableSpec { TableSpec { schema: Schema { fields: [] } } }
+
+pub fn TableSpec.column(move spec: TableSpec, move name: str, kind: DataType) -> TableSpec {
+    spec.schema.fields.push(Field { name: move name, kind })
+    move spec
+}
+
+pub fn TableSpec.index(move spec: TableSpec, move column: str, kind: IndexKind) -> TableSpec {
+    spec.indexes.push(IndexSpec { column: move column, kind })
+    move spec
+}
+
+priv fn TableSpec.validate(spec: TableSpec) fails { Error } {
+    spec.schema.validate()?
+    let used = Set.new<u64>()
+    for index in spec.indexes {
+        if !used.insert(spec.schema.position(index.column)?) { fail .Invalid }
+    }
+}
+
+@derive(std.Json)
+priv struct CatalogEntry {
+    pub spec: TableSpec
+    pub generation: u64
+    pub batches: u64 = 0
+    pub rows: u64 = 0
+}
+
+pub struct Snapshot {
+    priv path: str
+    priv table: str
+    priv generation: u64
+    priv batches: u64
+    pub rows: u64
+}
+
+@derive(Copy)
+pub struct EngineOptions {
+    pub index_cache_pages: u64 = 256
+    pub max_batch_rows: u64 = 65536
+}
+
+pub linear struct Engine {
+    priv db: kv.KvDb
+    priv path: str
+    priv options: EngineOptions
+    priv indexes: Map<str, ColumnIndex>
+    priv last: QueryStats
+}
+
+pub fn Engine.open(path: str) -> Engine needs { std.sys.Fs } fails { kv.Error, Error } {
+    Engine.open_with(path, EngineOptions {})?
+}
+
+pub fn Engine.open_with(path: str, options: EngineOptions) -> Engine needs { std.sys.Fs } fails { kv.Error, Error } {
+    if options.max_batch_rows == 0 { fail .Invalid }
+    Engine { db: kv.KvDb.open(path)?, path: path.clone(), options, indexes: Map.new(), last: QueryStats {} }
+}
+
+pub fn Engine.close(move engine: Engine) needs { std.sys.Fs } fails { kv.Error } {
+    let Engine { db, .. } = move engine
+    kv.KvDb.close(move db)?
+}
+
+priv fn catalog_key(table: str) -> str fails { Error } {
+    if table.trim().is_empty() { fail .Invalid }
+    if table.len() > 255 { fail .Limit }
+    "engine/v1/table/${std.text.ascii_lower_str(table)}"
+}
+
+priv fn publish_entry(mut writes: kv.WriteBatch, key: str, entry: CatalogEntry) {
+    let value = std.bytes.Bytes.new()
+    value.push_str(std.json.encode(entry))
+    value.push_u32_le(std.hash.crc32c(value.view_of()))
+    writes.put(key, value.view_of())
+}
+
+priv fn catalog_entry(mut engine: Engine, table: str) -> CatalogEntry needs { std.sys.Fs } fails { kv.Error, Error } {
+    let .Some(bytes) = engine.db.get(catalog_key(table)?)? else { fail .Missing }
+    if bytes.len() <= 4 { fail Error.Corrupt }
+    let end = bytes.len() - 4
+    if std.hash.crc32c(bytes[0..end]) != std.bytes.load_u32_le(bytes, end) { fail Error.Corrupt }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes[0..end]) else { fail Error.Corrupt }
+    let .Ok(entry) = try std.json.decode<CatalogEntry>(text) else { fail Error.Corrupt }
+    if entry.generation == 0 || entry.batches > entry.rows || (try entry.spec.validate()).is_err() {
+        fail Error.Corrupt
+    }
+    move entry
+}
+
+pub fn Engine.create(mut engine: Engine, table: str, spec: TableSpec) needs { std.sys.Fs } fails { kv.Error, Error } {
+    engine.create_table(table, spec, .None)?
+}
+
+/// Publish an independent point-in-time projection, in query result order.
+pub fn Engine.materialize(mut engine: Engine, table: str, query: Query, move indexes: Vec<IndexSpec>)
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let data = engine.query(query)?
+    let spec = TableSpec { schema: move data.schema, indexes: move indexes }
+    engine.create_table(table, spec, .Some(move data.batch))?
+}
+
+priv fn Engine.create_table(mut engine: Engine, table: str, spec: TableSpec, move initial: Option<RecordBatch>)
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    spec.validate()?
+    let key = catalog_key(table)?
+    if engine.db.get(key)?.is_some() { fail .Conflict }
+    let previous = counter(mut engine.db, "engine/v1/generation")?
+    if previous == std.u64.MAX { fail .Limit }
+    let writes = kv.WriteBatch.new()
+    microlytics.storage.put_counter(mut writes, "engine/v1/generation", previous + 1)
+    let entry = CatalogEntry { spec: spec.clone(), generation: previous + 1 }
+    if initial is .Some(batch) {
+        let rows = batch.validate(spec.schema)?
+        while entry.rows < rows {
+            let end = entry.rows + std.num.min(rows - entry.rows, engine.options.max_batch_rows)
+            let ids = Selection.range(entry.rows, end).rows()
+            stage_batch(mut writes, mut entry, batch.take(ids)?, ids.len())?
+        }
+    }
+    publish_entry(mut writes, key, entry)
+    engine.db.write_batch_with(writes, .Stable)?
+}
+
+pub fn Engine.describe(mut engine: Engine, table: str) -> TableSpec needs { std.sys.Fs } fails { kv.Error, Error } {
+    catalog_entry(mut engine, table)?.spec
+}
+
+pub fn Engine.snapshot(mut engine: Engine, table: str) -> Snapshot needs { std.sys.Fs } fails { kv.Error, Error } {
+    let entry = catalog_entry(mut engine, table)?
+    Snapshot { path: engine.path.clone(), table: catalog_key(table)?, generation: entry.generation,
+        batches: entry.batches, rows: entry.rows }
+}
+
+priv fn page_key(generation: u64, batch: u64, column: u64) -> str {
+    "engine/v1/pages/$generation/$batch/$column"
+}
+
+pub fn Engine.append(mut engine: Engine, table: str, batch: RecordBatch) needs { std.sys.Fs } fails { kv.Error, Error } {
+    let entry = catalog_entry(mut engine, table)?
+    let rows = batch.validate(entry.spec.schema)?
+    if rows == 0 { fail .Invalid }
+    if rows > engine.options.max_batch_rows || rows > std.u64.MAX - entry.rows { fail .Limit }
+    let writes = kv.WriteBatch.new()
+    stage_batch(mut writes, mut entry, batch, rows)?
+    publish_entry(mut writes, catalog_key(table)?, entry)
+    engine.db.write_batch_with(writes, .Stable)?
+}
+
+priv fn stage_batch(mut writes: kv.WriteBatch, mut entry: CatalogEntry, batch: RecordBatch, rows: u64)
+    fails { Error } {
+    for i in 0..batch.columns.len() {
+        let key = page_key(entry.generation, entry.batches, i)
+        let page = batch.columns[i].encode_page()?
+        writes.put(key, page)
+    }
+    for index in entry.spec.indexes {
+        if index.kind != .Sparse { continue }
+        let id = entry.spec.schema.position(index.column)?
+        let key = page_key(entry.generation, entry.batches, id)
+        let bounds = column_bounds(batch.columns[id])?
+        writes.put("$key/bounds", bounds.encode_page()?)
+    }
+    entry.batches += 1
+    entry.rows += rows
+}
+
+pub fn Engine.drop_table(mut engine: Engine, table: str) needs { std.sys.Fs } fails { kv.Error, Error } {
+    let entry = catalog_entry(mut engine, table)?
+    let writes = kv.WriteBatch.new()
+    for batch in 0..entry.batches {
+        for i in 0..entry.spec.schema.fields.len() {
+            writes.delete(page_key(entry.generation, batch, i))
+        }
+        for index in entry.spec.indexes {
+            if index.kind == .Sparse {
+                let id = entry.spec.schema.position(index.column)?
+                writes.delete("${page_key(entry.generation, batch, id)}/bounds")
+            }
+        }
+    }
+    writes.delete(catalog_key(table)?)
+    engine.db.write_batch_with(writes, .Stable)?
+    engine.indexes = Map.new()
+}
+
+pub fn Engine.sql(mut engine: Engine, sql: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { kv.Error, Error } {
+    let stmt = parse_select(sql)?
+    let rows = engine.scan(stmt.table)?.execute(stmt.table, stmt)?
+    engine.last.rows_returned = rows.len()
+    move rows
+}

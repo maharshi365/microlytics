@@ -1,0 +1,122 @@
+namespace microlytics.custom
+
+test "a durable projection skips cold ranges, preserves ties and uses its own storage" {
+    provide { std.sys.MemFs } {
+        {
+            let db = microlytics.core.Engine.open_with("projection", microlytics.core.EngineOptions { max_batch_rows: 2 })?
+            defer microlytics.core.Engine.close(move db)?
+            db.create("sales", sales())?
+            let orders: Vec<Vec<u64>> = [[10, 5], [2, 10]]
+            for values in orders {
+                db.append("sales", microlytics.core.RecordBatch { columns: [
+                    .Text(["A", "B"]), .Unsigned(values.clone()), .Boolean([true, true])
+                ] })?
+            }
+            let q = microlytics.core.Query.new("sales").select(["units", "city"]).order_by("units", true)
+            db.materialize("ranked", q, [microlytics.core.IndexSpec { column: "units", kind: .Sparse }])?
+            db.drop_table("sales")?
+        }
+        let db = microlytics.core.Engine.open("projection")?
+        defer microlytics.core.Engine.close(move db)?
+        let q = microlytics.core.Query.new("ranked").filter("units", .AtLeast, .Unsigned(9)).select(["city"])
+        assert db.query(q)?.batch.columns == [.Text(["A", "B"])]
+        assert db.stats().batches_skipped == 1 && db.stats().pages_read == 2
+        let miss = microlytics.core.Query.new("ranked").filter("units", .Equal, .Unsigned(8))
+        assert db.query(miss)?.batch.columns[0].len() == 0
+        assert db.stats().pages_read == 0 && db.stats().bounds_read == 2
+    }
+}
+
+test "a custom engine can persist typed batches, filter, aggregate and run SQL with core alone" {
+    provide { std.sys.MemFs } {
+        {
+            let db = microlytics.core.Engine.open("shop")?
+            defer microlytics.core.Engine.close(move db)?
+            db.create("sales", sales())?
+            db.append("sales", microlytics.core.RecordBatch { columns: [
+                .Text(["York", "Bath", "York"]), .Unsigned([4, 8, 2]), .Boolean([true, true, false])
+            ] })?
+        }
+        let db = microlytics.core.Engine.open("shop")?
+        defer microlytics.core.Engine.close(move db)?
+        let cut = db.snapshot("sales")?
+        db.append("sales", microlytics.core.RecordBatch { columns: [
+            .Text(["York", "Bath"]), .Unsigned([3, 9]), .Boolean([true, false])
+        ] })?
+        let totals = paid_by_city()
+        let report = db.query(totals)?
+        assert report.batch.columns[0].scalar(0)? is .Text("Bath")
+        assert report.batch.columns[1].scalar(1)? is .Unsigned(7)
+        assert db.query(totals.at(cut))?.batch.columns[1].scalar(1)? is .Unsigned(4)
+        let orders = microlytics.core.Query.new("sales")
+            .filter("city", .Equal, .Text("York"))
+            .filter("paid", .Equal, .Boolean(true))
+            .select(["units"])
+        let first = db.query(orders)?
+        assert first.batch.columns.len() == 1 && first.batch.columns[0].len() == 2
+        let second = db.query(orders)?
+        assert second.batch.columns[0].scalar(1)? is .Unsigned(3)
+        assert db.stats().index_hits == 4 && db.stats().pages_read == 2
+        assert db.sql("SELECT city, sum(units) FROM sales GROUP BY city ORDER BY city")? ==
+            [["Bath", "17"], ["York", "9"]]
+    }
+}
+
+test "a streaming consumer can stop after one matching batch and read only requested pages" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("stream")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("sales", sales())?
+        for city in ["Bath", "York", "York"] {
+            db.append("sales", microlytics.core.RecordBatch { columns: [
+                .Text([city.clone(), city.clone()]), .Unsigned([10, 20]), .Boolean([true, false])
+            ] })?
+        }
+        let q = microlytics.core.Query.new("sales").filter("city", .Equal, .Text("York")).select(["units"])
+        let plan = db.explain(q)?
+        assert plan.batches == 3 && plan.early_limit && plan.sources.fields.len() == 1
+        assert plan.indexes.len() == 1 && plan.indexes[0].kind == .Inverted
+        let seen: u64 = 0
+        db.visit(q) { page =>
+            seen += page.batch.columns[0].len()
+            false
+        }?
+        let stats = db.stats()
+        assert seen == 2 && stats.batches_skipped == 1 && stats.batches_visited == 2
+        assert stats.pages_read == 3 && stats.index_builds == 2 && stats.rows_returned == 2
+        let limited = db.query(q.limit(3))?
+        assert limited.batch.columns[0] == .Unsigned([10, 20, 10])
+        let counts = microlytics.core.Query.new("sales").measure("*", .Count, "orders")
+        assert db.query(counts)?.batch.columns[0] == .Unsigned([6])
+        assert db.explain(counts)?.metadata_count && db.stats().pages_read == 0
+        assert try { db.visit(counts) { _page => true }?; false } catch { microlytics.core.Error.Invalid => true, _ => ? }
+    }
+}
+
+test "invalid schema, batch and stale snapshots cannot change a recreated table" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open_with("limits", microlytics.core.EngineOptions {
+            max_batch_rows: 1, index_cache_pages: 0
+        })?
+        defer microlytics.core.Engine.close(move db)?
+        let bad = sales().index("CITY", .Hash)
+        assert try { db.create("sales", bad)?; false } catch { microlytics.core.Error.Invalid => true, _ => ? }
+        db.create("sales", sales())?
+        assert try { db.create("SALES", sales())?; false } catch { microlytics.core.Error.Conflict => true, _ => ? }
+        let invalid = microlytics.core.RecordBatch { columns: [.Text(["A"]), .Unsigned([1]), .Boolean([])] }
+        assert try { db.append("sales", invalid)?; false } catch { microlytics.core.Error.Invalid => true, _ => ? }
+        let large = microlytics.core.RecordBatch { columns: [
+            .Text(["A", "B"]), .Unsigned([1, 2]), .Boolean([true, false])
+        ] }
+        assert try { db.append("sales", large)?; false } catch { microlytics.core.Error.Limit => true, _ => ? }
+        let cut = db.snapshot("sales")?
+        assert cut.rows == 0 && db.scan("SALES")?.batch.columns[0].len() == 0
+        let q = microlytics.core.Query.new("sales").filter("units", .Greater, .Text("one"))
+        assert try { let _ = db.query(q)?; false } catch { microlytics.core.Error.Invalid => true, _ => ? }
+        db.drop_table("sales")?
+        assert try { let _ = db.describe("sales")?; false } catch { microlytics.core.Error.Missing => true, _ => ? }
+        db.create("sales", sales())?
+        let stale = microlytics.core.Query.new("sales").at(cut)
+        assert try { let _ = db.query(stale)?; false } catch { microlytics.core.Error.Conflict => true, _ => ? }
+    }
+}
