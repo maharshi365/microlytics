@@ -89,14 +89,27 @@ pub fn lookup_actors(mut reader: ReadView, q: ActorQuery) -> Option<ActorResult>
 }
 
 @derive(Copy)
-priv struct Multiplicity { left: u64 = 0, right: u64 = 0 }
+priv struct Multiplicity { left: u32 = 0, right: u32 = 0 }
+
+priv fn actor_bit(actor: u64) -> u64 {
+    let one: u64 = 1
+    one << (actor & 63)
+}
 
 priv struct ActorScan {
     result: ActorResult
     single: Option<u64> = .None
+    actor_mask: u64 = 0
     hits: Multiplicity = Multiplicity {}
     counts: Map<u64, Multiplicity> = Map.new<u64, Multiplicity>()
     parts: u64 = 0
+}
+
+@inline
+priv fn count_actor(mut state: ActorScan, actor: u64) fails { Error } {
+    let slot = state.counts.ensure(actor, Multiplicity {})
+    if slot >= MAX_ACTORS { fail .Limit }
+    state.counts.with_value_mut(slot) { mut hits => hits.left += 1 }
 }
 
 priv fn actor_part(mut state: ActorScan, q: ActorQuery, data: [u8]) fails { Error } {
@@ -137,6 +150,37 @@ priv fn actor_part(mut state: ActorScan, q: ActorQuery, data: [u8]) fails { Erro
     let read_time = q.full_scan || lo < q.start_ms || hi >= q.end_ms
     let read_code = names > 1 && (!any_name || q.join_name.is_some())
     let filtered = q.actors.is_some()
+    // A validated part is a block of at most 500 rows. If all rows qualify,
+    // scan just its contiguous actor column, with no per-row predicate dispatch.
+    if !read_time && !read_code && q.join_name.is_none() {
+        if state.single is .Some(id) {
+            let matches: u32 = 0
+            for i in 0..n {
+                if std.bytes.load_u64_le(data, actors + i * 8) == id { matches += 1 }
+            }
+            state.hits.left += matches
+        } else if filtered {
+            for i in 0..n {
+                let actor = std.bytes.load_u64_le(data, actors + i * 8)
+                if state.actor_mask & actor_bit(actor) == 0 { continue }
+                let .Some(slot) = state.counts.index_of_opt(actor) else { continue }
+                state.counts.with_value_mut(slot) { mut hits => hits.left += 1 }
+            }
+        } else {
+            for i in 0..n {
+                count_actor(mut state, std.bytes.load_u64_le(data, actors + i * 8))?
+            }
+        }
+        return
+    }
+    if read_time && any_name && !filtered && q.join_name.is_none() {
+        for i in 0..n {
+            let t = std.bytes.load_u64_le(data, times + i * 8)
+            if t < q.start_ms || t >= q.end_ms { continue }
+            count_actor(mut state, std.bytes.load_u64_le(data, actors + i * 8))?
+        }
+        return
+    }
     for i in 0..n {
         let code = if read_code { std.bytes.load_u16_le(data, pos + i * 2).to_u64() } else { 0 }
         if code >= names { fail .Corrupt }
@@ -155,6 +199,7 @@ priv fn actor_part(mut state: ActorScan, q: ActorQuery, data: [u8]) fails { Erro
             continue
         }
         let slot = if filtered {
+            if state.actor_mask & actor_bit(actor) == 0 { continue }
             let .Some(index) = state.counts.index_of_opt(actor) else { continue }
             index
         } else {
@@ -172,21 +217,22 @@ priv fn actor_part(mut state: ActorScan, q: ActorQuery, data: [u8]) fails { Erro
 priv fn finish_actors(move state: ActorScan, join: bool) -> ActorResult fails { Error } {
     if state.parts != state.result.sequence { fail .Corrupt }
     if state.single is .Some(actor) {
-        let count = if join { state.hits.left * state.hits.right } else { state.hits.left }
+        let count = state.hits.left.to_u64() * (if join { state.hits.right.to_u64() } else { 1 })
         if count > 0 { state.result.groups.push(ActorGroup { actor, count }) }
         return move state.result
     }
     let ordered = true
     let previous: u64 = 0
+    if !join && state.actor_mask == 0 { state.result.groups.reserve(state.counts.len()) }
     state.counts.for_each { actor, hits =>
-        let count = if join { hits.left * hits.right } else { hits.left }
+        let count = hits.left.to_u64() * (if join { hits.right.to_u64() } else { 1 })
         if count > 0 {
             if actor < previous { ordered = false }
             previous = actor
             state.result.groups.push(ActorGroup { actor, count })
         }
     }
-    if !ordered { state.result.groups.sort_by { a, b => a.actor.cmp(b.actor) } }
+    if !ordered { state.result.groups.sort_by_key { group => group.actor } }
     move state.result
 }
 
@@ -203,7 +249,10 @@ pub fn actor_counts(mut db: kv.KvDb, s: Scope, q: ActorQuery) -> ActorResult
         if ids.len() > MAX_ACTORS { fail .Limit }
         if ids.len() == 1 { state.single = .Some(ids[0]) }
         else {
-            for id in ids { state.counts.ensure(id, Multiplicity {}) }
+            for id in ids {
+                state.actor_mask = state.actor_mask | actor_bit(id)
+                state.counts.ensure(id, Multiplicity {})
+            }
             if state.counts.len() == 1 { state.single = .Some(ids[0]) }
         }
     }

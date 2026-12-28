@@ -1,5 +1,60 @@
 namespace microlytics.core
 
+test "seeded actor blocks match raw rows with colliding actor bits and partial ranges" (seed: u64) {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actor-seeded")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 76, environment: 0 }
+        let actors: Vec<u64> = [1, 2, 63, 65, 129, std.u64.MAX]
+        let raw: Vec<Event> = []
+        let parts: Vec<Vec<u8>> = []
+        let bytes: u64 = 0
+        let sizes: Vec<u64> = [500, 67, 1]
+        for size in sizes {
+            let indexes: Vec<u64> = []
+            for i in 0..size {
+                let id = raw.len() + 1
+                let actor = actors[(id * 17 + seed % 31) % actors.len()]
+                indexes.push(raw.len())
+                raw.push(Event { id, actor, session: id, occurred_ms: (id * 29 + seed % 97) % 97,
+                    name: if size == 500 || id % 5 == 0 { "view" } else { "buy" } })
+            }
+            let part = pack(raw, indexes)
+            bytes += part.len()
+            parts.push(std.bytes.Bytes.into_vec(move part))
+        }
+        compaction_inputs(mut db, s, parts)?
+        for mask in 0..24 {
+            let q = ActorQuery { start_ms: 0, end_ms: 97 }
+            if mask & 1 != 0 { q.start_ms = 13; q.end_ms = 57 }
+            if mask & 2 != 0 { q.name = .Some("view") }
+            if mask & 4 != 0 { q.join_name = .Some("buy") }
+            if mask / 8 == 1 { q.actors = .Some([65, 65]) }
+            if mask / 8 == 2 { q.actors = .Some([std.u64.MAX, 1, 2, 1]) }
+            let expected: Vec<ActorGroup> = []
+            for actor in actors {
+                if q.actors is .Some(ids) { if !ids.contains(actor) { continue } }
+                let left: u64 = 0
+                let right: u64 = 0
+                for e in raw {
+                    if e.actor != actor || e.occurred_ms < q.start_ms || e.occurred_ms >= q.end_ms { continue }
+                    if q.name.is_none() || e.name == "view" { left += 1 }
+                    if e.name == "buy" { right += 1 }
+                }
+                let count = if q.join_name.is_some() { left * right } else { left }
+                if count > 0 { expected.push(ActorGroup { actor, count }) }
+            }
+            let result = actor_counts(mut db, s, q)?
+            assert result.groups == expected && result.bytes_supplied == bytes
+            q.full_scan = true
+            let full = actor_counts(mut db, s, q)?
+            assert full.groups == expected && full.scanned == raw.len() && full.bytes_supplied == bytes
+        }
+    }
+}
+
 test "actor lookup builds lazily then serves exact single and list hits and misses" {
     let reader = query_fixture()
     let q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX, actors: .Some([]) }
