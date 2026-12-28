@@ -35,6 +35,38 @@ test "actor projection uses sorted little endian pairs only for a strict saving"
     assert std.bytes.load_u64_le(pairs, 16) == 9 && std.bytes.load_u64_le(pairs, 24) == 3
 }
 
+test "identical parts issue one PUT per digest on each publication" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("repeat-parts")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 84, environment: 1 }
+        let b = test_bucket()
+        let row = microlytics.core.Event { id: 1, actor: 7, session: 9, occurred_ms: 11, name: "click" }
+        microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 100)?
+        let packed = db.get("${prefix(s)}p/1")?.unwrap_or([])
+        let page = std.bytes.Bytes.new()
+        for i in 1..=128 { checkpoint_row(mut page, "${prefix(s)}p/$i", packed) }
+        let pages = [std.bytes.Bytes.into_vec(move page)]
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
+        let first = publish_parts(b, s, 128, pages)?
+        let expected: Set<str> = Set.new()
+        for req in http.ClientStubCtrl.requests() {
+            assert req.method == .Put && expected.insert(req.url.clone())
+        }
+        // Actor, timestamp, name, counts and the index.
+        assert expected.len() == 5
+        assert publish_parts(b, s, 128, pages)? == first
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 10
+        for i in 5..10 {
+            assert requests[i].method == .Put && expected.remove(requests[i].url)
+        }
+        assert expected.is_empty()
+    }
+}
+
 test "parts preserve logical order, immutable digests and a partial tail across compaction" {
     provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("publish-parts")?

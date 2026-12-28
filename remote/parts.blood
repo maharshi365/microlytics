@@ -53,11 +53,14 @@ priv fn locate_batches(root: str, sequence: u64, pages: [Vec<u8>]) -> Vec<BatchL
     move locations
 }
 
-priv fn publish_part_object(b: Bucket, root: str, move data: Vec<u8>) -> str
+priv fn publish_part_object(b: Bucket, root: str, move data: Vec<u8>, mut verified: Set<str>) -> str
     needs { http.Client, std.sys.Clock } fails { Remote } {
     if data.len() > microlytics.core.MAX_OBJECT_BYTES { fail .TooLarge }
     let key = digest(data)
-    publish_block(b, "${root}parts/$key", move data, key)?
+    if !verified.contains(key) {
+        publish_block(b, "${root}parts/$key", move data, key)?
+        let _ = verified.insert(key.clone())
+    }
     key
 }
 
@@ -81,7 +84,8 @@ priv fn batch_granule(data: [u8], compacted: bool, i: u64) -> microlytics.core.G
     microlytics.core.granule(data)?
 }
 
-priv fn publish_part(b: Bucket, root: str, pages: [Vec<u8>], locations: [BatchLocation]) -> ColumnPart
+priv fn publish_part(b: Bucket, root: str, pages: [Vec<u8>], locations: [BatchLocation],
+    mut verified: Set<str>) -> ColumnPart
     needs { http.Client, std.sys.Clock } fails { Remote } {
     let actors = std.bytes.Bytes.new()
     let times = std.bytes.Bytes.new()
@@ -102,12 +106,12 @@ priv fn publish_part(b: Bucket, root: str, pages: [Vec<u8>], locations: [BatchLo
     }
     let projection = actor_counts(mut ids, actors.len())
     let part = ColumnPart {
-        actors: publish_part_object(b, root, std.bytes.Bytes.into_vec(move actors))?,
-        times: publish_part_object(b, root, std.bytes.Bytes.into_vec(move times))?,
-        names: publish_part_object(b, root, std.bytes.Bytes.into_vec(move names))?,
+        actors: publish_part_object(b, root, std.bytes.Bytes.into_vec(move actors), mut verified)?,
+        times: publish_part_object(b, root, std.bytes.Bytes.into_vec(move times), mut verified)?,
+        names: publish_part_object(b, root, std.bytes.Bytes.into_vec(move names), mut verified)?,
         spans: move spans,
     }
-    if !projection.is_empty() { part.counts = publish_part_object(b, root, move projection)? }
+    if !projection.is_empty() { part.counts = publish_part_object(b, root, move projection, mut verified)? }
     move part
 }
 
@@ -115,17 +119,18 @@ priv fn publish_parts(b: Bucket, s: microlytics.core.Scope, sequence: u64, pages
     needs { http.Client, std.sys.Clock } fails { Remote } {
     let root = microlytics.core.prefix(s)
     let locations = locate_batches(root, sequence, pages)?
+    let verified: Set<str> = Set.new()
     let index = PartIndex { scope: s, sequence }
     let size = std.json.encode(index).len()
     let start: u64 = 0
     while start < sequence {
         let end = std.num.min(start + 64, sequence)
-        let part = publish_part(b, root, pages, locations[start..end])?
+        let part = publish_part(b, root, pages, locations[start..end], mut verified)?
         if start != 0 { size += 1 }
         size += std.json.encode(part).len()
         if size > microlytics.core.MAX_OBJECT_BYTES { fail .TooLarge }
         index.parts.push(move part)
         start = end
     }
-    publish_part_object(b, root, std.bytes.of_str(std.json.encode(index)))?
+    publish_part_object(b, root, std.bytes.of_str(std.json.encode(index)), mut verified)?
 }
