@@ -45,16 +45,20 @@ test "reader authorizes before refresh and exposes only the read routes" {
     }
 }
 
-priv fn reader_snapshot(root: str, publication: Vec<http.ClientRequest>, suffix: str)
+priv fn reader_snapshot(root: str, publication: Vec<http.ClientRequest>, suffix: str, indexed: bool = true,
+    include_parts: bool = true)
     needs { http.ClientStubCtrl } fails { std.Malformed } {
     http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 404 }))
     for req in publication {
         if req.body is .Bytes(data) {
+            let path = req.url.replace("https://checkpoint.invalid", "")
             if req.url.ends_with("/latest") {
                 http.ClientStubCtrl.on_get("${root}latest", 200, "${std.text.from_utf8_slice(data)?}$suffix")
-            } else {
-                let key = std.enc.hex_str(std.crypto.sha256(data))
-                http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "${root}blocks/$key" }, 200, data.clone())
+            } else if path.starts_with("${root}indexes/") {
+                if indexed { http.ClientStubCtrl.on_bytes(.Get, .Exact { path }, 200, data.clone()) }
+            } else if include_parts || path.starts_with("${root}blocks/") {
+                http.ClientStubCtrl.on_bytes(.Get, .Exact { path }, 200, data.clone())
             }
         }
     }
@@ -96,6 +100,7 @@ test "reader binds every result to the refreshed checkpoint and refuses stale or
         provide { ReaderApp(store, s, "reader", move b) } {
             let status = http.call(.Get, "/v1/status", auth)
             assert status.status == 200
+            assert status.headers.contains("X-Microlytics-Plan: local\r\n")
             let .Text(body) = status.body else { fail microlytics.core.Error.Invalid }
             let state = std.json.decode<ReaderStatus>(body)?
             assert state.role == "reader" && state.checkpoint.generation == cp.generation
@@ -105,6 +110,8 @@ test "reader binds every result to the refreshed checkpoint and refuses stale or
                 let input: view str = if path == "/v1/sql" { sql } else { range }
                 let answer = http.call(.Post, path, minimum, input)
                 assert answer.status == 200
+                assert answer.headers.contains("X-Microlytics-Plan: local\r\n")
+                assert !answer.headers.contains("X-Microlytics-Part-")
                 assert answer.headers.contains("X-Microlytics-Generation: ${cp.generation}\r\n")
                 assert answer.headers.contains("X-Microlytics-Sequence: 1\r\n")
                 assert answer.headers.contains("X-Microlytics-Log-Sequence: 1\r\n")
@@ -148,6 +155,91 @@ test "reader binds every result to the refreshed checkpoint and refuses stale or
             assert http.call(.Post, "/v1/logs/query", auth, range).status == 503
             assert http.call(.Post, "/v1/sql", auth, sql).status == 503
             for req in http.ClientStubCtrl.requests() { assert req.method == .Get }
+        }
+    }
+}
+
+priv fn reader_publication(mut source: kv.KvDb, s: microlytics.core.Scope, b: microlytics.remote.Bucket)
+    -> Vec<http.ClientRequest> needs { std.sys.Fs, std.sys.Clock, http.Client, http.ClientStubCtrl }
+    fails { kv.Error, microlytics.core.Error, microlytics.remote.Remote } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    http.ClientStubCtrl.on_get("/tests/${microlytics.core.prefix(s)}latest", 404, "")
+    http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
+    let snapshot = microlytics.remote.capture(mut source, s, b)?
+    let _ = microlytics.remote.publish(move snapshot, b)?
+    http.ClientStubCtrl.requests()
+}
+
+test "parts SQL verifies latest even on hits and refuses regressions across local reads" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("reader-parts")?
+        defer std.r#test.TempDir.close(move dir)?
+        let source = kv.KvDb.open("${dir.path()}/source")?
+        defer kv.KvDb.close(move source)?
+        let store = std.sync.Mutex.new(ReaderState { db: kv.KvDb.open("${dir.path()}/reader")? })
+        defer close_reader(move store)?
+        let s = microlytics.core.Scope { project: 3, environment: 1 }
+        let root = "/tests/${microlytics.core.prefix(s)}"
+        let b = reader_bucket()
+        b.parts = true
+        let row = microlytics.core.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
+        microlytics.core.ingest(mut source, s, microlytics.core.Batch { events: [row.clone()] }, 13)?
+        let first = reader_publication(mut source, s, b)?
+        row.id = 2
+        microlytics.core.ingest(mut source, s, microlytics.core.Batch { events: [move row] }, 14)?
+        let second = reader_publication(mut source, s, b)?
+        let log = microlytics.core.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") }
+        microlytics.core.ingest_logs(mut source, s, microlytics.core.LogBatch { logs: [move log] }, .None, 15)?
+        let logged = reader_publication(mut source, s, b)?
+        microlytics.core.append_chunk(mut source, s, 9, 0, "recording")?
+        let recorded = reader_publication(mut source, s, b)?
+        let sql = "{\"sql\":\"SELECT actor, count(*) FROM events GROUP BY actor\"}"
+        let auth = "Authorization: Bearer reader\r\nContent-Type: application/json\r\n"
+        let range = "{\"start_ms\":0,\"end_ms\":20}"
+        provide { ReaderApp(store, s, "reader", move b) } {
+            reader_snapshot(root, second, "", true, false)?
+            assert http.call(.Post, "/v1/sql", auth, sql).status == 503
+            reader_snapshot(root, second, "")?
+            let prior_bytes = store.with { mut state => state.parts.fetched_bytes }
+            let prior_objects = store.with { mut state => state.parts.fetched_objects }
+            let cold = http.call(.Post, "/v1/sql", auth, sql)
+            assert cold.status == 200 && cold.headers.contains("X-Microlytics-Plan: parts\r\n")
+            assert cold.headers.contains("X-Microlytics-Cache: miss\r\n")
+            let bytes = store.with { mut state => state.parts.fetched_bytes - prior_bytes }
+            let objects = store.with { mut state => state.parts.fetched_objects - prior_objects }
+            assert bytes > 0 && cold.headers.contains("X-Microlytics-Part-Bytes: $bytes\r\n")
+            assert objects > 0 && cold.headers.contains("X-Microlytics-Part-Objects: $objects\r\n")
+            let .Text(body) = cold.body else { fail microlytics.core.Error.Invalid }
+            let result = std.json.decode<microlytics.core.ActorResult>(body)?
+            assert result.groups[0].count == 2 && result.bytes_supplied > 0
+            let local = store.with { mut state => microlytics.core.status(mut state.db, s)? }
+            assert local.sequence == 0
+            let hit = http.call(.Post, "/v1/sql", auth, sql)
+            assert hit.status == 200 && hit.headers.contains("X-Microlytics-Cache: hit\r\n")
+            assert hit.headers.contains("X-Microlytics-Plan: parts\r\n")
+            assert hit.headers.contains("X-Microlytics-Part-Bytes: 0\r\n")
+            assert hit.headers.contains("X-Microlytics-Part-Objects: 0\r\n")
+            assert http.call(.Post, "/v1/sql", "${auth}X-Microlytics-Min-Sequence: 3", sql).status == 503
+            assert http.call(.Post, "/v1/sql", "${auth}X-Microlytics-Min-Log-Sequence: 1", sql).status == 503
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("${root}latest", 403, "denied")
+            assert http.call(.Post, "/v1/sql", auth, sql).status == 503
+            reader_snapshot(root, first, "")?
+            assert http.call(.Get, "/v1/status", auth).status == 503
+            assert http.call(.Post, "/v1/query", auth, range).status == 503
+            reader_snapshot(root, logged, "")?
+            assert http.call(.Post, "/v1/logs/query", auth, range).status == 200
+            reader_snapshot(root, second, "")?
+            assert http.call(.Post, "/v1/sql", auth, sql).status == 503
+            reader_snapshot(root, recorded, "")?
+            assert http.call(.Post, "/v1/sql", auth, sql).status == 200
+            reader_snapshot(root, logged, "", false)?
+            assert http.call(.Post, "/v1/sql", auth, sql).status == 503
+            reader_snapshot(root, recorded, "", false)?
+            let fallback = http.call(.Post, "/v1/sql", auth, sql.replace("SELECT ", "SELECT  "))
+            assert fallback.status == 200 && fallback.headers.contains("X-Microlytics-Plan: local\r\n")
+            assert !fallback.headers.contains("X-Microlytics-Part-")
         }
     }
 }

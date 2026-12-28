@@ -29,10 +29,14 @@ priv struct ReaderSqlResult {
 priv linear struct ReaderState {
     db: kv.KvDb
     last: Option<ReaderSqlResult> = .None
+    parts: microlytics.remote.PartCache = microlytics.remote.new_part_cache()
+    sequence: u64 = 0
+    log_sequence: u64 = 0
+    recording_revision: u64 = 0
 }
 
 priv fn close_reader(move store: std.sync.Mutex<ReaderState>) needs { std.sys.Fs } fails { kv.Error } {
-    let ReaderState { db, last: _ } = std.sync.Mutex.into_inner(move store)
+    let ReaderState { db, .. } = std.sync.Mutex.into_inner(move store)
     kv.KvDb.close(move db)?
 }
 
@@ -52,8 +56,9 @@ priv fn reader_minimum(req: http.Request, name: str) -> u64 fails { microlytics.
     n
 }
 
-priv fn reader_query(mut state: ReaderState, s: microlytics.core.Scope, req: http.Request, generation: str) -> http.Response
-    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+priv fn reader_query(mut state: ReaderState, s: microlytics.core.Scope, req: http.Request,
+    b: microlytics.remote.Bucket, cp: microlytics.remote.Checkpoint, index: Option<str>) -> http.Response
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { kv.Error, microlytics.core.Error, microlytics.remote.Remote } {
     if req.route_id == READER_QUERY {
         let .Ok(q) = try req.json<microlytics.core.Query>() else { fail .Invalid }
         return http.Response.json(200, microlytics.core.query(mut state.db, s, q)?)
@@ -64,14 +69,18 @@ priv fn reader_query(mut state: ReaderState, s: microlytics.core.Scope, req: htt
     }
     let .Ok(input) = try req.json<ReaderSql>() else { fail .Invalid }
     if state.last is .Some(last) {
-        if last.generation == generation && last.sql == input.sql {
+        if last.generation == cp.generation && last.sql == input.sql {
             let response = http.Response.json(200, last.result)
             response.headers.push("X-Microlytics-Cache: hit\r\n")
             return move response
         }
     }
     let q = microlytics.core.plan_actor_sql(input.sql)?
-    let result = microlytics.core.actor_counts(mut state.db, s, q)?
+    let result = if index is .Some(key) {
+        microlytics.remote.select_actors(b, s, cp.sequence, key, q, mut state.parts)?
+    } else {
+        microlytics.core.actor_counts(mut state.db, s, q)?
+    }
     if result.groups.len() > 500000 { fail .Limit }
     let response = http.Response.json(200, result)
     response.headers.push("X-Microlytics-Cache: miss\r\n")
@@ -80,26 +89,52 @@ priv fn reader_query(mut state: ReaderState, s: microlytics.core.Scope, req: htt
         result.scanned = 0
         result.bytes_supplied = 0
         result.blocks_skipped = 0
-        state.last = .Some(ReaderSqlResult { sql: move input.sql, generation: generation.clone(), result: move result })
+        state.last = .Some(ReaderSqlResult { sql: move input.sql, generation: cp.generation.clone(), result: move result })
     }
     move response
 }
 
 priv fn reader_response(mut state: ReaderState, s: microlytics.core.Scope, b: microlytics.remote.Bucket,
     req: http.Request) -> http.Response needs { std.sys.Fs, http.Client, std.sys.Clock }
-    fails { kv.Error, microlytics.core.Error } {
+    fails { kv.Error, microlytics.core.Error, microlytics.remote.Remote } {
     let sequence = reader_minimum(req, "x-microlytics-min-sequence")?
     let logs = reader_minimum(req, "x-microlytics-min-log-sequence")?
-    let checkpoint: Option<microlytics.remote.Checkpoint> = try microlytics.remote.refresh_analytics(mut state.db, s, b)
-    let .Some(cp) = move checkpoint else {
-        return http.Response.error_json(503, "refresh", "Checkpoint unavailable")
+    let head: Option<microlytics.remote.PartHead> = if b.parts && req.route_id == READER_SQL {
+        microlytics.remote.part_head(b, s)?
+    } else { .None }
+    let index: Option<str> = .None
+    let cp = if head is .Some(parts) {
+        index = .Some(move parts.index_key)
+        move parts.checkpoint
+    } else {
+        let checkpoint: Option<microlytics.remote.Checkpoint> = try microlytics.remote.refresh_analytics(mut state.db, s, b)
+        let .Some(local) = move checkpoint else {
+            return http.Response.error_json(503, "refresh", "Checkpoint unavailable")
+        }
+        move local
     }
     if state.db.is_poisoned() { fail kv.Error.Poisoned }
+    if cp.sequence < state.sequence || cp.log_sequence < state.log_sequence ||
+        cp.recording_revision < state.recording_revision { fail microlytics.core.Error.Behind }
+    state.sequence = cp.sequence
+    state.log_sequence = cp.log_sequence
+    state.recording_revision = cp.recording_revision
     if cp.sequence < sequence || cp.log_sequence < logs { fail microlytics.core.Error.Behind }
     if req.route_id == READER_STATUS {
-        return http.Response.json(200, ReaderStatus { role: "reader", checkpoint: move cp })
+        let status = http.Response.json(200, ReaderStatus { role: "reader", checkpoint: move cp })
+        status.headers.push("X-Microlytics-Plan: local\r\n")
+        return move status
     }
-    let response = reader_query(mut state, s, req, cp.generation)?
+    let bytes = state.parts.fetched_bytes
+    let objects = state.parts.fetched_objects
+    let response = reader_query(mut state, s, req, b, cp, index)?
+    if index.is_some() {
+        response.headers.push("X-Microlytics-Plan: parts\r\n")
+        response.headers.push("X-Microlytics-Part-Bytes: ${state.parts.fetched_bytes - bytes}\r\n")
+        response.headers.push("X-Microlytics-Part-Objects: ${state.parts.fetched_objects - objects}\r\n")
+    } else {
+        response.headers.push("X-Microlytics-Plan: local\r\n")
+    }
     response.headers.push("X-Microlytics-Generation: ${cp.generation}\r\n")
     response.headers.push("X-Microlytics-Sequence: ${cp.sequence}\r\n")
     response.headers.push("X-Microlytics-Log-Sequence: ${cp.log_sequence}\r\n")
