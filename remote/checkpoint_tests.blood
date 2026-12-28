@@ -118,6 +118,7 @@ test "reader refuses writer and rollback and atomically removes erased chunks af
         serve_reader(original)?
         let first = refresh_reader(mut copy, s, b)?
         assert first.sequence == 1 && first.log_sequence == 1 && first.recording_revision == 1
+        assert try { refresh_analytics(mut copy, s, b)?; false } catch { Remote.Occupied => true, _ => ? }
         let other = test_bucket()
         other.bucket = "other"
         assert try { refresh_reader(mut copy, s, other)?; false } catch { Remote.Occupied => true, _ => ? }
@@ -142,6 +143,72 @@ test "reader refuses writer and rollback and atomically removes erased chunks af
         assert try { refresh_reader(mut copy, s, b)?; false } catch { Remote.Stale => true, _ => ? }
         assert copy.get("${prefix(s)}r/9/0")?.is_none()
         assert microlytics.core.recording_revision(mut copy, s)? == 2
+        for req in http.ClientStubCtrl.requests() { assert req.method == .Get }
+    }
+}
+
+test "analytics reader queries compacted and pending events and logs without raw or replay rows" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("reader-analytics")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open("${dir.path()}/source")?
+        defer kv.KvDb.close(move db)?
+        let copy = kv.KvDb.open("${dir.path()}/reader")?
+        defer kv.KvDb.close(move copy)?
+        let s = microlytics.core.Scope { project: 57, environment: 1 }
+        let b = test_bucket()
+        for id in 1..=64 {
+            let row = microlytics.core.Event { id, actor: 7, session: 9, occurred_ms: id, name: "click" }
+            microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 100)?
+        }
+        microlytics.core.compact(mut db, s, 1)?
+        microlytics.core.append_chunk(mut db, s, 9, 0, "recording")?
+        let logs = microlytics.core.LogBatch { logs: [
+            microlytics.core.LogRecord { occurred_ms: 61, service: "api", body: .Str("ok") },
+            microlytics.core.LogRecord { occurred_ms: 62, service: "api", body: .Str("later") },
+        ] }
+        microlytics.core.ingest_logs(mut db, s, logs, .Some("first"), 100)?
+        let snapshot = capture(mut db, s, b)?
+        serve_reader(snapshot)?
+        let first = refresh_analytics(mut copy, s, b)?
+        assert first.sequence == 64 && first.recording_revision == 1 && first.log_sequence == 1
+        assert first.bytes == snapshot.manifest.bytes && first.blocks == snapshot.pages.len()
+        assert try { refresh_reader(mut copy, s, b)?; false } catch { Remote.Occupied => true, _ => ? }
+        let before = http.ClientStubCtrl.requests().len()
+        assert refresh_analytics(mut copy, s, b)?.generation == first.generation
+        assert http.ClientStubCtrl.requests().len() == before + 1
+        let plan = microlytics.core.plan_actor_sql(
+            "select actor,count(*) from events where occurred_ms>=63 and occurred_ms<66 group by actor")?
+        let counts = microlytics.core.actor_counts(mut copy, s, plan)?
+        assert counts.groups.len() == 1 && counts.groups[0].actor == 7 && counts.groups[0].count == 2
+        let row = microlytics.core.Event { id: 65, actor: 7, session: 9, occurred_ms: 65, name: "click" }
+        microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 101)?
+        let updated = capture(mut db, s, b)?
+        http.ClientStubCtrl.clear_routes()
+        checkpoint_head_route(s, std.json.encode(updated.manifest))?
+        let offset = 8 + prefix(s).len()
+        for page in updated.pages {
+            let path = "/tests/${prefix(s)}blocks/${digest(page)}"
+            if same(page[offset..offset + 2], "e/") {
+                http.ClientStubCtrl.on_get(path, 200, "corrupt raw events")
+            } else {
+                http.ClientStubCtrl.on_bytes(.Get, .Exact { path }, 200, page.clone())
+            }
+        }
+        assert try { refresh_analytics(mut copy, s, b)?; false } catch { Remote.Damaged => true, _ => ? }
+        assert microlytics.core.actor_counts(mut copy, s, plan)?.groups[0].count == 2
+        serve_reader(updated)?
+        assert refresh_analytics(mut copy, s, b)?.sequence == 65
+        assert microlytics.core.actor_counts(mut copy, s, plan)?.groups[0].count == 3
+        let tail = microlytics.core.query(mut copy, s, microlytics.core.Query { start_ms: 65, end_ms: 66 })?
+        assert tail.events == 1 && tail.blocks_skipped == 1
+        let result = microlytics.core.query_logs(mut copy, s, microlytics.core.LogQuery { start_ms: 61, end_ms: 62 })?
+        assert result.matched == 1 && result.logs[0].body == .Str("ok")
+        for family in ["e/", "s/", "t/", "r/"] {
+            let key = "${prefix(s)}$family"
+            assert db.scan_prefix_each_while(key) { _k, _v => false }?.rows != 0
+            assert copy.scan_prefix_each_while(key) { _k, _v => false }?.rows == 0
+        }
         for req in http.ClientStubCtrl.requests() { assert req.method == .Get }
     }
 }
@@ -421,7 +488,7 @@ test "checkpoint binary decoder rejects truncated lengths and duplicate sequence
     for length in 1..page.len() {
         let writes = kv.WriteBatch.new()
         let counters = CheckpointCounters {}
-        assert try { unpack(mut writes, page[0..length], prefix(s), mut counters)?; false }
+        assert try { unpack(mut writes, page[0..length], prefix(s), mut counters, .Full)?; false }
             catch { Remote.Damaged => true, _ => ? }
     }
     let writes = kv.WriteBatch.new()
@@ -429,7 +496,7 @@ test "checkpoint binary decoder rejects truncated lengths and duplicate sequence
     let duplicate = std.bytes.Bytes.new()
     duplicate.push_bytes(page)
     duplicate.push_bytes(page)
-    assert try { unpack(mut writes, duplicate.view_of(), prefix(s), mut counters)?; false }
+    assert try { unpack(mut writes, duplicate.view_of(), prefix(s), mut counters, .Full)?; false }
         catch { Remote.Damaged => true, _ => ? }
 }
 

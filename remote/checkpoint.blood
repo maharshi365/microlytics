@@ -257,7 +257,19 @@ pub fn acknowledge(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket, receip
     db.write_batch(writes)?
 }
 
-priv fn unpack(mut writes: kv.WriteBatch, data: [u8], root: str, mut counters: CheckpointCounters) fails { Remote } {
+@derive(Copy, Eq)
+priv enum Materialization { Full, Analytics }
+
+priv fn analytics_key(suffix: [u8]) -> bool {
+    if suffix.len() >= 2 && suffix[1] == '/' {
+        let family = suffix[0]
+        return family == 'c' || family == 'p' || family == 'z' || family == 'l'
+    }
+    same(suffix, "sequence") || same(suffix, "sealed") || same(suffix, "recording_revision")
+}
+
+priv fn unpack(mut writes: kv.WriteBatch, data: [u8], root: str, mut counters: CheckpointCounters,
+    mode: Materialization) fails { Remote } {
     let at: u64 = 0
     while at < data.len() {
         if data.len() - at < 8 { fail .Damaged }
@@ -268,8 +280,9 @@ priv fn unpack(mut writes: kv.WriteBatch, data: [u8], root: str, mut counters: C
         let key = data[at..at + k]
         if !same(key[0..root.len()], root) { fail .Damaged }
         let value = data[at + k..at + k + v]
-        if !observe_counter(mut counters, key[root.len()..k], value) { fail .Damaged }
-        writes.put(key, value)
+        let suffix = key[root.len()..k]
+        if !observe_counter(mut counters, suffix, value) { fail .Damaged }
+        if mode == .Full || analytics_key(suffix) { writes.put(key, value) }
         at += k + v
     }
 }
@@ -284,14 +297,15 @@ pub fn restore(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Checkpo
     let manifest = parse_manifest(head.body, s)?
     let generation = digest(head.body)
     let writes = kv.WriteBatch.new()
-    let receipt = download(mut writes, b, manifest, generation)?
+    let receipt = download(mut writes, b, manifest, generation, .Full)?
     writes.put(catalog(b, s), generation)
     writes.delete("${catalog(b, s)}pending")
     db.write_batch(writes)?
     move receipt
 }
 
-priv fn download(mut writes: kv.WriteBatch, b: Bucket, manifest: Manifest, generation: str) -> Checkpoint
+priv fn download(mut writes: kv.WriteBatch, b: Bucket, manifest: Manifest, generation: str,
+    mode: Materialization) -> Checkpoint
     needs { http.Client, std.sys.Clock } fails { Remote } {
     let root = microlytics.core.prefix(manifest.scope)
     let bytes: u64 = 0
@@ -301,7 +315,7 @@ priv fn download(mut writes: kv.WriteBatch, b: Bucket, manifest: Manifest, gener
         bytes += page.body.len()
         if page.status != 200 || page.body.is_empty() || page.body.len() > microlytics.core.MAX_OBJECT_BYTES ||
             bytes > manifest.bytes || digest(page.body) != key { fail .Damaged }
-        unpack(mut writes, page.body, root, mut counters)?
+        unpack(mut writes, page.body, root, mut counters, mode)?
     }
     if missing_counter(counters) || counters.sequence != manifest.sequence ||
         counters.log_sequence != manifest.log_sequence || bytes != manifest.bytes { fail .Damaged }
@@ -329,9 +343,19 @@ priv fn reader_counter(mut db: kv.KvDb, key: str) -> u64 needs { std.sys.Fs } fa
 
 pub fn refresh_reader(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Checkpoint
     needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Remote, kv.Error } {
+    refresh_snapshot(mut db, s, b, .Full)?
+}
+
+pub fn refresh_analytics(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Checkpoint
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Remote, kv.Error } {
+    refresh_snapshot(mut db, s, b, .Analytics)?
+}
+
+priv fn refresh_snapshot(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket, mode: Materialization) -> Checkpoint
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Remote, kv.Error } {
     let root = microlytics.core.prefix(s)
     let writer = catalog(b, s)
-    let key = "reader/$writer"
+    let key = if mode == .Full { "reader/$writer" } else { "analytics/$writer" }
     if db.get(writer)?.is_some() || db.get("${writer}pending")?.is_some() { fail .Occupied }
     let saved = db.get(key)?
     if saved.is_none() {
@@ -365,7 +389,7 @@ pub fn refresh_reader(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> 
             true
         }?
     }
-    let receipt = download(mut writes, b, manifest, generation)?
+    let receipt = download(mut writes, b, manifest, generation, mode)?
     if receipt.recording_revision < revision { fail .Stale }
     let marker = ReaderMarker { receipt: receipt.clone(), checksum: reader_checksum(key, receipt) }
     writes.put(key, std.json.encode(marker))
