@@ -1,0 +1,45 @@
+namespace microlytics.custom
+
+priv fn column_schema() -> microlytics.core.Schema {
+    microlytics.core.Schema { fields: [
+        microlytics.core.Field { name: "Priority", kind: .Int64 },
+        microlytics.core.Field { name: "Label", kind: .Text },
+        microlytics.core.Field { name: "Cost", kind: .Int64 },
+        microlytics.core.Field { name: "Category", kind: .Text },
+        microlytics.core.Field { name: "Unused", kind: .Boolean }
+    ] }
+}
+
+test "required columns include hidden inputs once in schema order" {
+    let schema = column_schema()
+    let query = microlytics.core.parse_select("SELECT label, length(label) AS n FROM t WHERE category LIKE 'a%' AND cost > 0 ORDER BY n, priority")?
+    assert query.required_columns(schema)? == ["Priority", "Label", "Cost", "Category"]
+    let grouped = microlytics.core.parse_select("SELECT SUM(CASE WHEN cost > 0 THEN cost ELSE 0 END) AS total FROM t GROUP BY category HAVING COUNT(label) > 1 ORDER BY total")?
+    assert grouped.required_columns(schema)? == ["Label", "Cost", "Category"]
+    let alias = microlytics.core.parse_select("SELECT length(label) AS n, COUNT(*) FROM t GROUP BY n ORDER BY n")?
+    assert alias.required_columns(schema)? == ["Label"]
+    assert microlytics.core.parse_select("SELECT * FROM t")?.required_columns(schema)? ==
+        ["Priority", "Label", "Cost", "Category", "Unused"]
+}
+
+test "required columns distinguish cardinality from predicate and aggregate inputs" {
+    let schema = column_schema()
+    for sql in ["SELECT COUNT(*) AS n FROM t ORDER BY n", "SELECT 1 FROM t LIMIT 2", "SELECT COUNT(*) FROM t HAVING COUNT(*) > 0"] {
+        assert microlytics.core.parse_select(sql)?.required_columns(schema)?.is_empty()
+    }
+    assert microlytics.core.parse_select("SELECT COUNT(*) FROM t WHERE priority = 1 OR length(label) > 2")?.required_columns(schema)? ==
+        ["Priority", "Label"]
+    assert microlytics.core.parse_select("SELECT COUNT(DISTINCT category), COUNT(cost) FROM t")?.required_columns(schema)? ==
+        ["Cost", "Category"]
+}
+
+test "required columns validate references and reject binary inputs before reads" {
+    let schema = column_schema()
+    schema.fields.push(microlytics.core.Field { name: "raw", kind: .Binary })
+    assert microlytics.core.parse_select("SELECT label FROM t")?.required_columns(schema)? == ["Label"]
+    for sql in ["SELECT * FROM t", "SELECT raw FROM t", "SELECT COUNT(*) FROM t WHERE raw LIKE '%'",
+        "SELECT SUM(label) FROM t", "SELECT cost FROM t ORDER BY missing", "SELECT COUNT(*) FROM t HAVING COUNT(bad) > 0"] {
+        let stmt = microlytics.core.parse_select(sql)?
+        assert try { stmt.required_columns(schema)?; false } catch { microlytics.core.Error.Invalid => true, _ => ? }
+    }
+}

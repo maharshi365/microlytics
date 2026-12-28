@@ -51,10 +51,17 @@ priv fn sql_condition(schema: Schema, expr: ValueExpr) -> Option<Condition> fail
     .Some(Condition { name: field.name.clone(), op, value })
 }
 
-priv fn sql_scan(mut engine: Engine, move stmt: Statement) -> Vec<Vec<str>>
-    needs { std.sys.Fs } fails { kv.Error, Error } {
-    let entry = catalog_entry(mut engine, stmt.table)?
-    let schema = move entry.spec.schema
+priv struct SqlInputs {
+    used: Vec<bool>
+    required: Vec<bool>
+    filters: Vec<Predicate>
+    safe: bool
+    scalar: bool
+    count: bool
+}
+
+priv fn sql_inputs(stmt: Statement, schema: Schema) -> SqlInputs fails { Error } {
+    if stmt.fields.is_empty() || stmt.ordering.len() != stmt.descending.len() { fail .Invalid }
     let data = sql_schema(schema)?
     let used = Vec.filled<bool>(schema.fields.len(), false)
     let filters: Vec<Predicate> = []
@@ -96,22 +103,41 @@ priv fn sql_scan(mut engine: Engine, move stmt: Statement) -> Vec<Vec<str>>
         if kind == .Binary { fail .Invalid }
         if kind == .UInt64 || kind == .Timestamp { safe = false }
     }
+    SqlInputs { used, required, filters, safe, scalar, count }
+}
+
+priv fn sql_names(schema: Schema, used: [bool]) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..used.len() {
+        if used[i] { names.push(schema.fields[i].name.clone()) }
+    }
+    move names
+}
+
+/// Source columns in schema order, including predicates. An empty result needs only row cardinality.
+pub fn Statement.required_columns(stmt: Statement, schema: Schema) -> Vec<str> fails { Error } {
+    sql_names(schema, sql_inputs(stmt, schema)?.required)
+}
+
+priv fn sql_scan(mut engine: Engine, move stmt: Statement) -> Vec<Vec<str>>
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let entry = catalog_entry(mut engine, stmt.table)?
+    let schema = move entry.spec.schema
+    let inputs = sql_inputs(stmt, schema)?
     let q = Query.new(stmt.table.clone())
     // Only push a prefix: an earlier residual predicate can fail on rows
     // a later comparison would otherwise discard.
-    if safe {
-        for filter in filters {
+    if inputs.safe {
+        for filter in inputs.filters {
             let .Some(condition) = sql_condition(schema, filter.root)? else { break }
             q.filters.push(move condition)
         }
     }
     let pushed = q.filters.len()
-    for i in pushed..filters.len() { sql_columns(filters[i].root, mut used) }
-    stmt.predicates = stmt.predicates.slice(pushed, filters.len())
-    for i in 0..used.len() {
-        if used[i] { q.fields.push(schema.fields[i].name.clone()) }
-    }
-    if safe && scalar && stmt.predicates.is_empty() {
+    for i in pushed..inputs.filters.len() { sql_columns(inputs.filters[i].root, mut inputs.used) }
+    stmt.predicates = stmt.predicates.slice(pushed, inputs.filters.len())
+    q.fields = sql_names(schema, inputs.used)
+    if inputs.safe && inputs.scalar && stmt.predicates.is_empty() {
         q = q.limit(stmt.offset.saturating_add(stmt.limit))
     }
     if !q.fields.is_empty() { return engine.query(q)?.into_execute(stmt.table, stmt)? }
@@ -127,7 +153,7 @@ priv fn sql_scan(mut engine: Engine, move stmt: Statement) -> Vec<Vec<str>>
             true
         }?
     }
-    if count {
+    if inputs.count {
         if stmt.limit == 0 || stmt.offset != 0 { return [] }
         return [["$n"]]
     }
