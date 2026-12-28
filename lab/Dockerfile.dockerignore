@@ -10,6 +10,9 @@ lab/*
 !lab/recovery.ts
 !lab/instances.ts
 !lab/resources.ts
+!lab/parts_test.ts
+!lab/bulk_test.ts
+!lab/clickhouse.ts
 !lab/update.sh
 !lab/update_test.ts
 !lab/sql_parity.ts

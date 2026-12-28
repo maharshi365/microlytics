@@ -78,6 +78,23 @@ services:
         condition: service_completed_successfully
     environment: *archive-environment
     entrypoint: ["bun", "/tmp/instances.ts"]
+  parts:
+    profiles: [parts]
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment: *archive-environment
+    entrypoint: ["bun", "/tmp/parts_test.ts"]
+  bulk:
+    profiles: [bulk]
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile
+    network_mode: none
+    entrypoint: ["bun", "/tmp/bulk_test.ts"]
   resources:
     profiles: [resources]
     build:

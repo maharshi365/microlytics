@@ -4,6 +4,9 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 
 const [n, batch, clients] = Bun.argv.slice(2, 5).map(Number);
 const shape = Bun.argv[5] ?? "click";
+const parts = process.env.MICROLYTICS_PARTS === "1";
+const bulk = batch > 500;
+const ingestPath = bulk ? "events/bulk" : "events";
 const project = randomInt(1, 2 ** 48 - 1);
 const writeToken = randomUUID();
 const admin = randomUUID();
@@ -11,6 +14,8 @@ const reader = randomUUID();
 const sql = JSON.stringify({ sql: "SELECT actor, count(*) FROM events GROUP BY actor" });
 const alternate = sql.replace("SELECT ", "SELECT  ");
 const cache = new Map<string, number>();
+const partBytes: number[] = [];
+const partObjects: number[] = [];
 const now = () => performance.now();
 const round = (x: number) => Number(x.toFixed(3));
 const aborted = new AbortController();
@@ -48,22 +53,36 @@ function latency(ms: number[]) {
 }
 
 async function request(path: string, body?: string) {
-    const token = path === "events" ? writeToken : path === "sql" ? reader : admin;
+    const token = path === ingestPath ? writeToken : path === "sql" ? reader : admin;
     const res = await fetch(`http://127.0.0.1:${token === reader ? 8081 : 8080}/v1/${path}`, {
         method: body ? "POST" : "GET", body, redirect: "error",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         signal: AbortSignal.any([aborted.signal, AbortSignal.timeout(30000)]),
     });
     if (res.status !== 200) throw new Error(`${path}: ${res.status} ${(await res.text()).slice(0, 200)}`);
-    const outcome = res.headers.get("X-Microlytics-Cache");
-    if (path === "sql" && outcome) cache.set(outcome, (cache.get(outcome) ?? 0) + 1);
+    if (path === "sql") {
+        if (parts) assert.equal(res.headers.get("X-Microlytics-Plan"), "parts", "unexpected SQL plan");
+        const outcome = res.headers.get("X-Microlytics-Cache");
+        if (outcome) cache.set(outcome, (cache.get(outcome) ?? 0) + 1);
+        for (const [name, values] of [["Bytes", partBytes], ["Objects", partObjects]] as const) {
+            const value = res.headers.get(`X-Microlytics-Part-${name}`);
+            if (value === null) continue;
+            assert(/^\d+$/.test(value) && Number.isSafeInteger(Number(value)), `invalid part ${name}`);
+            values.push(Number(value));
+        }
+    }
     return await res.json() as any;
 }
 
-function cacheCounts() {
-    const counts = cache.size ? Object.fromEntries(cache) : undefined;
+function sqlMetrics(count: number) {
+    const sum = (values: number[]) => values.length === count ? values.reduce((a, b) => a + b, 0) : undefined;
+    const metrics = {
+        cache: cache.size ? Object.fromEntries(cache) : undefined,
+        part_bytes: sum(partBytes), part_objects: sum(partObjects),
+    };
     cache.clear();
-    return counts;
+    partBytes.length = partObjects.length = 0;
+    return metrics;
 }
 
 async function start(dir: string) {
@@ -78,6 +97,8 @@ async function start(dir: string) {
             AWS_SECRET_ACCESS_KEY: "lab-disposable-only",
             MICROLYTICS_ROLE: writer ? "writer" : "reader",
             MICROLYTICS_TOKEN: writer ? admin : reader,
+            ...(parts ? { MICROLYTICS_PARTS: "1" } : {}),
+            ...(writer && bulk ? { MICROLYTICS_BULK: "1" } : {}),
             ...(writer ? { MICROLYTICS_WRITE_TOKEN: writeToken, MICROLYTICS_CHECKPOINT_MS: "1000" } : {}),
         },
         stdin: "ignore", stdout: 2, stderr: "inherit",
@@ -111,11 +132,15 @@ async function catchup(sequence: number) {
 
 async function run() {
     assert([n, batch, clients].every(x => Number.isSafeInteger(x) && x > 0) &&
-        n <= 250000 && batch <= 500 && n % batch === 0 && (shape === "click" || shape === "product"),
-        "expected N BATCH CLIENTS [product] with N <= 250000 divisible by BATCH <= 500");
+        n <= 250000 && batch <= 10000 && (!bulk || batch % 500 === 0) &&
+        n % batch === 0 && (shape === "click" || shape === "product"),
+        "expected N BATCH CLIENTS [product] with N <= 250000 divisible by BATCH; BATCH <= 500 or a multiple of 500 up to 10000");
+    const logicalSize = Math.min(batch, 500);
+    const logicalCount = n / logicalSize;
+    const perRequest = batch / logicalSize;
     const expected = new Map<number, number>();
-    const bodies = Array.from({ length: n / batch }, (_, i) => JSON.stringify({
-        events: Array.from({ length: batch }, (_, j) => {
+    const bodies = Array.from({ length: n / batch }, (_, i) => {
+        const events = Array.from({ length: batch }, (_, j) => {
             const id = i * batch + j + 1;
             const session = shape === "product" ? 1 + Math.floor((id - 1) / 4) : id;
             const actor = 1 + session % (shape === "product" ? 10000 : 1000);
@@ -130,10 +155,19 @@ async function run() {
                     product: { sku: `KIT-${session % 97}`, price_cents: 1900 + session % 8 * 500, currency: "USD" },
                 },
             };
-        }),
-    }));
-    function verify({ sequence, groups }: { sequence: number; groups: { actor: number; count: number }[] }) {
-        assert.equal(sequence, bodies.length);
+        });
+        if (!bulk) return JSON.stringify({ events });
+        const batches = Array.from({ length: perRequest }, (_, k) => ({
+            events: events.slice(k * logicalSize, (k + 1) * logicalSize),
+        }));
+        return JSON.stringify({ batches });
+    });
+    function verify({ sequence, groups, bytes_supplied, scanned }: {
+        sequence: number; groups: { actor: number; count: number }[]; bytes_supplied: number; scanned: number;
+    }) {
+        assert.equal(sequence, logicalCount);
+        assert(Number.isSafeInteger(bytes_supplied) && bytes_supplied >= 0);
+        assert(Number.isSafeInteger(scanned) && scanned >= 0);
         assert.equal(groups.length, expected.size);
         const remaining = new Map(expected);
         for (const { actor, count } of groups) {
@@ -154,20 +188,24 @@ async function run() {
         await Promise.all(Array.from({ length: Math.min(clients, bodies.length) }, async (_, client) => {
             for (let i = client; i < bodies.length; i += clients) {
                 const t = now();
-                const r = await request("events", bodies[i]);
+                const result = await request(ingestPath, bodies[i]);
                 ingest.push(now() - t);
-                assert.equal(r.accepted, batch);
-                assert.equal(r.duplicates, 0);
-                assert(Number.isInteger(r.sequence) && r.sequence > 0 && r.sequence <= bodies.length);
-                assert(!receipts.has(r.sequence), `duplicate sequence ${r.sequence}`);
-                receipts.add(r.sequence);
+                const rows = bulk ? result.receipts : [result];
+                assert(Array.isArray(rows) && rows.length === perRequest, "incorrect receipt count");
+                for (const r of rows) {
+                    assert.equal(r.accepted, logicalSize);
+                    assert.equal(r.duplicates, 0);
+                    assert(Number.isInteger(r.sequence) && r.sequence > 0 && r.sequence <= logicalCount);
+                    assert(!receipts.has(r.sequence), `duplicate sequence ${r.sequence}`);
+                    receipts.add(r.sequence);
+                }
             }
         }));
         const end = now();
         const ingestion = sample(baseline);
-        assert.equal(receipts.size, bodies.length);
+        assert.equal(receipts.size, logicalCount);
         stage = "publication";
-        const bytes = await catchup(bodies.length);
+        const bytes = await catchup(logicalCount);
         const published = now();
         const publication = sample(baseline);
         await stop();
@@ -178,26 +216,33 @@ async function run() {
         const cold = now() - launch;
         const startup = sample();
         verify(first);
-        const coldCache = cacheCounts();
+        const coldMetrics = sqlMetrics(1);
         async function measure(alternating: boolean) {
             stage = alternating ? "alternating reader" : "warm reader";
             const ms: number[] = [];
+            let supplied = 0, scanned = 0;
             const base = sample().cpu_ms;
             for (let i = 0; i < 200; i++) {
                 const t = now();
                 const result = await request("sql", alternating && i % 2 === 0 ? alternate : sql);
                 ms.push(now() - t);
                 verify(result);
+                supplied += result.bytes_supplied;
+                scanned += result.scanned;
             }
-            return { ...sample(base), latency_ms: latency(ms), cache: cacheCounts() };
+            if (alternating) assert.equal(cache.get("hit") ?? 0, 0, "alternating SQL cache hits");
+            return {
+                ...sample(base), latency_ms: latency(ms), ...sqlMetrics(ms.length),
+                ...(alternating ? { avg_bytes_supplied: supplied / ms.length, avg_scanned: scanned / ms.length } : {}),
+            };
         }
         const warm = await measure(false);
         const alternating = await measure(true);
         return {
-            n, batch, clients, shape,
+            n, batch, clients, shape, parts,
             ingest: { eps: Math.round(n * 1000 / (end - begin)), latency_ms: latency(ingest), ...ingestion },
             through_publication: { eps: Math.round(n * 1000 / (published - begin)), catchup_ms: round(published - end), bytes, ...publication },
-            cold: { ms: round(cold), ...startup, cache: coldCache },
+            cold: { ms: round(cold), ...startup, ...coldMetrics, bytes_supplied: first.bytes_supplied, scanned: first.scanned },
             warm, alternating,
         };
     } finally {
