@@ -1,5 +1,23 @@
 namespace microlytics.core
 
+test "packed actor runs cross byte and word boundaries at different widths" (seed: u64) {
+    let events = codec_events(1, "click")
+    let width = seed % 17
+    let mask: u64 = (1 << width) - 1
+    let base = if seed % 2 == 0 { 1 } else { std.u64.MAX - mask }
+    for i in 0..500 {
+        let run = i / (1 + seed % 31)
+        events[i].actor = base + ((run * 7919) & mask)
+    }
+    events[499].actor = base + mask
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(std.u64.MAX)
+    out.push_bytes(compact_dense(encode_dense(events)?)?)
+    let parts: Vec<Vec<u8>> = [std.bytes.Bytes.into_vec(move out)]
+    let q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX }
+    assert packed_actor_result(parts, q, true)?.groups == packed_actor_result(parts, q, false)?.groups
+}
+
 priv fn packed_actor_fixture(name: str, high: u64) -> Vec<u8> fails { Error } {
     let events = codec_events(1, name)
     for i in 0..500 {

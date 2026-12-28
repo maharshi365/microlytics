@@ -36,6 +36,52 @@ priv fn packed_actor_run(mut state: ActorScan, filtered: bool, actor: u64, run: 
     }
 }
 
+// Read up to 56 useful bits per word at any bit offset. The validated
+// session stream follows the actor column and supplies the final lookahead.
+priv fn narrow_actor_runs(mut state: ActorScan, dense: [u8], pos: u64,
+    filtered: bool, left: bool, right: bool) fails { Error } {
+    let width = dense[pos].to_u64()
+    let base = std.bytes.load_u64_le(dense, pos + 1)
+    if base == 0 { fail .Corrupt }
+    if width == 0 {
+        return packed_actor_run(mut state, filtered, base, Multiplicity {
+            left: if left { 500 } else { 0 }, right: if right { 500 } else { 0 }
+        })?
+    }
+    let one: u64 = 1
+    let mask = (one << width) - 1
+    let lanes = 56 / width
+    let span = (one << (lanes * width)) - 1
+    let repeat = span / mask
+    let found_base = false
+    let i: u64 = 0
+    while i < 500 {
+        let start = i
+        let offset = i * width
+        let word = std.bytes.load_u64_le(dense, pos + 9 + offset / 8) >> (offset % 8)
+        let delta = word & mask
+        if delta == 0 { found_base = true }
+        if delta > std.u64.MAX - base { fail .Corrupt }
+        let pattern = repeat * delta
+        loop {
+            let diff = (word ^ pattern) & span
+            if diff != 0 {
+                i += std.num.min(500 - i, diff.trailing_zeros() / width)
+                break
+            }
+            i += std.num.min(500 - i, lanes)
+            if i == 500 { break }
+            let bit = i * width
+            word = std.bytes.load_u64_le(dense, pos + 9 + bit / 8) >> (bit % 8)
+        }
+        let count = (i - start).to_u32()
+        packed_actor_run(mut state, filtered, base + delta, Multiplicity {
+            left: if left { count } else { 0 }, right: if right { count } else { 0 }
+        })?
+    }
+    if !found_base { fail .Corrupt }
+}
+
 priv fn packed_actor_part(mut state: ActorScan, q: ActorQuery, data: [u8]) fails { Error } {
     if q.full_scan || q.start_ms != 0 || q.end_ms != std.u64.MAX {
         return actor_part(mut state, q, unpack_projection(data)?)?
@@ -53,8 +99,11 @@ priv fn packed_actor_part(mut state: ActorScan, q: ActorQuery, data: [u8]) fails
     let right = if q.join_name is .Some(name) { same(dense[10..header], name) } else { false }
     if !left && !right { return }
     if state.result.scanned + 500 > 10000000 { fail .Limit }
-    let actors = decode_actors(dense[header + 2..a], 500)?
     state.result.scanned += 500
+    if dense[header + 2] <= 16 {
+        return narrow_actor_runs(mut state, dense, header + 2, q.actors.is_some(), left, right)?
+    }
+    let actors = decode_actors(dense[header + 2..a], 500)?
     let start: u64 = 0
     while start < 500 {
         let actor = actors[start]
