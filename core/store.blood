@@ -64,26 +64,31 @@ pub fn session(mut db: kv.KvDb, s: Scope, id: u64) -> Session
 // Separate time, actor, session and dictionary-code columns. Raw event
 // properties stay in the ID index and never enter a count scan.
 priv fn pack(events: [Event], indexes: [u64]) -> std.bytes.Bytes {
-    let names: Vec<str> = []
-    let codes = std.bytes.Bytes.new()
+    let name_indexes = Vec.with_capacity<u64>(indexes.len())
+    let dictionary_bytes: u64 = 0
+    let codes = std.bytes.Bytes.with_capacity(indexes.len() * 2)
     let first = std.u64.MAX
     let last: u64 = 0
     for i in indexes {
         let e = events[i]
         first = std.num.min(first, e.occurred_ms)
         last = std.num.max(last, e.occurred_ms)
-        let code = for j in 0..names.len() {
-            if names[j] == e.name { break j }
-        } else { names.len() }
-        if code == names.len() { names.push(e.name.clone()) }
+        let code = for j in 0..name_indexes.len() {
+            if events[name_indexes[j]].name == e.name { break j }
+        } else { name_indexes.len() }
+        if code == name_indexes.len() {
+            name_indexes.push(i)
+            dictionary_bytes += 1 + e.name.len()
+        }
         codes.push_u16_le(code.to_u16())
     }
-    let out = std.bytes.Bytes.with_capacity(24 + indexes.len() * 26)
+    let out = std.bytes.Bytes.with_capacity(24 + dictionary_bytes + indexes.len() * 26)
     out.push_u64_le(first)
     out.push_u64_le(last)
     out.push_u32_le(indexes.len().to_u32())
-    out.push_u32_le(names.len().to_u32())
-    for name in names {
+    out.push_u32_le(name_indexes.len().to_u32())
+    for i in name_indexes {
+        let name = events[i].name
         out.push_byte(name.len().to_u8())
         out.push_str(name)
     }
@@ -99,12 +104,15 @@ pub fn ingest(mut db: kv.KvDb, s: Scope, batch: Batch, now_ms: u64) -> Receipt
     if batch.events.is_empty() || s.project == 0 { fail .Invalid }
     if batch.events.len() > 500 { fail .Limit }
     let root = prefix(s)
-    let current = counter(mut db, "${root}sequence")?
+    let sequence_key = "${root}sequence"
+    let current = counter(mut db, sequence_key)?
     if current == std.u64.MAX { fail .Limit }
     let writes = kv.WriteBatch.new()
     let pending = Map.new<u64, Session>()
     let seen = Map.new<u64, u64>()
-    let indexes: Vec<u64> = []
+    let indexes = Vec.with_capacity<u64>(batch.events.len())
+    let link = std.bytes.Bytes.with_capacity(root.len() + 3 + 20 + 16)
+    let value = std.bytes.Bytes.with_capacity(16)
     for i in 0..batch.events.len() {
         let e = batch.events[i]
         if e.id == 0 || e.actor == 0 || e.session == 0 || e.name.is_empty() ||
@@ -119,12 +127,11 @@ pub fn ingest(mut db: kv.KvDb, s: Scope, batch: Batch, now_ms: u64) -> Receipt
         let payload = std.json.encode(e)
         if payload.len() > 16384 { fail .Limit }
         if db.get(key)? is .Some(old) {
-            if old.view_of() != std.bytes.of_str(payload).view_of() { fail .Conflict }
+            if std.bytes.cmp(old, payload) != .Equal { fail .Conflict }
             continue
         }
-        let sk = "${root}s/${e.session}"
         let prior = pending.lookup(e.session)
-        if prior.is_none() { prior = read_session(mut db, sk)? }
+        if prior.is_none() { prior = read_session(mut db, "${root}s/${e.session}")? }
         let state = prior.unwrap_or(Session { actor: e.actor, session: e.session,
             first_ms: e.occurred_ms, last_ms: e.occurred_ms })
         if state.actor != e.actor { fail .Conflict }
@@ -133,11 +140,14 @@ pub fn ingest(mut db: kv.KvDb, s: Scope, batch: Batch, now_ms: u64) -> Receipt
         state.last_ms = std.num.max(state.last_ms, e.occurred_ms)
         pending.insert(e.session, state)
         writes.put(key, payload)
-        let link = std.bytes.Bytes.new()
-        link.push_str("${root}t/${e.session}/")
+        link.clear()
+        link.push_str(root)
+        link.push_str("t/")
+        link.push_u64(e.session)
+        link.push_byte('/')
         link.push_u64_be(e.occurred_ms)
         link.push_u64_be(e.id)
-        let value = std.bytes.Bytes.new()
+        value.clear()
         value.push_u64_le(e.id)
         value.push_u64_le(now_ms)
         writes.put(link.view_of(), value.view_of())
@@ -151,9 +161,9 @@ pub fn ingest(mut db: kv.KvDb, s: Scope, batch: Batch, now_ms: u64) -> Receipt
                 writes.put("${root}s/$id", std.json.encode(state))
             }
         }
-        let seq = std.bytes.Bytes.new()
-        seq.push_u64_le(sequence)
-        writes.put("${root}sequence", seq.view_of())
+        value.clear()
+        value.push_u64_le(sequence)
+        writes.put(sequence_key, value.view_of())
         writes.put("${root}p/$sequence", pack(batch.events, indexes).view_of())
         db.write_batch(writes)?
     }

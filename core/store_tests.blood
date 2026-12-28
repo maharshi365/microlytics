@@ -95,6 +95,20 @@ test "timeline keeps nested client properties separate from scope and receipt ti
     }
 }
 
+test "packed bytes preserve first-seen UTF-8 names and selected event order" {
+    let other = Event { id: 3, actor: 8, session: 10, occurred_ms: 30, name: "é" }
+    let events = [event(1, 10), event(2, 20), move other, event(4, 40)]
+    let actual = pack(events, [2, 0, 1])
+    let expected: Vec<u8> = [
+        10,0,0,0,0,0,0,0, 30,0,0,0,0,0,0,0, 3,0,0,0, 2,0,0,0,
+        2,195,169, 5,99,108,105,99,107, 0,0, 1,0, 1,0,
+        30,0,0,0,0,0,0,0, 10,0,0,0,0,0,0,0, 20,0,0,0,0,0,0,0,
+        8,0,0,0,0,0,0,0, 7,0,0,0,0,0,0,0, 7,0,0,0,0,0,0,0,
+        10,0,0,0,0,0,0,0, 9,0,0,0,0,0,0,0, 9,0,0,0,0,0,0,0
+    ]
+    assert actual.view_of() == expected.view_of()
+}
+
 test "pinned column reads match unsorted raw events across filter combinations" (seed: u64) {
     let reader = reader_for(Scope { project: 1, environment: 0 })
     let raw: Vec<Event> = []
