@@ -95,6 +95,14 @@ services:
       dockerfile: lab/Dockerfile
     network_mode: none
     entrypoint: ["bun", "/tmp/bulk_test.ts"]
+  throughput:
+    profiles: [throughput]
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile
+    network_mode: none
+    entrypoint: ["bun", "/tmp/throughput.ts"]
+    command: ["1", "1000000", "1", "columns", "4"]
   resources:
     profiles: [resources]
     build:
