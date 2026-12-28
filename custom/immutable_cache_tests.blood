@@ -1,0 +1,110 @@
+namespace microlytics.custom
+
+priv fn immutable(scope: str, data: [u8]) -> microlytics.core.ImmutableObject {
+    microlytics.core.ImmutableObject {
+        scope: scope.clone(), sha256: std.enc.hex_32(std.crypto.sha256(data)), byte_length: data.len()
+    }
+}
+
+test "verified column reads survive reopen without origin access" {
+    provide { std.sys.MemFs } {
+        let column = microlytics.core.Column.Unsigned([19, 42, 3])
+        let page = column.encode_page()?
+        let object = immutable("orders", page)
+        {
+            let cache = microlytics.core.ImmutableCache.open("disk", page.len())
+            let cold = cache.read_page(object, false) { page.clone() }?
+            let warm = cache.read_page(object, false) { fail microlytics.core.Error.Missing }?
+            assert cold == column && warm == column
+            let stats = cache.stats()
+            assert stats.origin_fetches == 1 && stats.origin_bytes == page.len()
+            assert stats.hits == 1 && stats.bytes_read == page.len() && stats.bytes_written == page.len()
+        }
+        let cache = microlytics.core.ImmutableCache.open("disk", page.len())
+        let reopened = cache.read_page(object, false) { fail microlytics.core.Error.Missing }?
+        assert reopened == column && cache.stats().origin_fetches == 0
+    }
+}
+
+test "one pass reads protect reusable objects, with isolated scopes and bounded eviction" {
+    provide { std.sys.MemFs } {
+        let a = immutable("sales", "abc")
+        let b = immutable("../other", "abc")
+        {
+            let cache = microlytics.core.ImmutableCache.open("disk", 6)
+            let first = cache.read(a, false) { std.bytes.of_str("abc") }?
+            let second = cache.read(b, false) { std.bytes.of_str("abc") }?
+            assert first == std.bytes.of_str("abc") && second == first
+            assert cache.stats().origin_fetches == 2 && std.sys.Fs.list("disk")?.len() == 2
+            let bypass = try cache.read(a, true) { std.bytes.of_str("bad") }
+            assert bypass is .Err(.Corrupt) && cache.stats().bytes_read == 0
+            let scan = cache.read(immutable("sales", "xyz"), true) { std.bytes.of_str("xyz") }?
+            let large = cache.read(immutable("sales", "oversize"), false) { std.bytes.of_str("oversize") }?
+            assert scan == std.bytes.of_str("xyz") && large == std.bytes.of_str("oversize")
+            assert cache.stats().bytes_written == 6 && cache.stats().evictions == 0
+        }
+        std.sys.write_text("disk/ml-ignore.ic1", "keep")?
+        let cache = microlytics.core.ImmutableCache.open("disk", 3)
+        assert cache.stats().evictions == 1 && cache.stats().resident_bytes == 3
+        let third = cache.read(immutable("sales", "xyz"), false) { std.bytes.of_str("xyz") }?
+        assert third == std.bytes.of_str("xyz") && cache.stats().evictions == 2
+        assert std.sys.Fs.list("disk")?.len() == 2 && std.sys.Fs.read_text("disk/ml-ignore.ic1")? == "keep"
+    }
+}
+
+test "damaged or lost local copies recover from verified bytes" {
+    provide { std.sys.MemFs } {
+        let cache = microlytics.core.ImmutableCache.open("disk", 3)
+        let object = immutable("sales", "abc")
+        let first = cache.read(object, false) { std.bytes.of_str("abc") }?
+        assert first == std.bytes.of_str("abc")
+        let path = std.path.join("disk", std.sys.Fs.list("disk")?[0].name)
+        std.sys.write_text(path, "bad")?
+        let fixed = cache.read(object, false) { std.bytes.of_str("abc") }?
+        assert fixed == first && std.sys.Fs.read_text(path)? == "abc"
+        std.sys.Fs.remove_tree("disk")?
+        let recovered = cache.read(object, false) { std.bytes.of_str("abc") }?
+        assert recovered == first && cache.stats().origin_fetches == 3
+        let warm = cache.read(object, false) { fail microlytics.core.Error.Missing }?
+        assert warm == first && cache.stats().hits == 1
+    }
+}
+
+test "invalid identities, failed fetches and incorrect sizes or digests never populate disk" {
+    provide { std.sys.MemFs } {
+        let cache = microlytics.core.ImmutableCache.open("disk", 8)
+        let object = immutable("sales", "abc")
+        let bad = immutable("sales", "abc")
+        bad.sha256 = "../unsafe"
+        let invalid = try cache.read(bad, false) { std.bytes.of_str("abc") }
+        bad.sha256 = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        let non_hex = try cache.read(bad, false) { std.bytes.of_str("abc") }
+        assert non_hex is .Err(.Invalid)
+        let empty = try cache.read(immutable("", "abc"), false) { std.bytes.of_str("abc") }
+        assert invalid is .Err(.Invalid) && empty is .Err(.Invalid) && cache.stats().origin_fetches == 0
+        let missing = try cache.read(object, false) { fail microlytics.core.Error.Missing }
+        let wrong = try cache.read(object, false) { std.bytes.of_str("bad") }
+        bad = immutable("sales", "abc")
+        bad.byte_length = 4
+        let short = try cache.read(bad, false) { std.bytes.of_str("abc") }
+        assert missing is .Err(.Missing) && wrong is .Err(.Corrupt) && short is .Err(.Corrupt)
+        assert std.sys.Fs.list("disk")?.is_empty() && cache.stats().origin_fetches == 3
+    }
+}
+
+test "disabled or unavailable cache still verifies the origin" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("blocked", "keep")?
+        let object = immutable("sales", "abc")
+        let budgets: Vec<u64> = [0, 3]
+        for budget in budgets {
+            let directory = if budget == 0 { "off" } else { "blocked" }
+            let cache = microlytics.core.ImmutableCache.open(directory, budget)
+            let good = cache.read(object, false) { std.bytes.of_str("abc") }?
+            let wrong = try cache.read(object, false) { std.bytes.of_str("bad") }
+            assert good == std.bytes.of_str("abc") && wrong is .Err(.Corrupt)
+            assert cache.stats().bytes_written == 0 && cache.stats().origin_fetches == 2
+        }
+        assert !std.sys.Fs.exists("off")? && std.sys.Fs.read_text("blocked")? == "keep"
+    }
+}

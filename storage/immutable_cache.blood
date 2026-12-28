@@ -1,0 +1,123 @@
+namespace microlytics.storage
+
+@derive(Copy)
+pub struct ImmutableCacheStats {
+    pub hits: u64 = 0,
+    pub bytes_read: u64 = 0,
+    pub bytes_written: u64 = 0,
+    pub origin_fetches: u64 = 0,
+    pub origin_bytes: u64 = 0,
+    pub evictions: u64 = 0,
+    pub resident_bytes: u64 = 0
+}
+
+pub struct ImmutableCache {
+    directory: str,
+    budget: u64,
+    files: std.OrderedMap<str, u64>,
+    pub stats: ImmutableCacheStats
+}
+
+priv fn cache_file(name: str) -> bool {
+    name.len() == 71 && name.starts_with("ml-") && name.ends_with(".ic1") &&
+        name.is_char_boundary(67) && std.enc.is_lower_hex(name[3..67])
+}
+
+priv fn ImmutableCache.discard(mut cache: ImmutableCache, name: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(cache.directory, name)
+    if std.sys.Fs.exists(path)? {
+        if std.sys.Fs.stat(path)?.kind != .File { return false }
+        std.sys.Fs.remove(path)?
+        cache.stats.evictions += 1
+    }
+    if cache.files.remove(name) is .Some(size) { cache.stats.resident_bytes -= size }
+    true
+}
+
+priv fn ImmutableCache.reserve(mut cache: ImmutableCache, size: u64) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    while cache.stats.resident_bytes > cache.budget - size {
+        let name = cache.files.key_at(0) ?? ""
+        if name.is_empty() || !cache.discard(name)? { return false }
+    }
+    true
+}
+
+// FIFO within this owner. Reopen seeds the queue in directory listing order.
+priv fn ImmutableCache.restore(mut cache: ImmutableCache) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cache.directory)?
+    if std.sys.Fs.stat(cache.directory)?.kind != .Dir { return false }
+    for entry in std.sys.Fs.list(cache.directory)? {
+        if entry.kind != .File || !cache_file(entry.name) { continue }
+        let size = std.sys.Fs.stat(std.path.join(cache.directory, entry.name))?.len
+        if size == 0 || size > cache.budget {
+            if !cache.discard(entry.name)? { return false }
+        } else {
+            if !cache.reserve(size)? { return false }
+            cache.files.insert(entry.name.clone(), size)
+            cache.stats.resident_bytes += size
+        }
+    }
+    true
+}
+
+pub fn ImmutableCache.open(directory: str, max_bytes: u64) -> ImmutableCache needs { std.sys.Fs } {
+    let cache = ImmutableCache {
+        directory: directory.clone(), budget: max_bytes,
+        files: std.OrderedMap.new(), stats: ImmutableCacheStats {}
+    }
+    if max_bytes == 0 || directory.is_empty() || directory.contains("\0") || !(cache.restore() ?? false) {
+        cache.budget = 0
+    }
+    move cache
+}
+
+priv fn ImmutableCache.load(cache: ImmutableCache, name: str, size: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !cache.files.contains(name) || std.sys.Fs.stat(cache.directory)?.kind != .Dir { return .None }
+    let path = std.path.join(cache.directory, name)
+    let info = std.sys.Fs.stat(path)?
+    if info.kind != .File || info.len != size { return .None }
+    .Some(std.sys.Fs.read(path)?)
+}
+
+priv fn ImmutableCache.store(mut cache: ImmutableCache, name: str, data: Vec<u8>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cache.directory)?
+    if std.sys.Fs.stat(cache.directory)?.kind != .Dir { return }
+    if cache.files.contains(name) && !cache.discard(name)? { return }
+    let path = std.path.join(cache.directory, name)
+    if std.sys.Fs.exists(path)? || !cache.reserve(data.len())? { return }
+    std.sys.Fs.write_atomic(path, data)?
+    cache.files.insert(name.clone(), data.len())
+    cache.stats.resident_bytes += data.len()
+    cache.stats.bytes_written += data.len()
+}
+
+pub fn ImmutableCache.read(mut cache: ImmutableCache, scope: str, sha256: str, size: u64,
+    bypass: bool, origin: () -> Vec<u8> fails E) -> Vec<u8>
+    needs { std.sys.Fs } fails { Error, E } {
+    if scope.is_empty() || sha256.len() != 64 || !std.enc.is_lower_hex(sha256) { fail Error.Invalid }
+    let enabled = !bypass && size > 0 && size <= cache.budget
+    let name = if enabled {
+        let key = std.enc.hex_32(std.crypto.sha256("$scope:$sha256:$size"))
+        "ml-$key.ic1"
+    } else { "" }
+    if enabled {
+        if (cache.load(name, size) ?? .None) is .Some(data) {
+            cache.stats.bytes_read += data.len()
+            if data.len() == size && std.enc.hex_32(std.crypto.sha256(data)) == sha256 {
+                cache.stats.hits += 1
+                return move data
+            }
+        }
+    }
+    cache.stats.origin_fetches += 1
+    let data = origin()?
+    cache.stats.origin_bytes += data.len()
+    if data.len() != size || std.enc.hex_32(std.crypto.sha256(data)) != sha256 { fail Error.Corrupt }
+    if enabled { cache.store(name, data) ?? () }
+    move data
+}

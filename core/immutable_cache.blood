@@ -1,0 +1,50 @@
+namespace microlytics.core
+
+/// Whole immutable bytes from a trusted snapshot. Scope identifies the database.
+pub struct ImmutableObject { pub scope: str, pub sha256: str, pub byte_length: u64 }
+
+pub struct ImmutableCache { inner: microlytics.storage.ImmutableCache }
+
+/// Use a trusted, dedicated disposable directory with one owner. Zero disables disk access.
+pub fn ImmutableCache.open(directory: str, max_bytes: u64) -> ImmutableCache needs { std.sys.Fs } {
+    ImmutableCache { inner: microlytics.storage.ImmutableCache.open(directory, max_bytes) }
+}
+
+/// Per-open counters. Bytes read include corrupt copies; hits count verified copies only.
+/// Origin fetches count attempts, including failures. Resident bytes track indexed files.
+@derive(Copy)
+pub struct ImmutableCacheStats {
+    pub hits: u64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub origin_fetches: u64,
+    pub origin_bytes: u64,
+    pub evictions: u64,
+    pub resident_bytes: u64
+}
+
+pub fn ImmutableCache.stats(cache: ImmutableCache) -> ImmutableCacheStats {
+    let s = cache.inner.stats
+    ImmutableCacheStats {
+        hits: s.hits, bytes_read: s.bytes_read, bytes_written: s.bytes_written,
+        origin_fetches: s.origin_fetches, origin_bytes: s.origin_bytes,
+        evictions: s.evictions, resident_bytes: s.resident_bytes
+    }
+}
+
+/// Bypass skips lookup and admission. All reads require a lowercase SHA-256 digest.
+pub fn ImmutableCache.read(mut cache: ImmutableCache, object: ImmutableObject, bypass: bool,
+    origin: () -> Vec<u8> fails E) -> Vec<u8> needs { std.sys.Fs } fails { Error, E } {
+    cache.inner.read(object.scope, object.sha256, object.byte_length, bypass, origin) catch {
+        microlytics.storage.Error.Invalid => fail Error.Invalid
+        microlytics.storage.Error.Corrupt => fail Error.Corrupt
+        microlytics.storage.Error.Limit => fail Error.Limit
+        _ => ?
+    }
+}
+
+pub fn ImmutableCache.read_page(mut cache: ImmutableCache, object: ImmutableObject, bypass: bool,
+    origin: () -> Vec<u8> fails E) -> Column needs { std.sys.Fs } fails { Error, E } {
+    let data = cache.read(object, bypass, origin)?
+    Column.decode_page(data)?
+}
