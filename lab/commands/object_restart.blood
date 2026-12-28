@@ -1,0 +1,95 @@
+namespace microlytics.lab.object_restart
+
+@derive(std.Json)
+priv struct Sample {
+    phase: str
+    version: str
+    rows: u64
+    sum: u64
+    open_ns: u64 = 0
+    elapsed_ns: u64 = 0
+    data_gets: u64 = 0
+    data_bytes: u64 = 0
+    cache_hits: u64 = 0
+}
+
+priv fn batch(first: u64) -> microlytics.core.RecordBatch {
+    let units: Vec<u64> = []
+    for i in 0..5000 { units.push(first + i) }
+    microlytics.core.RecordBatch { columns: [.Unsigned(move units)] }
+}
+
+priv fn publish(root: str, bucket: microlytics.remote.Bucket)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client }
+    fails { std.sys.IoError, kv.Error, microlytics.core.Error, microlytics.remote.Remote } {
+    let engine = microlytics.core.Engine.open("$root/writer")?
+    defer microlytics.core.Engine.close(move engine)?
+    engine.create("sales", microlytics.core.TableSpec.new().column("units", .UInt64))?
+    engine.append("sales", batch(1))?
+    let first = microlytics.remote.publish_table(mut engine, bucket, "sales", .Create)?
+    let pinned = microlytics.remote.open_table(bucket, "sales", "$root/pinned")?
+    engine.append("sales", batch(5001))?
+    let latest = microlytics.remote.publish_table(mut engine, bucket, "sales", .After(first.version.clone()))?
+    let old = pinned.sql("SELECT sum(units) FROM sales")?
+    if pinned.head.version != first.version || latest.version == first.version || old.rows != [["12502500"]] {
+        fail std.sys.io(.Invalid, "reader lost its initial snapshot")
+    }
+
+    // A retry of the same candidate is idempotent. Change the table to test a stale parent.
+    engine.append("sales", microlytics.core.RecordBatch { columns: [.Unsigned([10001])] })?
+    let stale = try {
+        microlytics.remote.publish_table(mut engine, bucket, "sales", .After(first.version.clone()))?
+        false
+    } catch { microlytics.remote.Remote.Stale => true, _ => ? }
+    if !stale { fail std.sys.io(.Invalid, "stale publication succeeded") }
+    let current = microlytics.remote.open_table(bucket, "sales", "$root/current")?
+    if current.head.version != latest.version || current.sql("SELECT count(*) FROM sales")?.rows != [["10000"]] ||
+        current.sql("SELECT sum(units) FROM sales")?.rows != [["50005000"]] {
+        fail std.sys.io(.Invalid, "unexpected snapshot after stale publication")
+    }
+    let sample = Sample { phase: "publish", version: latest.version.clone(), rows: 10000, sum: 50005000 }
+    std.sys.Stdio.write_out("${std.json.encode(sample)}\n")?
+}
+
+priv fn read(root: str, bucket: microlytics.remote.Bucket)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client }
+    fails { std.sys.IoError, microlytics.core.Error, microlytics.remote.Remote } {
+    let start = std.perf.now_ns()
+    let reader = microlytics.remote.open_table(bucket, "sales", "$root/worker")?
+    let open_ns = std.perf.now_ns() - start
+    let count = reader.sql("SELECT count(*) FROM sales")?
+    if count.rows != [["10000"]] || count.data_gets != 0 || count.data_bytes != 0 || count.cache_hits != 0 {
+        fail std.sys.io(.Invalid, "expected metadata-only count of 10000")
+    }
+    for pass in 0..4 {
+        let cold = pass == 0
+        let begin = std.perf.now_ns()
+        let result = reader.sql("SELECT sum(units) FROM sales")?
+        let elapsed_ns = std.perf.now_ns() - begin
+        if result.rows != [["50005000"]] || (result.data_gets > 0) != cold ||
+            (result.data_bytes > 0) != cold || (result.cache_hits > 0) == cold {
+            fail std.sys.io(.Invalid, "unexpected sum or data counters on pass $pass")
+        }
+        let sample = Sample {
+            phase: if cold { "cold" } else { "warm" }, version: reader.head.version.clone(),
+            rows: 10000, sum: 50005000, open_ns: if cold { open_ns } else { 0 }, elapsed_ns,
+            data_gets: result.data_gets, data_bytes: result.data_bytes, cache_hits: result.cache_hits,
+        }
+        std.sys.Stdio.write_out("${std.json.encode(sample)}\n")?
+    }
+}
+
+pub fn main() needs { std.sys.Host }
+    fails { std.sys.IoError, kv.Error, microlytics.core.Error, microlytics.remote.Remote } {
+    let args = std.os.args()
+    if args.len() != 1 || (args[0] != "publish" && args[0] != "read") {
+        fail std.sys.io(.Invalid, "object-restart publish|read")
+    }
+    if std.sys.Env.var("MICROLYTICS_RUSTFS_LAB") != .Some("1") { fail microlytics.remote.Remote.Config }
+    let bucket = microlytics.remote.bucket_config()?
+    let dir = std.r#test.TempDir.with_prefix("object-restart")?
+    defer std.r#test.TempDir.close(move dir)?
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if args[0] == "publish" { publish(dir.path(), bucket)? } else { read(dir.path(), bucket)? }
+    }
+}
