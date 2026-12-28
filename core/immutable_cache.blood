@@ -3,33 +3,184 @@ namespace microlytics.core
 /// Whole immutable bytes from a trusted snapshot. Scope identifies the database.
 pub struct ImmutableObject { pub scope: str, pub sha256: str, pub byte_length: u64 }
 
-pub struct ImmutableCache { inner: microlytics.storage.ImmutableCache }
+priv struct MemoryPageEntry {
+    key: str,
+    column: Column,
+    size: u64,
+    visited: bool,
+    prev: Option<u64>,
+    next: Option<u64>
+}
+
+pub struct ImmutableCache {
+    inner: microlytics.storage.ImmutableCache,
+    memory_budget: u64,
+    memory_index: Map<str, u64>,
+    memory_nodes: Vec<MemoryPageEntry>,
+    memory_free: Vec<u64>,
+    memory_head: Option<u64>,
+    memory_tail: Option<u64>,
+    memory_hand: Option<u64>,
+    memory_hits: u64,
+    memory_evictions: u64,
+    memory_resident_bytes: u64
+}
 
 /// Use a trusted, dedicated disposable directory with one owner. Zero disables disk access.
 pub fn ImmutableCache.open(directory: str, max_bytes: u64) -> ImmutableCache needs { std.sys.Fs } {
-    ImmutableCache { inner: microlytics.storage.ImmutableCache.open(directory, max_bytes) }
+    ImmutableCache.open_with(directory, max_bytes, 0)
 }
 
-/// Per-open counters. Bytes read include corrupt copies; hits count verified copies only.
-/// Origin fetches count attempts, including failures. Resident bytes track indexed files.
+/// Open a two-tier cache with bounded local disk storage and a bounded SIEVE-evicted
+/// in-memory cache of decoded columns. Zero disables the corresponding tier.
+pub fn ImmutableCache.open_with(directory: str, disk_bytes: u64, memory_bytes: u64)
+    -> ImmutableCache needs { std.sys.Fs } {
+    ImmutableCache {
+        inner: microlytics.storage.ImmutableCache.open(directory, disk_bytes),
+        memory_budget: memory_bytes,
+        memory_index: Map.new(),
+        memory_nodes: [],
+        memory_free: [],
+        memory_head: .None,
+        memory_tail: .None,
+        memory_hand: .None,
+        memory_hits: 0,
+        memory_evictions: 0,
+        memory_resident_bytes: 0
+    }
+}
+
+/// Per-open counters. Bytes read include corrupt copies; hits count verified copies
+/// across both tiers. Origin fetches count attempts, including failures.
+/// Resident bytes track indexed disk files; memory counters track decoded columns.
 @derive(Copy)
 pub struct ImmutableCacheStats {
-    pub hits: u64,
-    pub bytes_read: u64,
-    pub bytes_written: u64,
-    pub origin_fetches: u64,
-    pub origin_bytes: u64,
-    pub evictions: u64,
-    pub resident_bytes: u64
+    pub hits: u64 = 0,
+    pub bytes_read: u64 = 0,
+    pub bytes_written: u64 = 0,
+    pub origin_fetches: u64 = 0,
+    pub origin_bytes: u64 = 0,
+    pub evictions: u64 = 0,
+    pub resident_bytes: u64 = 0,
+    pub memory_hits: u64 = 0,
+    pub memory_evictions: u64 = 0,
+    pub memory_resident_bytes: u64 = 0
 }
 
 pub fn ImmutableCache.stats(cache: ImmutableCache) -> ImmutableCacheStats {
     let s = cache.inner.stats
     ImmutableCacheStats {
-        hits: s.hits, bytes_read: s.bytes_read, bytes_written: s.bytes_written,
-        origin_fetches: s.origin_fetches, origin_bytes: s.origin_bytes,
-        evictions: s.evictions, resident_bytes: s.resident_bytes
+        hits: s.hits + cache.memory_hits,
+        bytes_read: s.bytes_read,
+        bytes_written: s.bytes_written,
+        origin_fetches: s.origin_fetches,
+        origin_bytes: s.origin_bytes,
+        evictions: s.evictions,
+        resident_bytes: s.resident_bytes,
+        memory_hits: cache.memory_hits,
+        memory_evictions: cache.memory_evictions,
+        memory_resident_bytes: cache.memory_resident_bytes
     }
+}
+
+priv fn valid_object(object: ImmutableObject) -> bool {
+    !object.scope.is_empty() && object.sha256.len() == 64 && std.enc.is_lower_hex(object.sha256)
+}
+
+priv fn memory_key(object: ImmutableObject) -> str {
+    "${object.scope}:${object.sha256}:${object.byte_length}"
+}
+
+priv fn column_memory_bytes(column: Column) -> u64 {
+    let bytes: u64 = match column {
+        .Unsigned(values) => values.len() * 8
+        .Signed(values) => values.len() * 8
+        .Timestamp(values) => values.len() * 8
+        .Boolean(values) => values.len()
+        .Text(values) | .Date(values) | .DateTime(values) => {
+            let total = values.len() * 24
+            for value in values { total += value.len() }
+            total
+        }
+        .Binary(values) => {
+            let total = values.len() * 24
+            for value in values { total += value.len() }
+            total
+        }
+    }
+    if bytes == 0 { 24 } else { bytes }
+}
+
+priv fn ImmutableCache.memory_sieve_victim(mut cache: ImmutableCache) -> Option<u64> {
+    let current = match cache.memory_hand {
+        .Some(slot) => slot
+        .None => {
+            let .Some(slot) = cache.memory_tail else { return .None }
+            slot
+        }
+    }
+    while cache.memory_nodes[current].visited {
+        cache.memory_nodes[current].visited = false
+        current = match cache.memory_nodes[current].prev {
+            .Some(prev) => prev
+            .None => {
+                let .Some(slot) = cache.memory_tail else { return .None }
+                slot
+            }
+        }
+    }
+    cache.memory_hand = cache.memory_nodes[current].prev
+    .Some(current)
+}
+
+priv fn ImmutableCache.unlink_memory_slot(mut cache: ImmutableCache, slot: u64) {
+    let prev = cache.memory_nodes[slot].prev
+    let next = cache.memory_nodes[slot].next
+    let size = cache.memory_nodes[slot].size
+    let key = std.mem.take(mut cache.memory_nodes[slot].key)
+    if prev is .Some(p) { cache.memory_nodes[p].next = next } else { cache.memory_head = next }
+    if next is .Some(n) { cache.memory_nodes[n].prev = prev } else { cache.memory_tail = prev }
+    if cache.memory_hand is .Some(h) && h == slot { cache.memory_hand = prev }
+    let _ = cache.memory_index.remove(key)
+    cache.memory_nodes[slot].column = .Boolean([])
+    cache.memory_nodes[slot].size = 0
+    cache.memory_nodes[slot].visited = false
+    cache.memory_nodes[slot].prev = .None
+    cache.memory_nodes[slot].next = .None
+    cache.memory_free.push(slot)
+    cache.memory_resident_bytes -= size
+}
+
+priv fn ImmutableCache.admit_memory_slot(mut cache: ImmutableCache, move key: str, move column: Column,
+    size: u64) -> Option<u64> {
+    if size > cache.memory_budget { return .None }
+    if cache.memory_index.lookup(key) is .Some(existing) { return .Some(existing) }
+    while cache.memory_resident_bytes > cache.memory_budget - size {
+        let .Some(victim) = cache.memory_sieve_victim() else { return .None }
+        cache.unlink_memory_slot(victim)
+        cache.memory_evictions += 1
+    }
+    let key_copy = key.clone()
+    let slot: u64 = if !cache.memory_free.is_empty() {
+        let s = cache.memory_free.pop() ?? 0
+        cache.memory_nodes[s] = MemoryPageEntry {
+            key: move key, column: move column, size, visited: false,
+            prev: .None, next: cache.memory_head
+        }
+        s
+    } else {
+        let s = cache.memory_nodes.len()
+        cache.memory_nodes.push(MemoryPageEntry {
+            key: move key, column: move column, size, visited: false,
+            prev: .None, next: cache.memory_head
+        })
+        s
+    }
+    if cache.memory_head is .Some(h) { cache.memory_nodes[h].prev = .Some(slot) } else { cache.memory_tail = .Some(slot) }
+    cache.memory_head = .Some(slot)
+    cache.memory_index.insert(move key_copy, slot)
+    cache.memory_resident_bytes += size
+    .Some(slot)
 }
 
 /// Bypass skips lookup and admission. All reads require a lowercase SHA-256 digest.
@@ -45,6 +196,51 @@ pub fn ImmutableCache.read(mut cache: ImmutableCache, object: ImmutableObject, b
 
 pub fn ImmutableCache.read_page(mut cache: ImmutableCache, object: ImmutableObject, bypass: bool,
     origin: () -> Vec<u8> fails E) -> Column needs { std.sys.Fs } fails { Error, E } {
+    if !valid_object(object) { fail Error.Invalid }
+    let use_memory = !bypass && cache.memory_budget > 0
+    let key = if use_memory { memory_key(object) } else { "" }
+    if use_memory {
+        if cache.memory_index.lookup(key) is .Some(slot) {
+            if !cache.memory_nodes[slot].visited { cache.memory_nodes[slot].visited = true }
+            cache.memory_hits += 1
+            return cache.memory_nodes[slot].column.clone()
+        }
+    }
     let data = cache.read(object, bypass, origin)?
-    Column.decode_page(data)?
+    let column = Column.decode_page(data)?
+    if use_memory {
+        let size = column_memory_bytes(column)
+        if size <= cache.memory_budget {
+            let _ = cache.admit_memory_slot(move key, column.clone(), size)
+        }
+    }
+    move column
+}
+
+/// Read a decoded column page and borrow it in place without cloning on a memory cache hit.
+pub fn ImmutableCache.with_page<T>(mut cache: ImmutableCache, object: ImmutableObject, bypass: bool,
+    origin: () -> Vec<u8> fails E, visit: (Column) -> T fails E) -> T
+    needs { std.sys.Fs } fails { Error, E } {
+    if !valid_object(object) { fail Error.Invalid }
+    let use_memory = !bypass && cache.memory_budget > 0
+    let key = if use_memory { memory_key(object) } else { "" }
+    if use_memory {
+        if cache.memory_index.lookup(key) is .Some(slot) {
+            if !cache.memory_nodes[slot].visited { cache.memory_nodes[slot].visited = true }
+            cache.memory_hits += 1
+            return visit(cache.memory_nodes[slot].column)?
+        }
+    }
+    let data = cache.read(object, bypass, origin)?
+    let column = Column.decode_page(data)?
+    if use_memory {
+        let size = column_memory_bytes(column)
+        if size <= cache.memory_budget {
+            if cache.admit_memory_slot(move key, move column, size) is .Some(slot) {
+                return visit(cache.memory_nodes[slot].column)?
+            }
+            return visit(Column.decode_page(data)?)?
+        }
+    }
+    visit(column)?
 }

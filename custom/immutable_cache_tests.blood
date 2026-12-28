@@ -108,3 +108,108 @@ test "disabled or unavailable cache still verifies the origin" {
         assert !std.sys.Fs.exists("off")? && std.sys.Fs.read_text("blocked")? == "keep"
     }
 }
+
+test "SIEVE eviction on local disk cache resists cold scans" {
+    provide { std.sys.MemFs } {
+        let cache = microlytics.core.ImmutableCache.open("disk", 9)
+        let a = immutable("dim", "aaa")
+        let b = immutable("dim", "bbb")
+        let c = immutable("dim", "ccc")
+        let d = immutable("scan", "ddd")
+        let e = immutable("scan", "eee")
+        let f = immutable("scan", "fff")
+        assert cache.read(a, false) { std.bytes.of_str("aaa") }? == std.bytes.of_str("aaa")
+        assert cache.read(b, false) { std.bytes.of_str("bbb") }? == std.bytes.of_str("bbb")
+        assert cache.read(c, false) { std.bytes.of_str("ccc") }? == std.bytes.of_str("ccc")
+        // Mark `a` hot before a cold sequential scan fills the budget.
+        assert cache.read(a, false) { fail microlytics.core.Error.Missing }? == std.bytes.of_str("aaa")
+        assert cache.read(d, false) { std.bytes.of_str("ddd") }? == std.bytes.of_str("ddd")
+        assert cache.read(e, false) { std.bytes.of_str("eee") }? == std.bytes.of_str("eee")
+        assert cache.read(f, false) { std.bytes.of_str("fff") }? == std.bytes.of_str("fff")
+        // Unlike FIFO, SIEVE retains hot `a` while quickly demoting cold scan entries.
+        assert cache.read(a, false) { fail microlytics.core.Error.Missing }? == std.bytes.of_str("aaa")
+        let stats = cache.stats()
+        assert stats.hits == 2 && stats.evictions == 3 && stats.resident_bytes == 9 && stats.origin_fetches == 6
+    }
+}
+
+test "two-tier NVMe and in-memory decoded page cache recovers across reopen and enforces SIEVE budget" {
+    provide { std.sys.MemFs } {
+        let col_a = microlytics.core.Column.Unsigned([19, 42, 3])
+        let col_b = microlytics.core.Column.Unsigned([10, 20, 30])
+        let col_c = microlytics.core.Column.Unsigned([1, 2, 3])
+        let col_d = microlytics.core.Column.Unsigned([4, 5, 6])
+        let col_e = microlytics.core.Column.Unsigned([7, 8, 9])
+        let col_f = microlytics.core.Column.Unsigned([11, 12, 13])
+        let page_a = col_a.encode_page()?
+        let page_b = col_b.encode_page()?
+        let page_c = col_c.encode_page()?
+        let page_d = col_d.encode_page()?
+        let page_e = col_e.encode_page()?
+        let page_f = col_f.encode_page()?
+        let obj_a = immutable("orders", page_a)
+        {
+            let cache = microlytics.core.ImmutableCache.open_with("disk", page_a.len() * 4, 48)
+            let cold = cache.read_page(obj_a, false) { page_a.clone() }?
+            assert cold == col_a
+            let s0 = cache.stats()
+            assert s0.origin_fetches == 1 && s0.bytes_written == page_a.len()
+            assert s0.hits == 0 && s0.memory_hits == 0 && s0.bytes_read == 0 && s0.memory_resident_bytes == 24
+            // Warm read hits in-memory decoded cache without touching disk.
+            let warm = cache.read_page(obj_a, false) { fail microlytics.core.Error.Missing }?
+            assert warm == col_a
+            let s1 = cache.stats()
+            assert s1.hits == 1 && s1.memory_hits == 1 && s1.bytes_read == 0 && s1.origin_fetches == 1
+            // Zero-clone borrow helper also serves directly from in-memory cache.
+            let total: u64 = cache.with_page(obj_a, false, { => fail microlytics.core.Error.Missing }) { col =>
+                let .Unsigned(values) = col else { fail microlytics.core.Error.Invalid }
+                let sum: u64 = 0
+                for v in values { sum += v }
+                sum
+            }?
+            assert total == 64 && cache.stats().memory_hits == 2 && cache.stats().bytes_read == 0
+        }
+        // Fresh process reopen: first read recovers from NVMe disk (no origin), next hits RAM.
+        {
+            let reopened = microlytics.core.ImmutableCache.open_with("disk", page_a.len() * 4, 48)
+            let from_disk = reopened.read_page(obj_a, false) { fail microlytics.core.Error.Missing }?
+            assert from_disk == col_a
+            let r1 = reopened.stats()
+            assert r1.origin_fetches == 0 && r1.hits == 1 && r1.memory_hits == 0
+            assert r1.bytes_read == page_a.len() && r1.memory_resident_bytes == 24
+            let from_ram = reopened.read_page(obj_a, false) { fail microlytics.core.Error.Missing }?
+            assert from_ram == col_a
+            let r2 = reopened.stats()
+            assert r2.origin_fetches == 0 && r2.hits == 2 && r2.memory_hits == 1 && r2.bytes_read == page_a.len()
+        }
+        // Pure in-memory SIEVE scan resistance, bypass, and oversized page protection.
+        {
+            let mem = microlytics.core.ImmutableCache.open_with("off", 0, 72)
+            let obj_b = immutable("orders", page_b)
+            let obj_c = immutable("orders", page_c)
+            let obj_d = immutable("scan", page_d)
+            let obj_e = immutable("scan", page_e)
+            let obj_f = immutable("scan", page_f)
+            assert mem.read_page(obj_a, false) { page_a.clone() }? == col_a
+            assert mem.read_page(obj_b, false) { page_b.clone() }? == col_b
+            assert mem.read_page(obj_c, false) { page_c.clone() }? == col_c
+            // Touch `a` so it is visited before cold scan entries arrive.
+            assert mem.read_page(obj_a, false) { fail microlytics.core.Error.Missing }? == col_a
+            assert mem.read_page(obj_d, false) { page_d.clone() }? == col_d
+            assert mem.read_page(obj_e, false) { page_e.clone() }? == col_e
+            assert mem.read_page(obj_f, false) { page_f.clone() }? == col_f
+            // Hot `a` survives the 3-page cold scan in memory.
+            assert mem.read_page(obj_a, false) { fail microlytics.core.Error.Missing }? == col_a
+            let ms = mem.stats()
+            assert ms.memory_hits == 2 && ms.memory_evictions == 3 && ms.memory_resident_bytes == 72
+            assert ms.bytes_written == 0 && ms.bytes_read == 0
+            // Bypass skips memory lookup and admission; oversized pages never evict hot entries.
+            assert mem.read_page(obj_a, true) { page_a.clone() }? == col_a
+            let big_col = microlytics.core.Column.Text(["oversized-text-entry-one", "oversized-text-entry-two"])
+            let big_page = big_col.encode_page()?
+            assert mem.read_page(immutable("big", big_page), false) { big_page.clone() }? == big_col
+            assert mem.read_page(obj_a, false) { fail microlytics.core.Error.Missing }? == col_a
+            assert mem.stats().memory_hits == 3 && mem.stats().memory_evictions == 3
+        }
+    }
+}

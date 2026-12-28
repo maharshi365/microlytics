@@ -20,6 +20,12 @@ pub fn publish_table(mut engine: microlytics.core.Engine, b: Bucket, name: str, 
     publish_current(b, "tables", address, parent, manifest)?
 }
 
+@derive(Copy)
+pub struct RemoteTableOptions {
+    pub disk_cache_bytes: u64 = 268435456
+    pub memory_cache_bytes: u64 = 67108864
+}
+
 pub struct RemoteTable {
     pub head: SnapshotHead
     priv bucket: Bucket
@@ -27,9 +33,16 @@ pub struct RemoteTable {
     priv cache: microlytics.core.ImmutableCache
 }
 
-/// Pin the current manifest. Use a trusted, disposable directory owned by
-/// this worker alone. Reopen to see a newly published version.
+/// Pin the current manifest with default cache budgets. Use a trusted, disposable
+/// directory owned by this worker alone. Reopen to see a newly published version.
 pub fn open_table(b: Bucket, name: str, worker_dir: str)
+    -> RemoteTable needs { std.sys.Fs, http.Client, std.sys.Clock }
+    fails { microlytics.core.Error, Remote } {
+    open_table_with(b, name, worker_dir, RemoteTableOptions {})?
+}
+
+/// Pin the current manifest with explicit local disk and decoded in-memory cache budgets.
+pub fn open_table_with(b: Bucket, name: str, worker_dir: str, options: RemoteTableOptions)
     -> RemoteTable needs { std.sys.Fs, http.Client, std.sys.Clock }
     fails { microlytics.core.Error, Remote } {
     if worker_dir.trim().is_empty() { fail Remote.Config }
@@ -39,8 +52,13 @@ pub fn open_table(b: Bucket, name: str, worker_dir: str)
     let stored = try { std.json.Cursor.new(bytes).field("table")?.as_str()? }
         catch { _ => fail Remote.Damaged }
     if !std.text.eq_ignore_ascii_case(name, stored) { fail Remote.Damaged }
-    let cache = microlytics.core.ImmutableCache.open(worker_dir, 268435456)
+    let cache = microlytics.core.ImmutableCache.open_with(
+        worker_dir, options.disk_cache_bytes, options.memory_cache_bytes)
     RemoteTable { head, bucket: b.clone(), table, cache }
+}
+
+pub fn RemoteTable.cache_stats(reader: RemoteTable) -> microlytics.core.ImmutableCacheStats {
+    reader.cache.stats()
 }
 
 /// Per-query counters exclude pointer and manifest reads during open.
