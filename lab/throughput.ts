@@ -216,6 +216,27 @@ async function measure(bodies: Payload[]) {
     };
 }
 
+async function measureGrouping(server: Writer) {
+    assert(writers === 1 && events <= 10000000);
+    const body = JSON.stringify({ sql: "SELECT actor, count(*) FROM events GROUP BY actor" });
+    const times: number[] = [];
+    let first_ms = 0;
+    for (let i = 0; i <= 200; i++) {
+        const start = now();
+        const result = await request(server, "sql", body);
+        const elapsed = now() - start;
+        if (i === 0) first_ms = round(elapsed);
+        else times.push(elapsed);
+        assert.equal(result.sequence, sequence);
+        assert.equal(result.scanned, events);
+        assert.equal(result.groups.length, expected.size);
+        assert.deepEqual(new Map(result.groups.map(({ actor, count }: { actor: number; count: number }) =>
+            [actor, count] as const)), expected);
+    }
+    times.sort((a, b) => a - b);
+    return { first_ms, p50_ms: round(times[99]), p95_ms: round(times[189]), p99_ms: round(times[197]) };
+}
+
 async function recover(server: Writer, root: string, bodies: Payload[]) {
     await start(server, root, true);
     // Each SQL scan is limited to ten million rows. Every generated timestamp equals its ID.
@@ -266,10 +287,11 @@ async function run() {
     try {
         await Promise.all(servers.map(server => start(server, root, false)));
         const metrics = await measure(bodies);
+        const grouping = process.env.MICROLYTICS_LAB_GROUPING === "1" ? await measureGrouping(servers[0]) : undefined;
         await stop(true);
         await Promise.all(servers.map(server => recover(server, root, bodies)));
         aborted.signal.throwIfAborted();
-        return { ...metrics, prepare_ms, binary, replayed_duplicates: total, payload_bytes: writers * bodies.reduce((sum, body) => sum + body.length, 0) };
+        return { ...metrics, grouping, prepare_ms, binary, replayed_duplicates: total, payload_bytes: writers * bodies.reduce((sum, body) => sum + body.length, 0) };
     } finally {
         aborted.abort();
         try {
