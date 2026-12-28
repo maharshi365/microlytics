@@ -140,7 +140,7 @@ priv fn part_offset(block: [u8], i: u64) -> u64 {
     if i == 0 { WIDTH * 4 } else { std.bytes.load_u32_le(block, (i - 1) * 4).to_u64() }
 }
 
-priv fn part_at(block: [u8], i: u64) -> [u8] from { block } fails { Error } {
+pub fn part_at(block: [u8], i: u64) -> [u8] from { block } fails { Error } {
     if block.len() < WIDTH * 4 || block.len() > MAX_LOCAL_BLOCK || i >= WIDTH { fail .Corrupt }
     let start = part_offset(block, i)
     let end = std.bytes.load_u32_le(block, i * 4).to_u64()
