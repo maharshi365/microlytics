@@ -19,6 +19,7 @@ const env = {
     PATH: Bun.env.PATH,
     MICROLYTICS_TOKEN: randomUUID(),
     MICROLYTICS_WRITE_TOKEN: randomUUID(),
+    MICROLYTICS_BINARY_WRITES: Bun.env.MICROLYTICS_BINARY_WRITES ?? "0",
     MICROLYTICS_COMPACT_MS: "0",
 };
 const aborted = new AbortController();

@@ -11,6 +11,7 @@ const env = {
     MICROLYTICS_TOKEN: admin,
     MICROLYTICS_WRITE_TOKEN: writer,
     MICROLYTICS_BULK: "1",
+    MICROLYTICS_BINARY_WRITES: process.env.MICROLYTICS_BINARY_WRITES ?? "0",
     MICROLYTICS_COMPACT_MS: "0",
 };
 const aborted = new AbortController();

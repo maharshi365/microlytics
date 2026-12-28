@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import assert from "node:assert/strict";
 import { randomInt, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
+import { encodeNative } from "../client/native";
 
 const lab = {
     MICROLYTICS_RUSTFS_LAB: "1",
@@ -37,11 +38,11 @@ async function stop(instance: Instance, crash = false) {
 async function request(instance: Instance, path: string, data?: object, minimum?: number) {
     aborted.signal.throwIfAborted();
     const response = await fetch(`http://127.0.0.1:${instance.port}/v1/${path}`, {
-        method: data ? "POST" : "GET", redirect: "error", body: JSON.stringify(data),
+        method: data ? "POST" : "GET", redirect: "error", body: data instanceof Uint8Array ? data : JSON.stringify(data),
         signal: AbortSignal.any([aborted.signal, AbortSignal.timeout(10000)]),
         headers: {
-            Authorization: `Bearer ${path === "events" ? writeToken : instance.token}`,
-            "Content-Type": "application/json",
+            Authorization: `Bearer ${path === "events" || path === "events/native" ? writeToken : instance.token}`,
+            "Content-Type": data instanceof Uint8Array ? "application/octet-stream" : "application/json",
             ...(minimum === undefined ? {} : { "X-Microlytics-Min-Sequence": String(minimum) }),
         },
     });
@@ -62,7 +63,8 @@ async function serve(instance: Instance, dir: string) {
             MICROLYTICS_ROLE: instance.role,
             MICROLYTICS_TOKEN: instance.token,
             MICROLYTICS_PARTS: "1",
-            ...(instance === writer ? { MICROLYTICS_WRITE_TOKEN: writeToken, MICROLYTICS_CHECKPOINT_MS: "1000" } : {}),
+            ...(instance === writer ? { MICROLYTICS_WRITE_TOKEN: writeToken, MICROLYTICS_CHECKPOINT_MS: "1000",
+                MICROLYTICS_BULK: "1", MICROLYTICS_DENSE: "1", MICROLYTICS_BINARY_WRITES: "1" } : {}),
         },
         stdin: "ignore", stdout: 2, stderr: "inherit",
     });
@@ -81,7 +83,7 @@ async function serve(instance: Instance, dir: string) {
 
 const epoch = 1750000000000;
 const minute = 60000;
-const batchSize = 32;
+const batchSize = (batch: number) => batch % 64 >= 62 || batch % 64 < 2 ? 500 : 32;
 const names = ["view", "checkout", "view", "purchase", "cart"];
 
 async function publish(db: Database, volume: string, from: number, sequence: number) {
@@ -90,18 +92,22 @@ async function publish(db: Database, volume: string, from: number, sequence: num
     const insert = db.prepare("INSERT INTO events VALUES (?, ?, ?, ?, ?)");
     for (let batch = from; batch < sequence; batch++) {
         const events = [];
-        for (let i = 0; i < batchSize; i++) {
-            const id = batch * batchSize + i + 1;
+        const native = batchSize(batch) === 500;
+        for (let i = 0; i < batchSize(batch); i++) {
+            const id = batch * 500 + i + 1;
             // Actor 1 spans all parts; the other actors occupy disjoint time ranges.
             const actor = i % 8 === 0 ? 1 : 2 + Math.floor(batch / 64) * 16 + (batch + i) % 16;
             const session = batch * 100 + actor;
-            const occurred_ms = epoch + batch * minute + i * 1000;
-            const name = names[(batch + i) % names.length];
+            const occurred_ms = epoch + batch * minute + i * (native ? 100 : 1000);
+            const name = native ? "purchase" : names[(batch + i) % names.length];
             events.push({ id, actor, session, occurred_ms, name });
             insert.run(id, actor, session, occurred_ms, name);
         }
-        const { body } = await request(writer, "events", { events });
-        assert.equal(body.accepted, batchSize);
+        const body = native ? (await request(writer, "events/native", encodeNative({
+            ids: events.map(e => e.id), sessions: events.map(e => e.session), actors: events.map(e => e.actor),
+            occurred_ms: events.map(e => e.occurred_ms), name: "purchase",
+        }))).body.receipts[0] : (await request(writer, "events", { events })).body;
+        assert.equal(body.accepted, batchSize(batch));
         assert.equal(body.sequence, batch + 1);
     }
     const deadline = performance.now() + 30000;
@@ -160,7 +166,7 @@ async function verify(db: Database, checkpoint: { sequence: number; generation: 
 
     // This is also the last cached SQL from the previous generation.
     const full = await compare(group(), "miss", true);
-    const rows = sequence * batchSize;
+    const rows = Array.from({ length: sequence }, (_, i) => batchSize(i)).reduce((a, b) => a + b, 0);
     assert(full.scanned <= rows);
     assert(full.bytes_supplied > 0);
     const purchases = (start: number, end: number) =>
