@@ -1,0 +1,34 @@
+namespace microlytics.custom
+
+test "sparse equality preserves physical order across cached batches and gaps" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("sparse-runs")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("events", microlytics.core.TableSpec.new()
+            .column("topic", .Text).column("id", .UInt64).index("topic", .Sparse))?
+        let expected: Vec<u64> = []
+        for batch in 0..2 {
+            let topics: Vec<str> = []
+            let ids: Vec<u64> = []
+            for i in 0..128 {
+                let id = batch * 128 + i
+                ids.push(id)
+                if batch == 1 || i < 31 || i >= 70 {
+                    topics.push("z")
+                    expected.push(id)
+                } else { topics.push("a") }
+            }
+            db.append("events", microlytics.core.RecordBatch { columns: [
+                .Text(move topics), .Unsigned(move ids)
+            ] })?
+        }
+        let q = microlytics.core.Query.new("events").filter("topic", .Equal, .Text("z")).select(["id"])
+        let cold = db.query(q)?
+        assert cold.batch.columns[0] == microlytics.core.Column.Unsigned(move expected)
+        assert db.stats().index_builds == 2
+        assert db.query(q)?.batch.columns == cold.batch.columns
+        assert db.stats().index_hits == 2
+        let miss = microlytics.core.Query.new("events").filter("topic", .Equal, .Text("m")).select(["id"])
+        assert db.query(miss)?.batch.columns[0].len() == 0
+    }
+}

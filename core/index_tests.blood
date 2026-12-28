@@ -40,3 +40,35 @@ test "column indexes reject mismatched scalars even when empty" {
         assert try { index.lookup(.Unsigned(0))?; false } catch { Error.Invalid => true, _ => ? }
     }
 }
+
+priv fn sparse_runs(column: Column, first: Scalar, second: Scalar) fails { Error } {
+    let ids: Vec<u64> = []
+    for i in 0..195 { ids.push(if i >= 63 && i < 130 { 1 } else { 0 }) }
+    let expanded = column.take(ids)?
+    let index = ColumnIndex.build(.Sparse, expanded)
+    assert index.pairs.len() == 3
+    assert index.lookup(first)?.rows() == expanded.select_equal(first)?.rows()
+    assert index.lookup(second)?.rows() == expanded.select_equal(second)?.rows()
+}
+
+test "sparse runs retain typed equality across disjoint spans and bitmap words" {
+    sparse_runs(.Unsigned([std.u64.MAX, 0]), .Unsigned(std.u64.MAX), .Unsigned(0))?
+    sparse_runs(.Signed([-1, 1]), .Signed(-1), .Signed(1))?
+    sparse_runs(.Timestamp([9, 1]), .Timestamp(9), .Timestamp(1))?
+    sparse_runs(.Boolean([true, false]), .Boolean(true), .Boolean(false))?
+    sparse_runs(.Text(["α", ""]), .Text("α"), .Text(""))?
+    sparse_runs(.Binary([[0, 255], [0]]), .Binary([0, 255]), .Binary([0]))?
+    sparse_runs(.Date(["2024-02-29", "2024-03-01"]), .Date("2024-02-29"), .Date("2024-03-01"))?
+    sparse_runs(.DateTime(["2024-03-01 00:00:00", "2024-02-29 23:59:59"]),
+        .DateTime("2024-03-01 00:00:00"), .DateTime("2024-02-29 23:59:59"))?
+}
+
+test "sparse indexes discard run metadata when sampled repeats hide scattered values" {
+    let xs: Vec<u64> = []
+    for i in 0..256 { xs.push(if i % 16 == 1 { i - 1 } else { i }) }
+    let index = ColumnIndex.build(.Sparse, .Unsigned(move xs))
+    assert index.boundaries.is_empty()
+    assert index.lookup(.Unsigned(16))?.rows() == [16, 17]
+    assert index.lookup(.Unsigned(17))?.len() == 0
+    assert index.lookup(.Unsigned(255))?.rows() == [255]
+}

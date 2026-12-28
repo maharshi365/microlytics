@@ -1,0 +1,38 @@
+namespace microlytics.lab.sparse_run_bench
+
+priv fn measure(label: str, column: microlytics.core.Column)
+    needs { std.sys.Stdio } fails { microlytics.core.Error, std.sys.IoError } {
+    let key = column.scalar(column.len() / 2)?
+    let expected = column.select_equal(key)?.rows()
+    let builds: Vec<u64> = []
+    let probes: Vec<u64> = []
+    for trial in 0..15 {
+        let start = std.perf.now_ns()
+        let index = microlytics.core.ColumnIndex.build(.Sparse, column)
+        builds.push(std.perf.now_ns() - start)
+        if index.lookup(key)?.rows() != expected { fail microlytics.core.Error.Invalid }
+        let total: u64 = 0
+        let warm = std.perf.now_ns()
+        for i in 0..2000 { total += index.lookup(key)?.len() }
+        probes.push((std.perf.now_ns() - warm) / 2000)
+        if total != expected.len() * 2000 { fail microlytics.core.Error.Invalid }
+    }
+    builds.sort()
+    probes.sort()
+    std.sys.Stdio.write_out("$label rows=${column.len()} hits=${expected.len()} build_ns=${builds[7]} lookup_ns=${probes[7]}\n")?
+}
+
+// git -C knowledge-base ls-files library | blood run --release microlytics.lab.sparse_run_bench.main
+pub fn main() needs { std.sys.Host } fails { microlytics.core.Error, std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(4194304)?.to_str()?
+    let topics: Vec<str> = []
+    let paths: Vec<str> = []
+    for line in input.lines() {
+        let parts = line.split("/")
+        if parts.len() < 3 { continue }
+        topics.push(parts[1].clone())
+        paths.push(line.clone())
+    }
+    measure("topic", .Text(move topics))?
+    measure("path", .Text(move paths))?
+}

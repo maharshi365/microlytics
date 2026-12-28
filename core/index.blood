@@ -33,6 +33,8 @@ pub struct ColumnIndex {
     priv postings: Map<Scalar, Vec<u64>>
     priv bitmaps: Map<Scalar, Selection>
     priv pairs: Vec<IndexPair>
+    // When populated, pair.row is a run ordinal. The final boundary is the row count.
+    priv boundaries: Vec<u64> = []
 }
 
 pub fn ColumnIndex.kind(index: ColumnIndex) -> IndexKind { index.strategy }
@@ -97,20 +99,53 @@ pub fn Column.select_equal(column: Column, value: Scalar) -> Selection fails { E
     fail .Invalid
 }
 
-priv fn index_build<T>(kind: IndexKind, column_type: DataType, xs: Vec<T>, scalar: T -> Scalar) -> ColumnIndex {
+priv fn sparse_boundaries<T: Eq>(xs: Vec<T>) -> Vec<u64> {
+    // Reject scattered keys cheaply. Confirm the density before retaining any runs.
+    if xs.len() < 32 { return [] }
+    let repeats: u64 = 0
+    for i in 0..16 {
+        let row = i * (xs.len() / 16)
+        if xs[row] == xs[row + 1] { repeats += 1 }
+    }
+    if repeats < 8 { return [] }
+    let starts: Vec<u64> = [0]
+    for row in 1..xs.len() {
+        if xs[row] != xs[row - 1] {
+            if starts.len() >= xs.len() / 2 { return [] }
+            starts.push(row)
+        }
+    }
+    starts.push(xs.len())
+    move starts
+}
+
+priv fn index_build<T: Eq>(kind: IndexKind, column_type: DataType, xs: Vec<T>, scalar: T -> Scalar) -> ColumnIndex {
     let index = ColumnIndex {
         strategy: kind, column_type
         heads: Map.new(), previous: [], postings: Map.new(), bitmaps: Map.new(), pairs: []
     }
+    if kind == .Sparse {
+        index.boundaries = sparse_boundaries(xs)
+        let dense = index.boundaries.is_empty()
+        let count = if dense { xs.len() } else { index.boundaries.len() - 1 }
+        index.pairs = Vec.with_capacity<IndexPair>(count)
+        for row in 0..count {
+            let pos = if dense { row } else { index.boundaries[row] }
+            index.pairs.push(IndexPair { key: scalar(xs[pos]), row })
+        }
+        index.pairs.sort_by { a, b =>
+            let order = a.key.cmp(b.key)
+            if order == .Equal { a.row.cmp(b.row) } else { order }
+        }
+        return move index
+    }
     let postings: Map<Scalar, Vec<u64>> = Map.new()
     for row in 0..xs.len() {
         let key = scalar(xs[row])
-        match kind {
-            .Hash => {
-                index.previous.push(index.heads.replace(move key, row) ?? std.u64.MAX)
-            }
-            .Inverted | .Bitmap => postings.push_entry(move key, row)
-            .Sparse => index.pairs.push(IndexPair { key: move key, row })
+        if kind == .Hash {
+            index.previous.push(index.heads.replace(move key, row) ?? std.u64.MAX)
+        } else {
+            postings.push_entry(move key, row)
         }
     }
     if kind == .Inverted {
@@ -120,11 +155,6 @@ priv fn index_build<T>(kind: IndexKind, column_type: DataType, xs: Vec<T>, scala
         let lists = postings.values_view()
         for i in 0..keys.len() {
             index.bitmaps.insert(keys[i].clone(), Selection.from_rows(lists[i]))
-        }
-    } else if kind == .Sparse {
-        index.pairs.sort_by { a, b =>
-            let order = a.key.cmp(b.key)
-            if order == .Equal { a.row.cmp(b.row) } else { order }
         }
     }
     index
@@ -182,8 +212,18 @@ pub fn ColumnIndex.lookup(index: ColumnIndex, value: Scalar) -> Selection fails 
                 let mid = lo + (hi - lo) / 2
                 if index.pairs[mid].key < value { lo = mid + 1 } else { hi = mid }
             }
+            if lo == index.pairs.len() || index.pairs[lo].key != value { return Selection.range(0, 0) }
+            if lo + 1 == index.pairs.len() || index.pairs[lo + 1].key != value {
+                let id = index.pairs[lo].row
+                if index.boundaries.is_empty() { return Selection.range(id, id + 1) }
+                return Selection.range(index.boundaries[id], index.boundaries[id + 1])
+            }
             while lo < index.pairs.len() && index.pairs[lo].key == value {
-                rows.push(index.pairs[lo].row)
+                let id = index.pairs[lo].row
+                if index.boundaries.is_empty() { rows.push(id) }
+                else {
+                    for row in index.boundaries[id]..index.boundaries[id + 1] { rows.push(row) }
+                }
                 lo += 1
             }
         }
