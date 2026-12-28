@@ -29,12 +29,36 @@ priv fn append_group_key(column: Column, mut keys: Vec<std.bytes.Bytes>) {
     }
 }
 
+priv fn typed_groups<T: std.Eq + std.Hash + std.Clone>(xs: Vec<T>) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = []
+    let ids: Map<T, u64> = Map.new()
+    for i in 0..xs.len() {
+        if ids.lookup(xs[i]) is .Some(id) {
+            groups[id].push(i)
+        } else {
+            ids.insert(xs[i].clone(), groups.len())
+            groups.push([i])
+        }
+    }
+    move groups
+}
+
 priv fn aggregate_groups(data: DataSet, keys: [str]) -> Vec<Vec<u64>> fails { Error } {
     let count = data.batch.validate(data.schema)?
     if keys.len() == 0 {
         let rows: Vec<u64> = Vec.with_capacity(count)
         for i in 0..count { rows.push(i) }
         return [move rows]
+    }
+    if keys.len() == 1 {
+        let pos = data.schema.position(keys[0])?
+        return match data.batch.columns[pos] {
+            .Unsigned(xs) | .Timestamp(xs) => typed_groups(xs)
+            .Signed(xs) => typed_groups(xs)
+            .Boolean(xs) => typed_groups(xs)
+            .Text(xs) | .Date(xs) | .DateTime(xs) => typed_groups(xs)
+            .Binary(xs) => typed_groups(xs)
+        }
     }
     let encoded: Vec<std.bytes.Bytes> = Vec.with_capacity(count)
     for i in 0..count { encoded.push(std.bytes.Bytes.new()) }

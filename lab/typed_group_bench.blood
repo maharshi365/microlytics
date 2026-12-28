@@ -1,0 +1,49 @@
+namespace microlytics.lab.typed_group_bench
+
+priv fn measure(data: microlytics.core.DataSet, groups: u64, label: str) needs { std.sys.Stdio } fails { microlytics.core.Error, std.sys.IoError } {
+    let keys = ["key"]
+    let measures = [microlytics.core.Measure { column: "*", op: .Count, name: "rows" }]
+    let expected: Vec<u64> = Vec.filled(groups, data.batch.columns[0].len() / groups)
+    let first: Vec<u64> = []
+    for i in 0..groups { first.push(i) }
+    let output = data.batch.columns[0].take(first)?
+    for iteration in 0..10 {
+        let allocations = std.perf.heap_allocs()
+        let start = std.perf.now_ns()
+        let counts: Vec<u64> = data.map_groups(keys) { rows => rows.len() }?
+        let elapsed = std.perf.now_ns() - start
+        let used = std.perf.heap_allocs() - allocations
+        if counts != expected { fail microlytics.core.Error.Invalid }
+        std.sys.Stdio.write_out("$label $groups map_groups $iteration $elapsed $used\n")?
+    }
+    for iteration in 0..10 {
+        let allocations = std.perf.heap_allocs()
+        let start = std.perf.now_ns()
+        let result = data.aggregate(keys, measures)?
+        let elapsed = std.perf.now_ns() - start
+        let used = std.perf.heap_allocs() - allocations
+        if result.batch.columns != [output.clone(), .Unsigned(expected.clone())] { fail microlytics.core.Error.Invalid }
+        std.sys.Stdio.write_out("$label $groups aggregate $iteration $elapsed $used\n")?
+    }
+}
+
+pub fn main() needs { std.sys.Host } fails { microlytics.core.Error, std.sys.IoError } {
+    let cardinalities: Vec<u64> = [16, 16384]
+    for groups in cardinalities {
+        let numbers: Vec<u64> = []
+        let names: Vec<str> = []
+        for i in 0..32768 {
+            let key = i % groups
+            numbers.push(key)
+            names.push("customer-account-number-$key")
+        }
+        let data = microlytics.core.DataSet {
+            schema: microlytics.core.Schema { fields: [microlytics.core.Field { name: "key", kind: .UInt64 }] }
+            batch: microlytics.core.RecordBatch { columns: [.Unsigned(move numbers)] }
+        }
+        measure(data, groups, "uint64")?
+        data.schema.fields[0].kind = .Text
+        data.batch.columns = [.Text(move names)]
+        measure(data, groups, "text")?
+    }
+}

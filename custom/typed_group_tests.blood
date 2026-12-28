@@ -1,0 +1,49 @@
+namespace microlytics.custom
+
+priv fn keyed(move column: microlytics.core.Column) -> microlytics.core.DataSet {
+    microlytics.core.DataSet {
+        schema: microlytics.core.Schema { fields: [microlytics.core.Field { name: "key", kind: column.kind() }] }
+        batch: microlytics.core.RecordBatch { columns: [move column] }
+    }
+}
+
+test "single keys preserve typed values, first appearance and original row order" {
+    let columns: Vec<microlytics.core.Column> = [
+        .Unsigned([std.u64.MAX, 0, std.u64.MAX, 0, 0]),
+        .Signed([std.i64.MAX, std.i64.MIN, std.i64.MAX, std.i64.MIN, std.i64.MIN]),
+        .Timestamp([std.u64.MAX, 1, std.u64.MAX, 1, 1]),
+        .Boolean([true, false, true, false, false]),
+        .Text(["a", "A", "a", "A", "A"]),
+        .Binary([[0, 255], [], [0, 255], [], []]),
+        .Date(["2024-02-29", "2000-01-01", "2024-02-29", "2000-01-01", "2000-01-01"]),
+        .DateTime(["2024-01-01 00:00:01", "2024-01-01 00:00:00", "2024-01-01 00:00:01",
+            "2024-01-01 00:00:00", "2024-01-01 00:00:00"])
+    ]
+    for column in columns {
+        let data = keyed(column.clone())
+        let rows: Vec<Vec<u64>> = data.map_groups(["KEY"]) { group => group.to_vec() }?
+        assert rows == [[0, 2], [1, 3, 4]]
+        let counts = data.aggregate(["KEY"], [microlytics.core.Measure { column: "*", op: .Count, name: "n" }])?
+        assert counts.batch.columns == [column.take([0, 1])?, .Unsigned([2, 3])]
+    }
+}
+
+test "empty keyed batches still resolve keys and global reductions see one empty group" {
+    let data = keyed(.Unsigned([]))
+    let groups: Vec<u64> = data.map_groups(["key"]) { rows => rows.len() }?
+    assert groups.is_empty()
+    let global: Vec<u64> = data.map_groups([]) { rows => rows.len() }?
+    assert global == [0]
+    assert try { data.aggregate(["missing"], [])?; false } catch { microlytics.core.Error.Missing => true, _ => ? }
+    let bad = keyed(.Date(["2023-02-29"]))
+    assert try { bad.map_groups(["key"]) { rows => rows.len() }?; false }
+        catch { microlytics.core.Error.Invalid => true, _ => ? }
+}
+
+test "composite text keys retain field boundaries" {
+    let data = keyed(.Text(["ab", "a", "ab"]))
+    data.schema.fields.push(microlytics.core.Field { name: "suffix", kind: .Text })
+    data.batch.columns.push(.Text(["c", "bc", "c"]))
+    let groups: Vec<Vec<u64>> = data.map_groups(["key", "suffix"]) { rows => rows.to_vec() }?
+    assert groups == [[0, 2], [1]]
+}
