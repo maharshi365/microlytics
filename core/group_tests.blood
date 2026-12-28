@@ -1,0 +1,117 @@
+namespace microlytics.core
+
+priv fn assert_group_rows(db: kv.KvDb, s: Scope, expected: [kv.Entry])
+    needs { std.sys.Fs, std.r#test.Asserts } fails { kv.Error } {
+    let rows = db.scan_prefix(prefix(s))?
+    assert rows.len() == expected.len()
+    for i in 0..rows.len() {
+        assert rows[i].key == expected[i].key && rows[i].value == expected[i].value
+    }
+}
+
+test "group matches separate ingests byte for byte and replays after reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("group")?
+        defer std.r#test.TempDir.close(move dir)?
+        let reference = kv.KvDb.open(std.path.join(dir.path(), "reference"))?
+        defer kv.KvDb.close(move reference)?
+        let path = std.path.join(dir.path(), "grouped")
+        let s = Scope { project: 4, environment: 2 }
+        let initial = Batch { events: [event(1, 20)] }
+        let other = Event { id: 3, actor: 8, session: 10, occurred_ms: 10, name: "open" }
+        let batches = [
+            Batch { events: [event(1, 20), event(2, 30), event(2, 30)] },
+            Batch { events: [event(2, 30), event(1, 20)] },
+            Batch { events: [move other, event(4, 5), event(2, 30)] },
+            Batch { events: [event(5, 30)] }
+        ]
+        let times: Vec<u64> = [100, 90, 80, 70]
+        ingest(mut reference, s, initial, 50)?
+        append_chunk(mut reference, s, 9, 0, "recording")?
+        let expected: Vec<Receipt> = []
+        for i in 0..batches.len() {
+            expected.push(ingest(mut reference, s, batches[i], times[i])?)
+        }
+        let rows = reference.scan_prefix(prefix(s))?
+        {
+            let db = kv.KvDb.open(path)?
+            defer kv.KvDb.close(move db)?
+            ingest(mut db, s, initial, 50)?
+            append_chunk(mut db, s, 9, 0, "recording")?
+            let got = ingest_group(mut db, s, batches, times)?
+            assert std.json.encode(got) == std.json.encode(expected)
+            assert got[0].sequence == 2 && got[0].duplicates == 2
+            assert got[1].sequence == 2 && got[1].accepted == 0
+            assert got[2].sequence == 3 && got[2].accepted == 2 && got[3].sequence == 4
+            assert_group_rows(db, s, rows)?
+        }
+        let reopened = kv.KvDb.open(path)?
+        defer kv.KvDb.close(move reopened)?
+        let retry = ingest_group(mut reopened, s, batches, [201, 202, 203, 204])?
+        assert retry.len() == batches.len()
+        for i in 0..retry.len() {
+            assert retry[i].sequence == 4 && retry[i].accepted == 0
+            assert retry[i].received_ms == 201 + i && retry[i].duplicates == batches[i].events.len()
+        }
+        assert_group_rows(reopened, s, rows)?
+        let page = timeline(mut reopened, s, Page { session: 9 })?
+        assert page.session.events == 4 && page.session.chunks == 1
+        assert page.session.first_ms == 5 && page.session.last_ms == 30
+        assert page.events[0].microlytics.received_ms == 80 && page.events[2].microlytics.received_ms == 100
+    }
+}
+
+test "late group conflicts leave all indexes unchanged and allow independent retry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rollback")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 2, environment: 1 }
+        ingest(mut db, s, Batch { events: [event(1, 10)] }, 50)?
+        let rows = db.scan_prefix(prefix(s))?
+        let first = Batch { events: [Event { id: 2, actor: 8, session: 10, occurred_ms: 20, name: "view" }] }
+        let conflicts = [
+            Event { id: 2, actor: 8, session: 10, occurred_ms: 21, name: "view" },
+            Event { id: 4, actor: 9, session: 10, occurred_ms: 20, name: "view" },
+            event(1, 11)
+        ]
+        for bad in conflicts {
+            let pair = [first.clone(), Batch { events: [event(3, 30), bad.clone()] }]
+            assert try { ingest_group(mut db, s, pair, [60, 70])?; false } catch { Error.Conflict => true, _ => ? }
+            assert_group_rows(db, s, rows)?
+        }
+        let retry = ingest(mut db, s, first, 80)?
+        assert retry.sequence == 2 && retry.accepted == 1
+        assert timeline(mut db, s, Page { session: 10 })?.events[0].microlytics.received_ms == 80
+    }
+}
+
+test "group validates shape and accepts twenty full batches" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("group_limits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 0 }
+        let batches: Vec<Batch> = []
+        let times: Vec<u64> = []
+        assert try { ingest_group(mut db, s, batches, times)?; false } catch { Error.Invalid => true, _ => ? }
+        for i in 0..20 {
+            let events: Vec<Event> = []
+            for j in 0..500 { events.push(event(500 * i + j + 1, j)) }
+            batches.push(Batch { events: move events })
+            times.push(i)
+        }
+        assert try { ingest_group(mut db, s, batches, [1])?; false } catch { Error.Invalid => true, _ => ? }
+        batches.push(Batch { events: [event(10001, 0)] })
+        times.push(20)
+        assert try { ingest_group(mut db, s, batches, times)?; false } catch { Error.Limit => true, _ => ? }
+        let oversized = Batch { events: Vec.filled(501, event(1, 0)) }
+        assert try { ingest_group(mut db, s, [move oversized], [1])?; false } catch { Error.Limit => true, _ => ? }
+        assert db.scan_prefix(prefix(s))?.is_empty()
+        let got = ingest_group(mut db, s, batches[0..20], times[0..20])?
+        assert got.len() == 20 && got[19].sequence == 20
+        assert session(mut db, s, 9)?.events == 10000
+    }
+}

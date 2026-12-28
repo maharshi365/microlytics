@@ -99,17 +99,56 @@ priv fn pack(events: [Event], indexes: [u64]) -> std.bytes.Bytes {
     out
 }
 
-pub fn ingest(mut db: kv.KvDb, s: Scope, batch: Batch, now_ms: u64) -> Receipt
-    needs { std.sys.Fs } fails { kv.Error, Error } {
+@derive(Copy)
+priv struct EventPosition { batch: u64, index: u64 }
+
+priv struct Ingestion {
+    sequence: u64
+    writes: kv.WriteBatch = kv.WriteBatch.new()
+    pending: Map<u64, Session> = Map.new()
+    seen: Map<u64, EventPosition> = Map.new()
+}
+
+priv fn validate_batch(s: Scope, batch: Batch) fails { Error } {
     if batch.events.is_empty() || s.project == 0 { fail .Invalid }
     if batch.events.len() > 500 { fail .Limit }
+}
+
+pub fn ingest(mut db: kv.KvDb, s: Scope, batch: Batch, now_ms: u64) -> Receipt
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    validate_batch(s, batch)?
     let root = prefix(s)
-    let sequence_key = "${root}sequence"
-    let current = counter(mut db, sequence_key)?
-    if current == std.u64.MAX { fail .Limit }
-    let writes = kv.WriteBatch.new()
-    let pending = Map.new<u64, Session>()
-    let seen = Map.new<u64, u64>()
+    let tx = Ingestion { sequence: counter(mut db, "${root}sequence")? }
+    let receipt = stage_batch(mut db, mut tx, root, [], batch, now_ms)?
+    if receipt.accepted > 0 {
+        finish_ingestion(mut tx, root)
+        db.write_batch(tx.writes)?
+    }
+    receipt
+}
+
+pub fn ingest_group(mut db: kv.KvDb, s: Scope, batches: [Batch], times: [u64]) -> Vec<Receipt>
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    if batches.is_empty() || batches.len() != times.len() { fail .Invalid }
+    if batches.len() > 20 { fail .Limit }
+    for batch in batches { validate_batch(s, batch)? }
+    let root = prefix(s)
+    let current = counter(mut db, "${root}sequence")?
+    let tx = Ingestion { sequence: current }
+    let receipts = Vec.with_capacity<Receipt>(batches.len())
+    for i in 0..batches.len() {
+        receipts.push(stage_batch(mut db, mut tx, root, batches[0..i], batches[i], times[i])?)
+    }
+    if tx.sequence != current {
+        finish_ingestion(mut tx, root)
+        db.write_batch_with(tx.writes, .Stable)?
+    }
+    receipts
+}
+
+priv fn stage_batch(mut db: kv.KvDb, mut tx: Ingestion, root: str, prior_batches: [Batch],
+    batch: Batch, now_ms: u64) -> Receipt needs { std.sys.Fs } fails { kv.Error, Error } {
+    if tx.sequence == std.u64.MAX { fail .Limit }
     let indexes = Vec.with_capacity<u64>(batch.events.len())
     let link = std.bytes.Bytes.with_capacity(root.len() + 3 + 20 + 16)
     let value = std.bytes.Bytes.with_capacity(16)
@@ -118,19 +157,27 @@ pub fn ingest(mut db: kv.KvDb, s: Scope, batch: Batch, now_ms: u64) -> Receipt
         if e.id == 0 || e.actor == 0 || e.session == 0 || e.name.is_empty() ||
             e.name.len() > 128 || e.occurred_ms == std.u64.MAX { fail .Invalid }
         if !(e.properties is .Null) && !(e.properties is .Object { .. }) { fail .Invalid }
-        if seen.lookup(e.id) is .Some(j) {
-            if batch.events[j] != e { fail .Conflict }
-            continue
+        let seen = tx.seen.lookup(e.id)
+        if seen is .Some(pos) {
+            if pos.batch == prior_batches.len() {
+                if batch.events[pos.index] != e { fail .Conflict }
+                continue
+            }
         }
-        seen.insert(e.id, i)
-        let key = "${root}e/${e.id}"
+        tx.seen.insert(e.id, EventPosition { batch: prior_batches.len(), index: i })
         let payload = std.json.encode(e)
         if payload.len() > 16384 { fail .Limit }
+        if seen is .Some(pos) {
+            // A separate ingest would compare against the encoded ID index.
+            if std.json.encode(prior_batches[pos.batch].events[pos.index]) != payload { fail .Conflict }
+            continue
+        }
+        let key = "${root}e/${e.id}"
         if db.get(key)? is .Some(old) {
             if std.bytes.cmp(old, payload) != .Equal { fail .Conflict }
             continue
         }
-        let prior = pending.lookup(e.session)
+        let prior = tx.pending.lookup(e.session)
         if prior.is_none() { prior = read_session(mut db, "${root}s/${e.session}")? }
         let state = prior.unwrap_or(Session { actor: e.actor, session: e.session,
             first_ms: e.occurred_ms, last_ms: e.occurred_ms })
@@ -138,8 +185,8 @@ pub fn ingest(mut db: kv.KvDb, s: Scope, batch: Batch, now_ms: u64) -> Receipt
         state.events += 1
         state.first_ms = std.num.min(state.first_ms, e.occurred_ms)
         state.last_ms = std.num.max(state.last_ms, e.occurred_ms)
-        pending.insert(e.session, state)
-        writes.put(key, payload)
+        tx.pending.insert(e.session, state)
+        tx.writes.put(key, payload)
         link.clear()
         link.push_str(root)
         link.push_str("t/")
@@ -150,22 +197,23 @@ pub fn ingest(mut db: kv.KvDb, s: Scope, batch: Batch, now_ms: u64) -> Receipt
         value.clear()
         value.push_u64_le(e.id)
         value.push_u64_le(now_ms)
-        writes.put(link.view_of(), value.view_of())
+        tx.writes.put(link.view_of(), value.view_of())
         indexes.push(i)
     }
-    let sequence = current
     if !indexes.is_empty() {
-        sequence += 1
-        for id in pending.keys_view() {
-            if pending.lookup(id) is .Some(state) {
-                writes.put("${root}s/$id", std.json.encode(state))
-            }
-        }
-        value.clear()
-        value.push_u64_le(sequence)
-        writes.put(sequence_key, value.view_of())
-        writes.put("${root}p/$sequence", pack(batch.events, indexes).view_of())
-        db.write_batch(writes)?
+        tx.sequence += 1
+        tx.writes.put("${root}p/${tx.sequence}", pack(batch.events, indexes).view_of())
     }
-    Receipt { sequence, received_ms: now_ms, accepted: indexes.len(), duplicates: batch.events.len() - indexes.len() }
+    Receipt { sequence: tx.sequence, received_ms: now_ms, accepted: indexes.len(), duplicates: batch.events.len() - indexes.len() }
+}
+
+priv fn finish_ingestion(mut tx: Ingestion, root: str) {
+    for id in tx.pending.keys_view() {
+        if tx.pending.lookup(id) is .Some(state) {
+            tx.writes.put("${root}s/$id", std.json.encode(state))
+        }
+    }
+    let value = std.bytes.Bytes.with_capacity(8)
+    value.push_u64_le(tx.sequence)
+    tx.writes.put("${root}sequence", value.view_of())
 }
