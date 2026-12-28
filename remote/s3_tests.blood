@@ -11,6 +11,19 @@ priv fn rejected_config(move env: std.sys.EnvMap) needs { std.r#test.Asserts } f
     }
 }
 
+test "S3 parts require explicit opt-in and reject invalid flags" {
+    for value in ["unset", "0", "1"] {
+        let env = s3_env()?
+        if value != "unset" { env = env.set("MICROLYTICS_PARTS", value)? }
+        provide { std.sys.Env.Fixed(move env) } {
+            assert bucket_config()?.parts == (value == "1")
+        }
+    }
+    for value in ["", "true", "01", "2", "1 "] {
+        rejected_config(s3_env()?.set("MICROLYTICS_PARTS", value)?)?
+    }
+}
+
 test "S3 signs the requested host and path and keeps the base catalog host" {
     for style in ["virtual", "path", "default"] {
         let env = s3_env()?

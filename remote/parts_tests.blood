@@ -1,0 +1,82 @@
+namespace microlytics.remote
+
+test "parts reject invalid keys, lengths, holes and overlapping batches" {
+    let root = "v1/1/0/"
+    for key in ["p/0", "p/01", "p/2", "p/", "p/18446744073709551616", "p/1x", "c/1", "c/65"] {
+        let page = std.bytes.Bytes.new()
+        checkpoint_row(mut page, "$root$key", "x")
+        assert try { let _ = locate_batches(root, 1, [std.bytes.Bytes.into_vec(move page)])?; false }
+            catch { Remote.Damaged => true, _ => ? }
+    }
+    let page = std.bytes.Bytes.new()
+    checkpoint_row(mut page, "${root}p/1", "x")
+    checkpoint_row(mut page, "${root}c/64", "x")
+    let data = std.bytes.Bytes.into_vec(move page)
+    assert (try locate_batches(root, 64, [data.clone()])).is_err()
+    let foreign = std.bytes.Bytes.new()
+    checkpoint_row(mut foreign, "v1/2/0/p/1", "x")
+    assert (try locate_batches(root, 1, [std.bytes.Bytes.into_vec(move foreign)])).is_err()
+    assert (try locate_batches(root, 1, [])).is_err()
+    assert (try locate_batches(root, 1, [[0, 1]])).is_err()
+    let truncated = std.bytes.Bytes.new()
+    checkpoint_row(mut truncated, "${root}p/1", "x")
+    truncated.put_u32_le(4, std.u32.MAX)
+    assert (try locate_batches(root, 1, [std.bytes.Bytes.into_vec(move truncated)])).is_err()
+    assert try { let _ = locate_batches(root, std.u64.MAX, [])?; false }
+        catch { Remote.TooLarge => true, _ => ? }
+}
+
+test "actor projection uses sorted little endian pairs only for a strict saving" {
+    let ids: Vec<u64> = [9, 2, 9, 2, 9]
+    assert actor_counts(mut ids, 32).is_empty()
+    let pairs = actor_counts(mut ids, 33)
+    assert pairs.len() == 32
+    assert std.bytes.load_u64_le(pairs, 0) == 2 && std.bytes.load_u64_le(pairs, 8) == 2
+    assert std.bytes.load_u64_le(pairs, 16) == 9 && std.bytes.load_u64_le(pairs, 24) == 3
+}
+
+test "parts preserve logical order, immutable digests and a partial tail across compaction" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("publish-parts")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = microlytics.core.Scope { project: 83, environment: 1 }
+        let b = test_bucket()
+        for i in 1..=65 {
+            let row = microlytics.core.Event { id: i, actor: 7, session: 9, occurred_ms: i, name: "event/$i" }
+            microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 100)?
+        }
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
+        let before = capture(mut db, s, b)?
+        let key = publish_parts(b, s, 65, before.pages)?
+        let objects: Map<str, Vec<u8>> = Map.new()
+        for req in http.ClientStubCtrl.requests() {
+            assert req.method == .Put && req.headers.get("if-none-match") == .Some("*")
+            if req.body is .Bytes(data) {
+                let hash = digest(data)
+                assert req.url == "https://${b.host}/tests/${prefix(s)}parts/$hash"
+                objects.insert(hash, data.clone())
+            }
+        }
+        let encoded = objects.get(key)?
+        let index = std.json.decode<PartIndex>(std.text.from_utf8_slice(encoded)?)?
+        assert index.sequence == 65 && index.scope == s && index.parts.len() == 2
+        assert index.parts[0].spans.len() == 64 && index.parts[1].spans.len() == 1
+        assert index.parts[1].counts.is_empty() && index.parts[1].spans[0].lo == 65
+        let pairs = objects.get(index.parts[0].counts)?
+        assert pairs.len() == 16 && std.bytes.load_u64_le(pairs, 0) == 7 && std.bytes.load_u64_le(pairs, 8) == 64
+        let times = objects.get(index.parts[0].times)?
+        let offset: u64 = 0
+        for i in 0..64 {
+            let span = index.parts[0].spans[i]
+            assert span.min_actor == 7 && span.max_actor == 7 && span.lo == i + 1 && span.hi == i + 1
+            assert microlytics.core.decode_times(times[offset..offset + span.times], span.rows)? == [i + 1]
+            offset += span.times
+        }
+        assert offset == times.len()
+        assert microlytics.core.compact(mut db, s, 1)?.through == 64
+        let after = capture(mut db, s, b)?
+        assert publish_parts(b, s, 65, after.pages)? == key
+    }
+}

@@ -1,0 +1,94 @@
+namespace microlytics.remote
+
+test "part cache reuses verified bytes only within the same host bucket and scope" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let cache = new_part_cache()
+        let b = test_bucket()
+        let s = microlytics.core.Scope { project: 1, environment: 2 }
+        let key = digest("part")
+        http.ClientStubCtrl.on_get("/tests/${prefix(s)}parts/$key", 200, "part")
+        let data = part_object(mut cache, b, s, key)?
+        assert same(data, "part")
+        data[0] = 0
+        assert same(part_object(mut cache, b, s, key)?, "part")
+        assert http.ClientStubCtrl.requests().len() == 1
+        assert cache.fetched_objects == 1 && cache.fetched_bytes == 4
+
+        b.host = "other.invalid"
+        assert same(part_object(mut cache, b, s, key)?, "part")
+        b.bucket = "other"
+        http.ClientStubCtrl.on_get("/other/${prefix(s)}parts/$key", 200, "part")
+        assert same(part_object(mut cache, b, s, key)?, "part")
+        s.environment = 3
+        http.ClientStubCtrl.on_get("/other/${prefix(s)}parts/$key", 200, "part")
+        assert same(part_object(mut cache, b, s, key)?, "part")
+        assert http.ClientStubCtrl.requests().len() == 4
+        assert cache.fetched_objects == 4 && cache.fetched_bytes == 16
+    }
+}
+
+test "part cache rejects unsafe keys before GET and retries damaged objects" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let cache = PartCache {}
+        let b = test_bucket()
+        let s = microlytics.core.Scope { project: 1, environment: 2 }
+        let key = digest("good")
+        let bad = "${key[0..63]}/"
+        assert try { part_object(mut cache, b, s, bad)?; false } catch { Remote.Damaged => true, _ => ? }
+        assert http.ClientStubCtrl.requests().is_empty()
+        let path = "/tests/${prefix(s)}parts/$key"
+        http.ClientStubCtrl.on_get(path, 404, "good")
+        assert try { part_object(mut cache, b, s, key)?; false } catch { Remote.Damaged => true, _ => ? }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(path, 200, "bad")
+        assert try { part_object(mut cache, b, s, key)?; false } catch { Remote.Damaged => true, _ => ? }
+        let empty = digest("")
+        http.ClientStubCtrl.on_get("/tests/${prefix(s)}parts/$empty", 200, "")
+        assert try { part_object(mut cache, b, s, empty)?; false } catch { Remote.Damaged => true, _ => ? }
+        assert cache.fetched_objects == 0 && cache.fetched_bytes == 0 && cache.entries.len() == 0
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(path, 200, "good")
+        assert same(part_object(mut cache, b, s, key)?, "good")
+        assert cache.fetched_objects == 1 && cache.fetched_bytes == 4
+    }
+}
+
+test "part cache evicts the oldest of 129 entries" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let cache = PartCache {}
+        let b = test_bucket()
+        let s = microlytics.core.Scope { project: 1, environment: 2 }
+        for i in 0..129 {
+            let key = digest("$i")
+            http.ClientStubCtrl.on_get("/tests/${prefix(s)}parts/$key", 200, "$i")
+            let _ = part_object(mut cache, b, s, key)?
+        }
+        assert cache.entries.len() == 128
+        let _ = part_object(mut cache, b, s, digest("1"))?
+        assert cache.fetched_objects == 129
+        let _ = part_object(mut cache, b, s, digest("0"))?
+        assert cache.fetched_objects == 130
+    }
+}
+
+test "part cache enforces both object and retained byte limits" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let cache = PartCache {}
+        let b = test_bucket()
+        let s = microlytics.core.Scope { project: 1, environment: 2 }
+        let sizes: Vec<u64> = [6291456, 2097152, 1, 6291457]
+        for size in sizes {
+            let body = Vec.filled<u8>(size, 1)
+            let key = digest(body)
+            http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/tests/${prefix(s)}parts/$key" }, 200, move body)
+            if size > 6291456 {
+                assert try { part_object(mut cache, b, s, key)?; false } catch { Remote.Damaged => true, _ => ? }
+            } else {
+                assert part_object(mut cache, b, s, key)?.len() == size
+                if size == 2097152 { assert cache.retained == 8388608 }
+            }
+        }
+        assert cache.retained == 2097153 && cache.entries.len() == 2
+        assert cache.fetched_bytes == 8388609 && cache.fetched_objects == 3
+    }
+}

@@ -1,0 +1,34 @@
+namespace microlytics.remote
+
+pub struct PartCache {
+    priv entries: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    priv retained: u64 = 0
+    pub fetched_bytes: u64 = 0
+    pub fetched_objects: u64 = 0
+}
+
+pub fn new_part_cache() -> PartCache { PartCache {} }
+
+priv fn part_object(mut cache: PartCache, b: Bucket, s: microlytics.core.Scope, key: str)
+    -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Remote } {
+    if !checkpoint_digest(key) { fail .Damaged }
+    let path = "${microlytics.core.prefix(s)}parts/$key"
+    let id = "${b.host}/${b.bucket}/$path"
+    if cache.entries.get_view(id) is .Some(bytes) { return bytes.to_owned() }
+
+    let reply = request(b, path, .None, .None)?
+    let size = reply.body.len()
+    if reply.status != 200 || size == 0 || size > microlytics.core.MAX_OBJECT_BYTES ||
+        digest(reply.body) != key { fail .Damaged }
+
+    while cache.entries.len() >= 128 || cache.retained + size > 8388608 {
+        let oldest = cache.entries.keys_view()[0].clone()
+        let .Some(evicted) = cache.entries.shift_remove(oldest) else { fail .Damaged }
+        cache.retained -= evicted.len()
+    }
+    cache.entries.insert(move id, reply.body.clone())
+    cache.retained += size
+    cache.fetched_bytes += size
+    cache.fetched_objects += 1
+    move reply.body
+}

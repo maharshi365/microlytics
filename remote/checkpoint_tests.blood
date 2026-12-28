@@ -56,6 +56,150 @@ priv fn serve_reader(snapshot: Capture) needs { http.ClientStubCtrl } fails { ht
     }
 }
 
+test "part head distinguishes absent indexes from damaged or mismatched bindings" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let b = test_bucket()
+        let s = microlytics.core.Scope { project: 58, environment: 1 }
+        assert part_head(b, s)?.is_none()
+        assert http.ClientStubCtrl.requests().is_empty()
+        b.parts = true
+        let head = checkpoint_head(s, [checkpoint_sequence(s)])
+        let m = parse_manifest(head, s)?
+        let generation = digest(head)
+        let path = "/tests/${prefix(s)}indexes/$generation"
+        let key = digest("index")
+        checkpoint_head_route(s, head)?
+        http.ClientStubCtrl.on_get(path, 404, "")
+        assert part_head(b, s)?.is_none()
+        let wrong_scope = m.clone()
+        wrong_scope.scope.environment = 2
+        let wrong_events = m.clone()
+        wrong_events.sequence += 1
+        let wrong_logs = m.clone()
+        wrong_logs.log_sequence += 1
+        let damaged = std.json.decode<PartBinding>(part_binding(m, generation, 2, key))?
+        damaged.recording_revision += 1
+        for body in ["{}", std.json.encode(damaged), part_binding(m, digest("other"), 2, key),
+            part_binding(wrong_scope, generation, 2, key), part_binding(wrong_events, generation, 2, key),
+            part_binding(wrong_logs, generation, 2, key), part_binding(m, generation, 2, "/${key[1..64]}"),
+            part_binding(m, generation, 2, "")] {
+            http.ClientStubCtrl.clear_routes()
+            checkpoint_head_route(s, head)?
+            http.ClientStubCtrl.on_get(path, 200, body)
+            assert try { part_head(b, s)?; false } catch { Remote.Damaged => true, _ => ? }
+        }
+    }
+}
+
+test "parts archive log-only and oversized event checkpoints without an index" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint-unindexed")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let b = test_bucket()
+        b.parts = true
+        let s = microlytics.core.Scope { project: 60, environment: 1 }
+        let root = prefix(s)
+        let positions: Vec<u64> = [0, 100001]
+        for position in positions {
+            provide { http.Client.Stub(.empty()) } {
+                let writes = kv.WriteBatch.new()
+                let value = std.bytes.Bytes.new()
+                value.push_u64_le(if position == 0 { 1 } else { position })
+                let suffix = if position == 0 { "l/sequence" } else { "sequence" }
+                writes.put("$root$suffix", value.view_of())
+                db.write_batch(writes)?
+                http.ClientStubCtrl.on_get("/tests/${root}latest", 404, "")
+                http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
+                let result = publish(capture(mut db, s, b)?, b)?
+                assert result.sequence == position
+                let archived = false
+                for req in http.ClientStubCtrl.requests() {
+                    assert !req.url.contains("/indexes/")
+                    if req.url.ends_with("/manifests/${result.generation}") { archived = true }
+                }
+                assert archived
+            }
+        }
+    }
+}
+
+test "parts precede latest and unchanged restart verifies immutable objects after lost acknowledgement" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint-parts")?
+        defer std.r#test.TempDir.close(move dir)?
+        let b = test_bucket()
+        b.parts = true
+        let s = microlytics.core.Scope { project: 59, environment: 1 }
+        let root = "/tests/${prefix(s)}"
+        let generation = ""
+        {
+            let db = kv.KvDb.open(dir.path())?
+            defer kv.KvDb.close(move db)?
+            let row = microlytics.core.Event { id: 1, actor: 7, session: 9, occurred_ms: 10, name: "click" }
+            microlytics.core.ingest(mut db, s, microlytics.core.Batch { events: [move row] }, 13)?
+            microlytics.core.append_chunk(mut db, s, 9, 0, "recording")?
+            let logs = microlytics.core.LogBatch { logs: [
+                microlytics.core.LogRecord { occurred_ms: 10, service: "api", body: .Str("ok") },
+            ] }
+            microlytics.core.ingest_logs(mut db, s, logs, .Some("one"), 14)?
+            let snapshot = capture(mut db, s, test_bucket())?
+            generation = snapshot.generation.clone()
+            provide { http.Client.Stub(.empty()) } {
+                http.ClientStubCtrl.on_get("${root}latest", 404, "")
+                http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
+                http.ClientStubCtrl.on_put("${root}indexes/$generation", 412, "")
+                http.ClientStubCtrl.on_get("${root}indexes/$generation", 200, "damaged")
+                assert try { checkpoint(mut db, s, b)?; false } catch { Remote.Damaged => true, _ => ? }
+                assert db.get(catalog(b, s))?.is_none()
+                for req in http.ClientStubCtrl.requests() {
+                    assert req.method != .Put || !req.url.ends_with("/latest")
+                }
+            }
+            http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
+            http.ClientStubCtrl.on_get("${root}latest", 404, "")
+            assert publish(move snapshot, b)?.generation == generation
+            assert db.get("${catalog(b, s)}pending")?.is_some()
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 412 }))
+        let archived = false
+        let indexed = false
+        let latest = false
+        let uploaded: Vec<str> = []
+        for req in http.ClientStubCtrl.requests() {
+            if req.body is .Bytes(data) {
+                assert req.headers.get("if-none-match") == .Some("*")
+                let path = req.url.replace("https://${b.host}", "")
+                if path == "${root}latest" {
+                    assert archived && indexed && digest(data) == generation
+                    checkpoint_head_route(s, std.text.from_utf8_slice(data)?)?
+                    latest = true
+                } else {
+                    if path == "${root}manifests/$generation" { archived = digest(data) == generation }
+                    if path == "${root}indexes/$generation" {
+                        let binding = std.json.decode<PartBinding>(std.text.from_utf8_slice(data)?)?
+                        indexed = uploaded.contains(binding.index_key)
+                    }
+                    uploaded.push(digest(data))
+                    http.ClientStubCtrl.on_bytes(.Get, .Exact { path }, 200, data.clone())
+                }
+            }
+        }
+        assert latest
+        let .Some(head) = part_head(b, s)? else { fail Remote.Empty }
+        assert head.checkpoint.generation == generation && head.checkpoint.sequence == 1
+        assert head.checkpoint.log_sequence == 1 && head.checkpoint.recording_revision == 1
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let saved = checkpoint(mut db, s, b)?
+        assert saved.generation == generation && saved.uploaded == 0
+        assert db.get("${catalog(b, s)}pending")?.is_none()
+        assert db.get(catalog(b, s))? == .Some(std.bytes.of_str(generation))
+    }
+}
+
 test "reader reopens unchanged with one GET and refuses missing source or damaged marker" {
     provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("reader-head")?

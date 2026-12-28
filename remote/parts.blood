@@ -1,0 +1,131 @@
+namespace microlytics.remote
+
+// Keep only offsets into Capture.pages. KV order is lexical, and a compacted
+// block occupies the same logical slots as its 64 original batches.
+@derive(Copy)
+priv struct BatchLocation {
+    page: u64 = 0
+    start: u64 = 0
+    end: u64 = 0
+    compacted: bool = false
+}
+
+priv fn locate_batches(root: str, sequence: u64, pages: [Vec<u8>]) -> Vec<BatchLocation> fails { Remote } {
+    if sequence > 100000 { fail .TooLarge }
+    let locations = Vec.filled<BatchLocation>(sequence, BatchLocation {})
+    let found: u64 = 0
+    let total: u64 = 0
+    for p in 0..pages.len() {
+        let data = pages[p].view_of()
+        if data.len() > microlytics.core.MAX_OBJECT_BYTES { fail .TooLarge }
+        total += data.len()
+        if total > MAX_CHECKPOINT { fail .TooLarge }
+        if data.is_empty() { fail .Damaged }
+        let at: u64 = 0
+        while at < data.len() {
+            if data.len() - at < 8 { fail .Damaged }
+            let k = std.bytes.load_u32_le(data, at).to_u64()
+            let v = std.bytes.load_u32_le(data, at + 4).to_u64()
+            at += 8
+            if k <= root.len() || k > 65535 || k + v > data.len() - at { fail .Damaged }
+            if !same(data[at..at + root.len()], root) { fail .Damaged }
+            let suffix = data[at + root.len()..at + k]
+            let start = at + k
+            at = start + v
+            if suffix.len() < 2 || suffix[1] != '/' || (suffix[0] != 'p' && suffix[0] != 'c') { continue }
+            if suffix.len() < 3 || suffix.len() > 8 || suffix[2] == '0' || v == 0 { fail .Damaged }
+            let end: u64 = 0
+            for i in 2..suffix.len() {
+                if suffix[i] < '0' || suffix[i] > '9' { fail .Damaged }
+                end = end * 10 + (suffix[i] - '0').to_u64()
+            }
+            let compacted = suffix[0] == 'c'
+            let width: u64 = if compacted { 64 } else { 1 }
+            if end > sequence || end < width || end % width != 0 { fail .Damaged }
+            for i in end - width..end {
+                if locations[i].end != 0 { fail .Damaged }
+                locations[i] = BatchLocation { page: p, start, end: at, compacted }
+            }
+            found += width
+        }
+    }
+    if found != sequence { fail .Damaged }
+    move locations
+}
+
+priv fn publish_part_object(b: Bucket, root: str, move data: Vec<u8>) -> str
+    needs { http.Client, std.sys.Clock } fails { Remote } {
+    if data.len() > microlytics.core.MAX_OBJECT_BYTES { fail .TooLarge }
+    let key = digest(data)
+    publish_block(b, "${root}parts/$key", move data, key)?
+    key
+}
+
+priv fn actor_counts(mut ids: Vec<u64>, limit: u64) -> Vec<u8> {
+    ids.sort()
+    let counts = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < ids.len() {
+        if counts.len() + 16 >= limit { return [] }
+        let start = i
+        while i < ids.len() && ids[i] == ids[start] { i += 1 }
+        counts.push_u64_le(ids[start])
+        counts.push_u64_le(i - start)
+    }
+    std.bytes.Bytes.into_vec(move counts)
+}
+
+priv fn batch_granule(data: [u8], compacted: bool, i: u64) -> microlytics.core.Granule
+    fails { microlytics.core.Error } {
+    if compacted { return microlytics.core.granule(microlytics.core.part_at(data, i)?)? }
+    microlytics.core.granule(data)?
+}
+
+priv fn publish_part(b: Bucket, root: str, pages: [Vec<u8>], locations: [BatchLocation]) -> ColumnPart
+    needs { http.Client, std.sys.Clock } fails { Remote } {
+    let actors = std.bytes.Bytes.new()
+    let times = std.bytes.Bytes.new()
+    let names = std.bytes.Bytes.new()
+    let ids: Vec<u64> = []
+    let spans: Vec<ColumnSpan> = []
+    for i in 0..locations.len() {
+        let loc = locations[i]
+        let data = pages[loc.page][loc.start..loc.end]
+        let .Ok(g) = try batch_granule(data, loc.compacted, i) else { fail .Damaged }
+        let .Ok(decoded) = try microlytics.core.decode_actors(g.actors, g.rows) else { fail .Damaged }
+        for id in decoded { ids.push(id) }
+        actors.push_bytes(g.actors)
+        times.push_bytes(g.times)
+        names.push_bytes(g.names)
+        spans.push(ColumnSpan { rows: g.rows, lo: g.lo, hi: g.hi, min_actor: g.min_actor,
+            max_actor: g.max_actor, actors: g.actors.len(), times: g.times.len(), names: g.names.len() })
+    }
+    let projection = actor_counts(mut ids, actors.len())
+    let part = ColumnPart {
+        actors: publish_part_object(b, root, std.bytes.Bytes.into_vec(move actors))?,
+        times: publish_part_object(b, root, std.bytes.Bytes.into_vec(move times))?,
+        names: publish_part_object(b, root, std.bytes.Bytes.into_vec(move names))?,
+        spans: move spans,
+    }
+    if !projection.is_empty() { part.counts = publish_part_object(b, root, move projection)? }
+    move part
+}
+
+priv fn publish_parts(b: Bucket, s: microlytics.core.Scope, sequence: u64, pages: [Vec<u8>]) -> str
+    needs { http.Client, std.sys.Clock } fails { Remote } {
+    let root = microlytics.core.prefix(s)
+    let locations = locate_batches(root, sequence, pages)?
+    let index = PartIndex { scope: s, sequence }
+    let size = std.json.encode(index).len()
+    let start: u64 = 0
+    while start < sequence {
+        let end = std.num.min(start + 64, sequence)
+        let part = publish_part(b, root, pages, locations[start..end])?
+        if start != 0 { size += 1 }
+        size += std.json.encode(part).len()
+        if size > microlytics.core.MAX_OBJECT_BYTES { fail .TooLarge }
+        index.parts.push(move part)
+        start = end
+    }
+    publish_part_object(b, root, std.bytes.of_str(std.json.encode(index)))?
+}

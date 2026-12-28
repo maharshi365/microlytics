@@ -1,0 +1,247 @@
+namespace microlytics.remote
+
+@derive(std.Json)
+priv struct PartIndex {
+    version: u64 = 1
+    scope: microlytics.core.Scope
+    sequence: u64
+    parts: Vec<ColumnPart> = []
+}
+
+@derive(std.Json)
+priv struct ColumnPart {
+    actors: str
+    times: str
+    names: str
+    counts: str = ""
+    spans: Vec<ColumnSpan> = []
+}
+
+@derive(std.Json, Copy)
+priv struct ColumnSpan {
+    rows: u64
+    lo: u64
+    hi: u64
+    min_actor: u64
+    max_actor: u64
+    actors: u64
+    times: u64
+    names: u64
+}
+
+priv fn validate_index(index: PartIndex, s: microlytics.core.Scope, sequence: u64) fails { Remote } {
+    if index.version != 1 || index.scope != s || index.sequence != sequence { fail .Damaged }
+    let remaining = sequence
+    for part in index.parts {
+        if remaining == 0 || part.spans.len() != std.num.min(remaining, 64) ||
+            !checkpoint_digest(part.actors) || !checkpoint_digest(part.times) || !checkpoint_digest(part.names) ||
+            (!part.counts.is_empty() && !checkpoint_digest(part.counts)) { fail .Damaged }
+        remaining -= part.spans.len()
+        for span in part.spans {
+            if span.rows == 0 || span.rows > 500 || span.lo > span.hi || span.hi == std.u64.MAX ||
+                span.min_actor == 0 || span.min_actor > span.max_actor ||
+                (span.rows == 1 && (span.lo != span.hi || span.min_actor != span.max_actor)) ||
+                span.actors < 9 || span.actors > 1 + 8 * span.rows ||
+                span.times < 9 || span.times > 1 + 8 * span.rows ||
+                span.names < 4 || span.names > 2 + 129 * span.rows + (9 * span.rows + 7) / 8 {
+                fail .Damaged
+            }
+        }
+    }
+    if remaining != 0 { fail .Damaged }
+}
+
+@derive(Copy)
+priv struct Matches { left: u64 = 0, right: u64 = 0 }
+
+priv struct Selection {
+    result: microlytics.core.ActorResult
+    ids: Vec<u64> = []
+    groups: Map<u64, Matches> = Map.new<u64, Matches>()
+}
+
+priv fn intersects(ids: [u64], span: ColumnSpan) -> bool {
+    let low: u64 = 0
+    let high = ids.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if ids[mid] < span.min_actor { low = mid + 1 } else { high = mid }
+    }
+    low < ids.len() && ids[low] <= span.max_actor
+}
+
+priv fn accumulate(mut state: Selection, actor: u64, left: u64, right: u64)
+    fails { microlytics.core.Error } {
+    let slot = if state.ids.is_empty() {
+        let index = state.groups.ensure(actor, Matches {})
+        if index >= 1000000 { fail .Limit }
+        index
+    } else {
+        let .Some(index) = state.groups.index_of_opt(actor) else { return }
+        index
+    }
+    state.groups.with_value_mut(slot) { mut hits =>
+        hits.left += left
+        hits.right += right
+    }
+}
+
+priv fn read_counts(mut state: Selection, part: ColumnPart, data: [u8])
+    fails { Remote, microlytics.core.Error } {
+    let rows: u64 = 0
+    let low = std.u64.MAX
+    let high: u64 = 0
+    for span in part.spans {
+        rows += span.rows
+        low = std.num.min(low, span.min_actor)
+        high = std.num.max(high, span.max_actor)
+    }
+    if data.len() % 16 != 0 || data.len() > rows * 16 { fail .Damaged }
+    let previous: u64 = 0
+    for i in 0..(data.len() / 16) {
+        let actor = std.bytes.load_u64_le(data, i * 16)
+        let count = std.bytes.load_u64_le(data, i * 16 + 8)
+        if actor <= previous || (i == 0 && actor != low) || count == 0 || count > rows { fail .Damaged }
+        previous = actor
+        rows -= count
+        accumulate(mut state, actor, count, 0)?
+    }
+    if rows != 0 || previous != high { fail .Damaged }
+}
+
+priv fn check_range(values: [u64], low: u64, high: u64) fails { Remote } {
+    let smallest = std.u64.MAX
+    let largest: u64 = 0
+    for value in values {
+        smallest = std.num.min(smallest, value)
+        largest = std.num.max(largest, value)
+    }
+    if smallest != low || largest != high { fail .Damaged }
+}
+
+priv fn scan_span(mut state: Selection, q: microlytics.core.ActorQuery, span: ColumnSpan,
+    actors: [u8], times: [u8], names: [u8]) fails { Remote, microlytics.core.Error } {
+    let ids = microlytics.core.decode_actors(actors, span.rows)?
+    check_range(ids, span.min_actor, span.max_actor)?
+    let stamps: Vec<u64> = []
+    if times.len() != 0 {
+        stamps = microlytics.core.decode_times(times, span.rows)?
+        check_range(stamps, span.lo, span.hi)?
+    }
+    let labels: Vec<str> = []
+    if names.len() != 0 { labels = microlytics.core.decode_names(names, span.rows)? }
+    for i in 0..span.rows {
+        if !stamps.is_empty() && (stamps[i] < q.start_ms || stamps[i] >= q.end_ms) { continue }
+        let left = true
+        let right = false
+        if q.name is .Some(name) { left = labels[i] == name }
+        if q.join_name is .Some(name) { right = labels[i] == name }
+        if left || right {
+            accumulate(mut state, ids[i], if left { 1 } else { 0 }, if right { 1 } else { 0 })?
+        }
+    }
+}
+
+priv fn select_part(mut state: Selection, b: Bucket, s: microlytics.core.Scope, part: ColumnPart,
+    take: u64, q: microlytics.core.ActorQuery, mut cache: PartCache)
+    needs { http.Client, std.sys.Clock } fails { Remote, microlytics.core.Error } {
+    let selected: Vec<bool> = []
+    let need_names = q.name.is_some() || q.join_name.is_some()
+    let need_times = false
+    let counts = !q.full_scan && !need_names && !part.counts.is_empty() && take == part.spans.len()
+    let actor_bytes: u64 = 0
+    let time_bytes: u64 = 0
+    let name_bytes: u64 = 0
+    let rows: u64 = 0
+    for span in part.spans {
+        actor_bytes += span.actors
+        time_bytes += span.times
+        name_bytes += span.names
+        if selected.len() >= take { continue }
+        let candidate = q.full_scan || state.ids.is_empty() || intersects(state.ids, span)
+        let partial = span.lo < q.start_ms || span.hi >= q.end_ms
+        // Counts include every batch, even those entirely outside the time window.
+        if candidate && partial { counts = false }
+        let visit = candidate && (q.full_scan || (span.lo < q.end_ms && span.hi >= q.start_ms))
+        selected.push(visit)
+        if visit {
+            rows += span.rows
+            if partial || q.full_scan { need_times = true }
+        }
+    }
+    if rows == 0 {
+        state.result.blocks_skipped += 1
+        return
+    }
+    if state.result.scanned + rows > 10000000 { fail .Limit }
+    state.result.scanned += rows
+    if counts {
+        let data = part_object(mut cache, b, s, part.counts)?
+        state.result.bytes_supplied += data.len()
+        read_counts(mut state, part, data)?
+        return
+    }
+    let actors = part_object(mut cache, b, s, part.actors)?
+    if actors.len() != actor_bytes { fail .Damaged }
+    let times: Vec<u8> = []
+    let names: Vec<u8> = []
+    if need_times {
+        times = part_object(mut cache, b, s, part.times)?
+        if times.len() != time_bytes { fail .Damaged }
+    }
+    if need_names {
+        names = part_object(mut cache, b, s, part.names)?
+        if names.len() != name_bytes { fail .Damaged }
+    }
+    state.result.bytes_supplied += actors.len() + times.len() + names.len()
+    let a: u64 = 0
+    let t: u64 = 0
+    let n: u64 = 0
+    for i in 0..take {
+        let span = part.spans[i]
+        if selected[i] {
+            let read_time = q.full_scan || span.lo < q.start_ms || span.hi >= q.end_ms
+            let end_time = if read_time { t + span.times } else { t }
+            let end_name = if need_names { n + span.names } else { n }
+            scan_span(mut state, q, span, actors[a..a + span.actors], times[t..end_time], names[n..end_name])?
+        }
+        a += span.actors
+        if need_times { t += span.times }
+        if need_names { n += span.names }
+    }
+}
+
+pub fn select_actors(b: Bucket, s: microlytics.core.Scope, sequence: u64, index_key: str,
+    q: microlytics.core.ActorQuery, mut cache: PartCache) -> microlytics.core.ActorResult
+    needs { http.Client, std.sys.Clock } fails { Remote, microlytics.core.Error } {
+    if q.start_ms >= q.end_ms { fail microlytics.core.Error.Invalid }
+    let cut = q.at_sequence ?? sequence
+    if cut > sequence { fail .Behind }
+    let state = Selection { result: microlytics.core.ActorResult { sequence: cut } }
+    if q.actors is .Some(ids) {
+        if ids.len() > 1000000 { fail .Limit }
+        if ids.is_empty() { return move state.result }
+        state.ids = ids.clone()
+        state.ids.sort()
+        for id in state.ids { state.groups.ensure(id, Matches {}) }
+    }
+    let data = part_object(mut cache, b, s, index_key)?
+    state.result.bytes_supplied = data.len()
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .Damaged }
+    let .Ok(index) = try std.json.decode<PartIndex>(text) else { fail .Damaged }
+    validate_index(index, s, sequence)?
+    let remaining = cut
+    for part in index.parts {
+        if remaining == 0 { break }
+        let take = std.num.min(remaining, part.spans.len())
+        select_part(mut state, b, s, part, take, q, mut cache)?
+        remaining -= take
+    }
+    let join = q.join_name.is_some()
+    state.groups.for_each { actor, hits =>
+        let count = if join { hits.left * hits.right } else { hits.left }
+        if count != 0 { state.result.groups.push(microlytics.core.ActorGroup { actor, count }) }
+    }
+    state.result.groups.sort_by { a, b => a.actor.cmp(b.actor) }
+    move state.result
+}

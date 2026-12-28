@@ -10,6 +10,7 @@ pub struct Bucket {
     pub secret: str
     pub lab: bool
     pub virtual_hosted: bool = false
+    pub parts: bool = false
 }
 
 @derive(Copy, Show)
@@ -34,6 +35,11 @@ pub fn bucket_config() -> Bucket needs { std.sys.Env } fails { Remote } {
     let .Some(secret) = std.sys.Env.var("AWS_SECRET_ACCESS_KEY") else { fail .Config }
     let aws_region = std.sys.Env.var("AWS_REGION").unwrap_or("us-east-1")
     let lab = std.sys.Env.var("MICROLYTICS_RUSTFS_LAB") == .Some("1")
+    let parts = match std.sys.Env.var("MICROLYTICS_PARTS").unwrap_or("0") {
+        "0" => false,
+        "1" => true,
+        _ => fail Remote.Config,
+    }
     let virtual_hosted = match std.sys.Env.var("MICROLYTICS_S3_STYLE").unwrap_or("path") {
         "path" => false,
         "virtual" => true,
@@ -59,7 +65,7 @@ pub fn bucket_config() -> Bucket needs { std.sys.Env } fails { Remote } {
     if lab && (bucket != "microlytics-lab" || access != "lab-local" || secret != "lab-disposable-only") {
         fail .Config
     }
-    Bucket { host, bucket, aws_region, access, secret, lab, virtual_hosted }
+    Bucket { host, bucket, aws_region, access, secret, lab, virtual_hosted, parts }
 }
 
 priv fn request(b: Bucket, key: str, move body: Option<Vec<u8>>, condition: Option<str>)

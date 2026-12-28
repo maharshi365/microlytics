@@ -1,0 +1,132 @@
+namespace microlytics.remote
+
+priv fn serve_column(s: microlytics.core.Scope, data: [u8]) -> str needs { http.ClientStubCtrl } {
+    let key = digest(data)
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(data)
+    http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/tests/${microlytics.core.prefix(s)}parts/$key" },
+        200, std.bytes.Bytes.into_vec(move body))
+    key
+}
+
+priv fn selection_fixture(s: microlytics.core.Scope) -> PartIndex needs { http.ClientStubCtrl } {
+    let actors = std.bytes.Bytes.new()
+    let times = std.bytes.Bytes.new()
+    let names = std.bytes.Bytes.new()
+    let spans: Vec<ColumnSpan> = []
+    for i in 0..2 {
+        actors.push_byte(64)
+        times.push_byte(64)
+        let ids: Vec<u64> = [9, 3, 9]
+        for id in ids { actors.push_u64_le(id) }
+        let lo = 10 + i * 10
+        for j in 0..3 { times.push_u64_le(lo + j) }
+        names.push_u16_le(1)
+        names.push_byte(1)
+        names.push_str(if i == 0 { "a" } else { "b" })
+        spans.push(ColumnSpan { rows: 3, lo, hi: lo + 2, min_actor: 3, max_actor: 9,
+            actors: 25, times: 25, names: 4 })
+    }
+    let counts = std.bytes.Bytes.new()
+    let pairs: Vec<u64> = [3, 2, 9, 4]
+    for word in pairs { counts.push_u64_le(word) }
+    let part = ColumnPart { actors: serve_column(s, actors), times: serve_column(s, times),
+        names: serve_column(s, names), counts: serve_column(s, counts), spans: move spans }
+    PartIndex { scope: s, sequence: 2, parts: [move part] }
+}
+
+test "selection uses counts only for complete windows and prunes disjoint actor ranges" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let s = microlytics.core.Scope { project: 11, environment: 4 }
+        let text = std.json.encode(selection_fixture(s))
+        let key = serve_column(s, text)
+        let cache = PartCache {}
+        let q = microlytics.core.ActorQuery { start_ms: 10, end_ms: 23 }
+        let all = select_actors(test_bucket(), s, 2, key, q, mut cache)?
+        assert all.groups == [microlytics.core.ActorGroup { actor: 3, count: 2 },
+            microlytics.core.ActorGroup { actor: 9, count: 4 }]
+        assert all.bytes_supplied == text.len() + 32 && http.ClientStubCtrl.requests().len() == 2
+        q.at_sequence = .Some(1)
+        q.actors = .Some([9, 9])
+        let first = select_actors(test_bucket(), s, 2, key, q, mut cache)?
+        assert first.sequence == 1 && first.groups == [microlytics.core.ActorGroup { actor: 9, count: 2 }]
+        assert first.bytes_supplied == text.len() + 50
+        q.at_sequence = .None
+        q.actors = .Some([10, 2])
+        let none = select_actors(test_bucket(), s, 2, key, q, mut cache)?
+        assert none.groups.is_empty() && none.blocks_skipped == 1 && none.bytes_supplied == text.len()
+    }
+}
+
+test "selection joins across spans and applies half open time bounds to both sides" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let s = microlytics.core.Scope { project: 11, environment: 4 }
+        let text = std.json.encode(selection_fixture(s))
+        let key = serve_column(s, text)
+        let cache = PartCache {}
+        let q = microlytics.core.ActorQuery { start_ms: 10, end_ms: 22,
+            name: .Some("a"), join_name: .Some("b"), actors: .Some([9]) }
+        let joined = select_actors(test_bucket(), s, 2, key, q, mut cache)?
+        assert joined.groups == [microlytics.core.ActorGroup { actor: 9, count: 2 }]
+        assert joined.bytes_supplied == text.len() + 108
+        q.start_ms = 20
+        q.end_ms = 23
+        q.name = .Some("b")
+        let repeated = select_actors(test_bucket(), s, 2, key, q, mut cache)?
+        assert repeated.groups == [microlytics.core.ActorGroup { actor: 9, count: 4 }]
+        assert repeated.bytes_supplied == text.len() + 58 && repeated.scanned == 3
+    }
+}
+
+test "selection validates the complete index before requesting columns" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let s = microlytics.core.Scope { project: 11, environment: 4 }
+        let index = selection_fixture(s)
+        let cache = PartCache {}
+        let q = microlytics.core.ActorQuery { start_ms: 0, end_ms: 20, at_sequence: .Some(1) }
+        index.scope.project = 12
+        let foreign = serve_column(s, std.json.encode(index))
+        assert try { select_actors(test_bucket(), s, 2, foreign, q, mut cache)?; false }
+            catch { Remote.Damaged => true, _ => ? }
+        index.scope = s
+        index.parts[0].spans[1].times = std.u64.MAX
+        let broken = serve_column(s, std.json.encode(index))
+        assert try { select_actors(test_bucket(), s, 2, broken, q, mut cache)?; false }
+            catch { Remote.Damaged => true, _ => ? }
+        assert http.ClientStubCtrl.requests().len() == 2
+    }
+}
+
+test "selection rejects duplicate count keys and truncated actor objects" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let s = microlytics.core.Scope { project: 11, environment: 4 }
+        let index = selection_fixture(s)
+        let cache = PartCache {}
+        let q = microlytics.core.ActorQuery { start_ms: 0, end_ms: 23 }
+        let counts = std.bytes.Bytes.new()
+        let pairs: Vec<u64> = [3, 1, 3, 1, 9, 4]
+        for word in pairs { counts.push_u64_le(word) }
+        index.parts[0].counts = serve_column(s, counts)
+        let duplicate = serve_column(s, std.json.encode(index))
+        assert try { select_actors(test_bucket(), s, 2, duplicate, q, mut cache)?; false }
+            catch { Remote.Damaged => true, _ => ? }
+        index.parts[0].counts = ""
+        index.parts[0].actors = serve_column(s, "short")
+        let truncated = serve_column(s, std.json.encode(index))
+        assert try { select_actors(test_bucket(), s, 2, truncated, q, mut cache)?; false }
+            catch { Remote.Damaged => true, _ => ? }
+    }
+}
+
+test "selection enforces the row limit before fetching a counts projection" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let s = microlytics.core.Scope { project: 11, environment: 4 }
+        let index = selection_fixture(s)
+        let cache = PartCache {}
+        let q = microlytics.core.ActorQuery { start_ms: 0, end_ms: 23 }
+        let state = Selection { result: microlytics.core.ActorResult { sequence: 2, scanned: 9999995 } }
+        assert try { select_part(mut state, test_bucket(), s, index.parts[0], 2, q, mut cache)?; false }
+            catch { microlytics.core.Error.Limit => true, _ => ? }
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}

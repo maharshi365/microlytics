@@ -27,6 +27,23 @@ pub struct Checkpoint {
     pub generation: str
 }
 
+pub struct PartHead {
+    pub checkpoint: Checkpoint
+    pub index_key: str
+}
+
+@derive(std.Json)
+priv struct PartBinding {
+    version: u64
+    generation: str
+    scope: microlytics.core.Scope
+    sequence: u64
+    log_sequence: u64
+    recording_revision: u64
+    index_key: str
+    checksum: str
+}
+
 @derive(std.Json)
 priv struct Pending {
     parent: str
@@ -47,16 +64,21 @@ priv fn catalog(b: Bucket, s: microlytics.core.Scope) -> str {
     "checkpoints/${b.host}/${b.bucket}/${microlytics.core.prefix(s)}"
 }
 
+priv fn checkpoint_digest(key: str) -> bool {
+    if key.len() != 64 { return false }
+    for c in key.chars() {
+        if !(c >= 'a' && c <= 'f') && !(c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
 priv fn parse_manifest(data: [u8], scope: microlytics.core.Scope) -> Manifest fails { Remote } {
     let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .Damaged }
     let .Ok(m) = try std.json.decode<Manifest>(text) else { fail .Damaged }
     if m.version != 1 || m.scope != scope || m.bytes > MAX_CHECKPOINT || m.blocks.is_empty() ||
         m.blocks.len() > 1024 || (m.sequence == 0 && m.log_sequence == 0) { fail .Damaged }
     for key in m.blocks {
-        if key.len() != 64 { fail .Damaged }
-        for c in key.chars() {
-            if !(c >= 'a' && c <= 'f') && !(c >= '0' && c <= '9') { fail .Damaged }
-        }
+        if !checkpoint_digest(key) { fail .Damaged }
     }
     move m
 }
@@ -202,6 +224,49 @@ pub fn capture(mut db: kv.KvDb, s: microlytics.core.Scope, b: Bucket) -> Capture
         pages: move pages, body: move body, generation }
 }
 
+priv fn part_binding(m: Manifest, generation: str, revision: u64, key: str) -> str {
+    let binding = PartBinding { version: 1, generation: generation.clone(), scope: m.scope,
+        sequence: m.sequence, log_sequence: m.log_sequence, recording_revision: revision,
+        index_key: key.clone(), checksum: "" }
+    binding.checksum = digest(std.json.encode(binding))
+    std.json.encode(binding)
+}
+
+priv fn publish_binding(b: Bucket, snapshot: Capture, root: str)
+    needs { http.Client, std.sys.Clock } fails { Remote } {
+    let m = snapshot.manifest
+    if m.sequence == 0 || m.sequence > 100000 { return }
+    let key = try { publish_parts(b, m.scope, m.sequence, snapshot.pages)? } catch {
+        Remote.TooLarge => return,
+        _ => ?
+    }
+    if !checkpoint_digest(key) { fail .Damaged }
+    let body = std.bytes.of_str(part_binding(m, snapshot.generation, snapshot.recording_revision, key))
+    let checksum = digest(body)
+    publish_block(b, "${root}indexes/${snapshot.generation}", move body, checksum)?
+}
+
+pub fn part_head(b: Bucket, s: microlytics.core.Scope) -> Option<PartHead>
+    needs { http.Client, std.sys.Clock } fails { Remote } {
+    if !b.parts { return .None }
+    let root = microlytics.core.prefix(s)
+    let head = request(b, "${root}latest", .None, .None)?
+    if head.status == 404 { fail .Empty }
+    let m = parse_manifest(head.body, s)?
+    let generation = digest(head.body)
+    let sidecar = request(b, "${root}indexes/$generation", .None, .None)?
+    if sidecar.status == 404 { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(sidecar.body) else { fail .Damaged }
+    let .Ok(binding) = try std.json.decode<PartBinding>(text) else { fail .Damaged }
+    // Rebuild the canonical bytes from latest to verify the scope, positions and checksum together.
+    if m.sequence == 0 || m.sequence > 100000 || !checkpoint_digest(binding.index_key) ||
+        text != part_binding(m, generation, binding.recording_revision, binding.index_key) { fail .Damaged }
+    let receipt = Checkpoint { sequence: m.sequence, log_sequence: m.log_sequence,
+        recording_revision: binding.recording_revision, bytes: m.bytes, blocks: m.blocks.len(),
+        uploaded: 0, generation }
+    .Some(PartHead { checkpoint: move receipt, index_key: binding.index_key })
+}
+
 pub fn publish(move snapshot: Capture, b: Bucket) -> Checkpoint
     needs { http.Client, std.sys.Clock } fails { Remote } {
     let s = snapshot.manifest.scope
@@ -224,6 +289,7 @@ pub fn publish(move snapshot: Capture, b: Bucket) -> Checkpoint
         if (snapshot.pending.parent != prior && !snapshot.pending.proposed.contains(prior)) ||
             old.sequence > sequence || old.log_sequence > log_sequence { fail .Stale }
     } else if remote.status == 404 && !snapshot.pending.parent.is_empty() { fail .Stale }
+    if b.parts { publish_binding(b, snapshot, root)? }
     let uploaded: u64 = 0
     while !snapshot.pages.is_empty() {
         let key = snapshot.manifest.blocks[snapshot.pages.len() - 1]
@@ -238,6 +304,9 @@ pub fn publish(move snapshot: Capture, b: Bucket) -> Checkpoint
         }
         publish_block(b, path, move page, key)?
         uploaded += 1
+    }
+    if b.parts {
+        publish_block(b, "${root}manifests/${snapshot.generation}", snapshot.body.clone(), snapshot.generation)?
     }
     if !unchanged {
         let _ = request(b, head, .Some(move snapshot.body), .Some(move condition))?
