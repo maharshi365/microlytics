@@ -1,0 +1,127 @@
+namespace microlytics.custom
+
+test "SQL binds nested expressions, hidden keys and aliases before reading pages" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("sql-columns")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("items", microlytics.core.TableSpec.new()
+            .column("label", .Text).column("cost", .Int64).column("category", .Text)
+            .column("priority", .Int64).column("unused", .Binary))?
+        db.append("items", microlytics.core.RecordBatch { columns: [
+            .Text(["aa", "b", "ccc"]), .Signed([4, 7, 2]), .Text(["x", "y", "x"]),
+            .Signed([3, 1, 2]), .Binary([[1], [2], [3]])
+        ] })?
+        assert db.sql("SELECT label FROM items ORDER BY priority")? == [["b"], ["ccc"], ["aa"]]
+        assert db.stats().pages_read == 2
+        assert db.sql("SELECT SUM(CASE WHEN length(label) > 1 THEN cost ELSE 0 END) AS total FROM items GROUP BY category HAVING COUNT(priority) > 0 ORDER BY total DESC")? == [["6"], ["0"]]
+        assert db.stats().pages_read == 4
+        assert db.sql("SELECT length(label) AS n, COUNT(*) FROM items GROUP BY n ORDER BY n")? ==
+            [["1", "1"], ["2", "1"], ["3", "1"]]
+        assert db.stats().pages_read == 1
+        for sql in ["SELECT * FROM items", "SELECT cost FROM items ORDER BY missing",
+            "SELECT COUNT(*) FROM items HAVING COUNT(bad) > 0", "SELECT SUM(label) FROM items",
+            "SELECT cost FROM items WHERE category = 1"] {
+            assert try { db.sql(sql)?; false } catch { microlytics.core.Error.Invalid => true, _ => ? }
+        }
+    }
+}
+
+test "SQL metadata and projected scans see appends and restart" {
+    provide { std.sys.MemFs } {
+        for pass in 0..2 {
+            let db = microlytics.core.Engine.open("sql-count")?
+            defer microlytics.core.Engine.close(move db)?
+            if pass == 0 {
+                db.create("sales", sales())?
+                assert db.sql("SELECT COUNT(*) FROM sales")? == [["0"]]
+                assert db.sql("SELECT 7 FROM sales")?.is_empty()
+                assert db.sql("SELECT SUM(units), AVG(units) FROM sales")? == [["0", "nan"]]
+            }
+            let count = "SELECT COUNT(*) AS n FROM sales"
+            assert db.sql(count)? == [["$pass"]]
+            db.append("sales", microlytics.core.RecordBatch { columns: [
+                .Text(["A"]), .Unsigned([2]), .Boolean([true])
+            ] })?
+            assert db.sql(count)? == [["${pass + 1}"]]
+            assert db.stats().pages_read == 0 && db.stats().rows_returned == 1
+            assert db.sql("SELECT COUNT(*) FROM sales LIMIT 0")?.is_empty()
+            assert db.sql("SELECT COUNT(*) FROM sales LIMIT 2 OFFSET 1")?.is_empty()
+            assert db.sql("SELECT COUNT(*) FROM sales HAVING COUNT(*) > 2")?.is_empty()
+            assert db.sql("SELECT DISTINCT COUNT(*) AS n FROM sales ORDER BY n")? == [["${pass + 1}"]]
+            assert db.sql("SELECT COUNT(*) FROM sales WHERE paid = 'false'")? == [["0"]]
+            assert db.sql("SELECT COUNT(*) FROM sales GROUP BY city")? == [["${pass + 1}"]]
+            assert db.sql("SELECT COUNT(DISTINCT city) FROM sales")? == [["1"]]
+            assert try { db.sql("SELECT COUNT(*) FROM sales ORDER BY bad")?; false }
+                catch { microlytics.core.Error.Invalid => true, _ => ? }
+            assert db.sql("SELECT 7 FROM sales")?.len() == pass + 1
+            assert db.stats().pages_read == 0
+            assert db.sql("SELECT SUM(units) FROM sales")? == [["${2 * (pass + 1)}"]]
+            assert db.stats().pages_read == pass + 1
+        }
+    }
+}
+
+test "SQL star uses typed selections and preserves predicate evaluation order" {
+    provide { std.sys.MemFs } {
+        for pass in 0..2 {
+            let db = microlytics.core.Engine.open("sql-star")?
+            defer microlytics.core.Engine.close(move db)?
+            if pass == 0 {
+                db.create("t", microlytics.core.TableSpec.new()
+                    .column("x", .Int64).column("name", .Text).column("ok", .Boolean)
+                    .index("x", .Sparse).index("name", .Inverted))?
+                let values: Vec<i64> = [0, 2]
+                for x in values {
+                    db.append("t", microlytics.core.RecordBatch { columns: [
+                        .Signed([x]), .Text(["a"]), .Boolean([true])
+                    ] })?
+                }
+            }
+            assert db.sql("SELECT * FROM t WHERE x >= 1")? == [["2", "a", "true"]]
+            assert db.stats().pages_read == 3 && db.stats().batches_skipped == 1
+            assert db.sql("SELECT * FROM t LIMIT 1")? == [["0", "a", "true"]]
+            assert db.stats().pages_read == 3 && db.stats().batches_visited == 1
+            let q = microlytics.core.Query.new("t").filter("name", .Equal, .Text("a")).select(["x"])
+            let expected = db.query(q)?.sql("t", "SELECT x FROM t")?
+            assert db.sql("SELECT x FROM t WHERE name = 'a'")? == expected
+            assert db.stats().index_hits == 2 && db.stats().pages_read == 2
+            assert db.sql("SELECT x FROM t WHERE x > 0 AND 4 / x > 0")? == [["2"]]
+            assert try { db.sql("SELECT x FROM t WHERE 4 / x > 0 AND x > 0")?; false }
+                catch { microlytics.core.Error.Invalid => true, _ => ? }
+            assert db.sql("SELECT x FROM t WHERE x = 0 OR ok = 'true' ORDER BY x DESC")? == [["2"], ["0"]]
+        }
+    }
+}
+
+test "SQL filters calendar pages only for valid typed literals" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("sql-calendar")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("events", microlytics.core.TableSpec.new()
+            .column("day", .Date).column("at_time", .DateTime).index("day", .Sparse))?
+        for day in ["2024-02-29", "2024-03-01"] {
+            db.append("events", microlytics.core.RecordBatch { columns: [
+                .Date([day.clone()]), .DateTime(["$day 12:34:56"])
+            ] })?
+        }
+        assert db.sql("SELECT EXTRACT(MINUTE FROM at_time) FROM events WHERE day = '2024-02-29'")? == [["34"]]
+        assert db.stats().pages_read == 2 && db.stats().batches_skipped == 1
+        assert db.sql("SELECT day FROM events WHERE day < '2024-02-30'")? == [["2024-02-29"]]
+    }
+}
+
+test "SQL validates required unsigned columns even on filtered rows" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("sql-limit")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("sales", sales())?
+        db.append("sales", microlytics.core.RecordBatch { columns: [
+            .Text(["A", "B"]), .Unsigned([1, std.u64.MAX]), .Boolean([true, false])
+        ] })?
+        assert db.sql("SELECT city FROM sales WHERE paid = 'true'")? == [["A"]]
+        for sql in ["SELECT * FROM sales WHERE city = 'A'", "SELECT city FROM sales WHERE units < 2",
+            "SELECT units FROM sales LIMIT 1", "SELECT units + 1 FROM sales"] {
+            assert try { db.sql(sql)?; false } catch { microlytics.core.Error.Limit => true, _ => ? }
+        }
+    }
+}

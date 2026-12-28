@@ -200,7 +200,8 @@ pub fn Engine.drop_table(mut engine: Engine, table: str) needs { std.sys.Fs } fa
 
 pub fn Engine.sql(mut engine: Engine, sql: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { kv.Error, Error } {
     let stmt = parse_select(sql)?
-    let rows = engine.scan(stmt.table)?.execute(stmt.table, stmt)?
+    engine.last = QueryStats {}
+    let rows = sql_scan(mut engine, move stmt)?
     engine.last.rows_returned = rows.len()
     move rows
 }
