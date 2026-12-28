@@ -14,6 +14,10 @@ lab/*
 !lab/bulk_test.ts
 !lab/clickhouse.ts
 !lab/throughput.ts
+!lab/native_test.ts
+!client
+client/*
+!client/native.ts
 !lab/update.sh
 !lab/update_test.ts
 !lab/sql_parity.ts

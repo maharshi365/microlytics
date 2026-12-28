@@ -126,6 +126,10 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
         std.sys.Stdio.eprintln("invalid MICROLYTICS_MEMTABLE_MIB (expected an integer from 16 to 256)")
         return 2
     }
+    let .Some(binary) = bulk_enabled(std.sys.Env.var("MICROLYTICS_BINARY_WRITES")) else {
+        std.sys.Stdio.eprintln("invalid MICROLYTICS_BINARY_WRITES (expected 0 or 1)")
+        return 2
+    }
     let recordings = std.sys.Env.var("MICROLYTICS_RECORDINGS") == .Some("1")
     // Linux worker threads must inherit the blocked signal mask.
     let signals = std.sys.Signals.open([.Term, .Int])?
@@ -133,6 +137,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
     let store = std.sync.Mutex.new(kv.KvDb.open_with(args[1], db_config)?)
     defer close(move store)?
     let _ = store.with { mut db => microlytics.core.status(mut db, scope)? }
+    store.with { mut db => microlytics.core.binary_writes(mut db, scope, binary)? }
     let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
     defer drop_cache(move cache)
     let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus { enabled: checkpoint_ms != 0 })

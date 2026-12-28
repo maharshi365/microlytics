@@ -32,7 +32,25 @@ function latency(ms: number[]) {
     return { p50: p(.5), p95: p(.95), p99: p(.99) };
 }
 
-async function request(body: string, cleanup = false, query = "") {
+// ClickHouse Native over HTTP: one block, four named UInt64 columns.
+function nativeBlock(columns: Record<string, number[]>) {
+    const header = [4];
+    for (let n = batch; ; n >>>= 7) {
+        header.push((n & 127) | (n >= 128 ? 128 : 0));
+        if (n < 128) break;
+    }
+    const parts = [Buffer.from(header)];
+    for (const [name, values] of Object.entries(columns)) {
+        parts.push(Buffer.from([name.length]), Buffer.from(name), Buffer.from("\x06UInt64"));
+        const data = Buffer.alloc(batch * 8);
+        // All generated values fit in 32 bits. The high word stays zero.
+        for (let i = 0; i < batch; i++) data.writeUInt32LE(values[i], i * 8);
+        parts.push(data);
+    }
+    return Buffer.concat(parts);
+}
+
+async function request(body: string | Uint8Array, cleanup = false, query = "") {
     const timeout = AbortSignal.timeout(30000);
     const res = await fetch("http://127.0.0.1:8123/?database=default&user=default&async_insert=0&use_query_cache=0&max_threads=2&wait_end_of_query=1&output_format_json_quote_64bit_integers=0" + query, {
         method: "POST", body, redirect: "error",
@@ -50,13 +68,14 @@ async function run() {
         "set MICROLYTICS_CLICKHOUSE_LAB=1 only for an isolated test server");
     assert(Bun.argv.length <= 8 && [n, batch, clients, sessionLength, projects].every(x => Number.isSafeInteger(x) && x > 0) &&
         n >= 1000 && projects <= 16 && ((n <= 10000000 && n * projects <= 16000000) ||
-            (projects === 1 && format === "columns" && sessionLength >= 10 && n <= 50000000)) &&
+            (projects === 1 && format !== "rows" && sessionLength >= 10 && n <= 50000000)) &&
         clients * projects <= 64 && batch <= 10000 && n % batch === 0 &&
-        (format === "rows" || format === "columns"),
-        "expected N BATCH CLIENTS [rows|columns] [SESSION_LENGTH] [PROJECTS], 1000 <= N <= 10000000 divisible by BATCH <= 10000, " +
+        (format === "rows" || format === "columns" || format === "native"),
+        "expected N BATCH CLIENTS [rows|columns|native] [SESSION_LENGTH] [PROJECTS], 1000 <= N <= 10000000 divisible by BATCH <= 10000, " +
         "at most 16M total; one column project with >=10 events/session permits 50M events");
     const tables = Array.from({ length: projects }, (_, i) => i ? `${table}_${i}` : table);
-    const insert = format === "columns" ? "(id, session, actor, occurred_ms) FORMAT JSONColumns" : "FORMAT JSONEachRow";
+    const insert = format === "rows" ? "FORMAT JSONEachRow" :
+        `(id, session, actor, occurred_ms) FORMAT ${format === "native" ? "Native" : "JSONColumns"}`;
     const expected = Array.from({ length: 1000 }, (_, i) => ({ actor: i + 1, count: 0 }));
     const bodies = Array.from({ length: n / batch }, (_, i) => {
         const rows = Array.from({ length: batch }, (_, j) => {
@@ -66,10 +85,10 @@ async function run() {
             expected[actor - 1].count++;
             return { id, session, actor, name: "click", occurred_ms: id };
         });
-        if (format === "columns") {
+        if (format !== "rows") {
             const id = rows.map(r => r.id);
             const columns = { id, session: rows.map(r => r.session), actor: rows.map(r => r.actor), occurred_ms: id };
-            return JSON.stringify(columns);
+            return format === "native" ? nativeBlock(columns) : JSON.stringify(columns);
         }
         return rows.map(r => JSON.stringify(r)).join("\n") + "\n";
     });
@@ -125,6 +144,7 @@ async function run() {
         }
         return {
             n, batch, clients, projects, total_events: n * projects, format, sessionLength, shape: "click", elapsed_ms: round(end - begin),
+            payload_bytes: projects * bodies.reduce((sum, body) => sum + body.length, 0),
             ingest: { eps: Math.round(n * projects * 1000 / (end - begin)), latency_ms: latency(ingest), ...ingestion },
             cold: { ms: cold },
             warm: { ...sample(base), latency_ms: latency(ms) },

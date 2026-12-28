@@ -1,10 +1,11 @@
 namespace microlytics.api
 
-priv fn send(router: http.Router, target: str, headers: str, body: str) -> http.Response
+priv fn send(router: http.Router, target: str, headers: str, body: [u8]) -> http.Response
     needs { http.App } fails { microlytics.core.Error } {
     let rx = std.bytes.Bytes.new()
     rx.push_str("$target HTTP/1.1\r\nHost: localhost\r\n$headers")
-    rx.push_str("Content-Length: ${body.len()}\r\n\r\n$body")
+    rx.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    rx.push_bytes(body)
     let scan: u64 = 0
     let .Whole { req } = http.next_request(rx.view_of(), mut scan, body.len() + 4096) else { fail .Invalid }
     let request = http.Request.from_wire(req, move rx)
@@ -72,7 +73,8 @@ test "poisoned WAL makes health and authenticated data unavailable even with rea
             assert health.status == 503
             assert health.body is .Text(body) && body == "{\"ok\":false}"
             assert send(router, "GET /v1/status", "", "")?.status == 401
-            for target in ["GET /v1/status", "GET /v1/scope", "GET /v1/sessions/1", "POST /v1/events", "POST /v1/events/bulk"] {
+            for target in ["GET /v1/status", "GET /v1/scope", "GET /v1/sessions/1", "POST /v1/events",
+                "POST /v1/events/bulk", "POST /v1/events/columns", "POST /v1/events/native"] {
                 let response = send(router, target, auth, "")?
                 assert response.status == 503
                 assert response.body is .Text(text) && text.contains("\"poisoned\"")
@@ -127,6 +129,7 @@ test "event ingestion rejects spoofed metadata and duplicate fields before stori
             let router = http.compile_app()?
             assert send(router, "POST /v1/events/bulk", auth, "{}")?.status == 404
             assert send(router, "POST /v1/events/columns", auth, "{}")?.status == 404
+            assert send(router, "POST /v1/events/native", auth, "")?.status == 404
             let path = "POST /v1/events"
             let fields = "\"actor\":2,\"session\":3,\"occurred_ms\":4,\"name\":\"click\""
             let first = "{\"id\":1,$fields}"
@@ -204,6 +207,62 @@ test "bulk events commit atomically and return ordered receipts to writers" {
     }
 }
 
+test "native events require a writer and an uncompressed binary body within the ordinary limit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-native")?
+        defer std.r#test.TempDir.close(move dir)?
+        let scope = microlytics.core.Scope { project: 1, environment: 1 }
+        let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
+        defer close_store(move store)?
+        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        defer close_cache(move cache)
+        let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus {})
+        defer microlytics.maintenance.drop_backup(move backup)
+        let writer = "write-01234567890123456789"
+        let auth = "Authorization: Bearer $writer\r\n"
+        provide { Api(store, cache, scope, "admin-01234567890123456789", .Some(move writer), false, backup, "", true, true, false) } {
+            let router = http.compile_app()?
+            let path = "POST /v1/events/native"
+            let binary = "${auth}Content-Type: application/octet-stream\r\n"
+            assert send(router, path, "", "")?.status == 401
+            assert send(router, path, auth, "")?.status == 415
+            assert send(router, path, "${auth}Content-Type: application/json\r\n", "{}")?.status == 415
+            assert send(router, path, "${binary}Content-Encoding: gzip\r\n", "")?.status == 415
+            assert send(router, path, binary, "{}")?.status == 400
+            assert send(router, path, binary, Vec.filled<u8>(1048577, 255))?.status == 413
+            let frame = std.bytes.Bytes.new()
+            frame.push_str("MLN1")
+            frame.push_u32_le(501)
+            frame.push_byte(5)
+            frame.push_byte(255)
+            frame.push_byte(0)
+            frame.push_byte(0)
+            frame.push_byte(0)
+            frame.push_str("click")
+            frame.push_u64_le(1)
+            frame.push_u64_le(3)
+            frame.push_u64_le(2)
+            frame.push_u64_le(4)
+            let crc = std.hash.crc32(frame.view_of())
+            frame.push_u32_le(crc)
+            let result = send(router, path, binary, frame.view_of())?
+            assert result.status == 200
+            let .Text(text) = result.body else { fail microlytics.core.Error.Invalid }
+            let receipts = std.json.decode<BulkResult>(text)?.receipts
+            assert receipts.len() == 2
+            assert receipts[0].sequence == 1 && receipts[0].accepted == 500
+            assert receipts[1].sequence == 2 && receipts[1].accepted == 1
+            let last = microlytics.core.EventColumns {
+                ids: [501], sessions: [3], actors: [2], occurred_ms: [4], name: "click"
+            }
+            let retry = send(router, "POST /v1/events/columns", auth, std.json.encode(last))?
+            assert retry.status == 200
+            let .Text(json) = retry.body else { fail microlytics.core.Error.Invalid }
+            assert std.json.decode<BulkResult>(json)?.receipts[0].duplicates == 1
+        }
+    }
+}
+
 test "event columns validate before commit and share event IDs with ordinary writes" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("api-columns")?
@@ -238,7 +297,7 @@ test "event columns validate before commit and share event IDs with ordinary wri
             assert send(router, "POST /v1/events", auth, ordinary)?.status == 200
             let ids = Vec.with_capacity<u64>(501)
             for i in 1..=501 { ids.push(i) }
-            let columns = ColumnInput {
+            let columns = microlytics.core.EventColumns {
                 ids, sessions: Vec.filled<u64>(501, 3), actors: Vec.filled<u64>(501, 2),
                 occurred_ms: Vec.filled<u64>(501, 4), name: "click"
             }

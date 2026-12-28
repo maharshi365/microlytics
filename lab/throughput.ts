@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { encodeNative } from "../client/native";
 
 const args = Bun.argv.slice(2);
 const writers = Number(args[0]);
@@ -8,7 +9,8 @@ const events = Number(args[1]);
 const sessionLength = Number(args[2] ?? 1);
 const format = args[3] ?? "bulk";
 const dense = process.env.MICROLYTICS_DENSE === "1";
-assert(!dense || format === "columns", "dense ingestion requires columns");
+const binary = process.env.MICROLYTICS_BINARY_WRITES === "1";
+assert(!dense || format === "columns" || format === "native", "dense ingestion requires columns or native");
 const clients = Number(args[4] ?? 2);
 const memtable = process.env.MICROLYTICS_MEMTABLE_MIB;
 const perWriter = process.env.MICROLYTICS_LAB_MEMTABLES?.split(",");
@@ -22,9 +24,9 @@ const longRun = writers === 1 && dense && sessionLength >= 10;
 assert(args.length <= 5 && [writers, events, sessionLength, clients].every(n => Number.isSafeInteger(n) && n > 0)
     && writers <= 16 && clients <= 16 && events % 10000 === 0 &&
     ((events <= 10000000 && total <= 16000000) || (longRun && total <= 50000000))
-    && (format === "bulk" || format === "columns"),
+    && (format === "bulk" || format === "columns" || format === "native"),
     "expected WRITERS (1..16) EVENTS_PER_WRITER (10000..10000000 in steps of 10000, at most 16M total) " +
-    "[SESSION_LENGTH=1] [FORMAT=bulk|columns] [CLIENTS_PER_WRITER=2 (1..16)]; " +
+    "[SESSION_LENGTH=1] [FORMAT=bulk|columns|native] [CLIENTS_PER_WRITER=2 (1..16)]; " +
     "one dense writer with >=10 events/session permits 50M events");
 
 const sequence = events / 500;
@@ -35,6 +37,7 @@ function payload(index: number) {
     const sessions = ids.map(id => Math.floor((id - 1) / sessionLength) + 1);
     const actors = sessions.map(session => session % 1000 + 1);
     for (const actor of actors) expected.set(actor, (expected.get(actor) ?? 0) + 1);
+    if (format === "native") return encodeNative({ ids, sessions, actors, occurred_ms: ids, name: "click" });
     if (format === "columns") return JSON.stringify({ ids, sessions, actors, occurred_ms: ids, name: "click" });
     const batches = Array.from({ length: 20 }, (_, batch) => ({
         events: Array.from({ length: 500 }, (_, j) => {
@@ -66,13 +69,14 @@ function abort(reason: string) {
 }
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => abort(signal));
 
-async function request(server: Writer, route: string, body?: string, signal = deadline(60000)) {
+type Payload = string | Uint8Array;
+async function request(server: Writer, route: string, body?: Payload, signal = deadline(60000)) {
     signal.throwIfAborted();
     const res = await fetch(`http://127.0.0.1:${server.port}/v1/${route}`, {
         method: body ? "POST" : "GET", body, signal, redirect: "error",
         headers: {
             Authorization: `Bearer ${route === path ? token : admin}`,
-            "Content-Type": "application/json",
+            "Content-Type": body instanceof Uint8Array ? "application/octet-stream" : "application/json",
         },
     });
     if (res.status !== 200) {
@@ -97,6 +101,7 @@ async function start(server: Writer, root: string, recovered: boolean) {
             MICROLYTICS_WRITE_TOKEN: token,
             MICROLYTICS_BULK: "1",
             MICROLYTICS_DENSE: dense && !recovered ? "1" : "0",
+            MICROLYTICS_BINARY_WRITES: binary && !recovered ? "1" : "0",
             MICROLYTICS_COMPACT_MS: "0",
             ...(size !== undefined ? { MICROLYTICS_MEMTABLE_MIB: size } : {}),
         },
@@ -169,7 +174,7 @@ function verify(server: Writer, receipts: Receipt[], retry = false) {
     }
 }
 
-async function measure(bodies: string[]) {
+async function measure(bodies: Payload[]) {
     const latency: number[] = [];
     const perSecond: number[] = [];
     const baseline = servers.map(sample);
@@ -211,7 +216,7 @@ async function measure(bodies: string[]) {
     };
 }
 
-async function recover(server: Writer, root: string, bodies: string[]) {
+async function recover(server: Writer, root: string, bodies: Payload[]) {
     await start(server, root, true);
     // Each SQL scan is limited to ten million rows. Every generated timestamp equals its ID.
     const totals = new Map<number, number>();
@@ -254,7 +259,9 @@ async function recover(server: Writer, root: string, bodies: string[]) {
 }
 
 async function run() {
+    const startEncoding = now();
     const bodies = Array.from({ length: events / 10000 }, (_, i) => payload(i));
+    const prepare_ms = round(now() - startEncoding);
     const root = mkdtempSync("/tmp/microlytics-throughput-");
     try {
         await Promise.all(servers.map(server => start(server, root, false)));
@@ -262,7 +269,7 @@ async function run() {
         await stop(true);
         await Promise.all(servers.map(server => recover(server, root, bodies)));
         aborted.signal.throwIfAborted();
-        return { ...metrics, replayed_duplicates: total, payload_bytes: writers * bodies.reduce((sum, body) => sum + body.length, 0) };
+        return { ...metrics, prepare_ms, binary, replayed_duplicates: total, payload_bytes: writers * bodies.reduce((sum, body) => sum + body.length, 0) };
     } finally {
         aborted.abort();
         try {
