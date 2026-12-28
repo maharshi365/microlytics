@@ -237,7 +237,7 @@ priv fn bulk_batches(req: http.Request) -> Vec<microlytics.core.Batch> fails { m
     batches
 }
 
-priv fn receive(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, req: http.Request)
+priv fn receive(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, req: http.Request, dense: bool)
     -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, microlytics.core.Error } {
     let now = std.sys.Clock.wall().ns
     if now < 0 { fail .Invalid }
@@ -253,7 +253,11 @@ priv fn receive(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, r
         let times = Vec.filled<u64>(batches.len(), ms)
         let receipts = store.with { mut db =>
             if db.is_poisoned() { fail kv.Error.Poisoned }
-            microlytics.core.ingest_group(mut db, scope, batches, times)?
+            if dense && req.route_id == COLUMNS {
+                microlytics.core.ingest_columns(mut db, scope, batches, ms)?
+            } else {
+                microlytics.core.ingest_group(mut db, scope, batches, times)?
+            }
         }
         return http.Response.json(200, BulkResult { receipts })
     }
@@ -274,11 +278,11 @@ priv fn receive(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, r
 }
 
 priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<microlytics.core.ReadView>,
-    scope: microlytics.core.Scope, req: http.Request, recordings: bool, admin: bool) -> http.Response
+    scope: microlytics.core.Scope, req: http.Request, recordings: bool, admin: bool, dense: bool) -> http.Response
     needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, microlytics.core.Error } {
     let route = req.route_id
     if route == EVENTS || route == BULK || route == COLUMNS || route == OTLP || route == LOG_BATCH {
-        return receive(store, scope, req)?
+        return receive(store, scope, req, dense)?
     }
     if route == SCOPE { return http.Response.json(200, scope) }
     if route == 2 {
@@ -323,7 +327,8 @@ priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<micro
 
 pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mutex<microlytics.core.ReadView>,
     scope: microlytics.core.Scope, move token: str, move write_token: Option<str>, recordings: bool,
-    backup: view std.sync.Mutex<microlytics.maintenance.BackupStatus>, move deployment_id: str, writer_only: bool, bulk: bool):
+    backup: view std.sync.Mutex<microlytics.maintenance.BackupStatus>, move deployment_id: str, writer_only: bool, bulk: bool,
+    dense: bool):
     http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/healthz", HEALTH)?
@@ -370,7 +375,7 @@ pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mut
             let response = if route == STATUS {
                 http.Response.json(200, service_status(store, scope, backup, deployment_id, writer_only)?)
             } else {
-                respond(store, view_cache, scope, req, recordings, admin)?
+                respond(store, view_cache, scope, req, recordings, admin, dense)?
             }
             // A concurrent write can poison the WAL while a read is in progress.
             check_store(store)?

@@ -106,6 +106,14 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
         std.sys.Stdio.eprintln("invalid MICROLYTICS_BULK (expected 0 or 1)")
         return 2
     }
+    let .Some(dense) = bulk_enabled(std.sys.Env.var("MICROLYTICS_DENSE")) else {
+        std.sys.Stdio.eprintln("invalid MICROLYTICS_DENSE (expected 0 or 1)")
+        return 2
+    }
+    if dense && !bulk {
+        std.sys.Stdio.eprintln("MICROLYTICS_DENSE requires MICROLYTICS_BULK=1")
+        return 2
+    }
     let configured_bucket: Option<microlytics.remote.Bucket> = if checkpoint_ms != 0 || config.role is .Reader {
         let .Ok(bucket) = try microlytics.remote.bucket_config() else {
             std.sys.Stdio.eprintln("reading or publishing checkpoints requires valid S3 bucket configuration")
@@ -131,7 +139,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, kv.Error, ht
     defer microlytics.maintenance.drop_backup(move backup)
     let listener = listen_with_retry(port.to_u16(), addr)?
     defer std.sys.Net.close(move listener)?
-    provide { microlytics.api.Api(store, cache, scope, move token, move write_token, recordings, backup, std.sys.Env.var("MICROLYTICS_DEPLOYMENT_ID") ?? "", writer_only, bulk) } {
+    provide { microlytics.api.Api(store, cache, scope, move token, move write_token, recordings, backup, std.sys.Env.var("MICROLYTICS_DEPLOYMENT_ID") ?? "", writer_only, bulk, dense) } {
         let .Some(bucket) = configured_bucket else {
             return serve(store, scope, listener, signals, compact_ms, bulk)?
         }
