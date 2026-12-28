@@ -13,6 +13,9 @@ priv const STATUS: u32 = 13
 priv const SQL: u32 = 14
 priv const HEALTH: u32 = 15
 priv const BULK: u32 = 16
+priv const COLUMNS: u32 = 17
+priv const BATCH_ROWS: u64 = 500
+priv const BULK_BATCHES: u64 = 20
 pub const BULK_BYTES: u64 = 4194304
 
 @derive(Copy, std.Json)
@@ -102,7 +105,7 @@ priv fn ack() -> http.Response {
 }
 
 priv fn can_write(route: u32) -> bool {
-    route == EVENTS || route == BULK || route == UPLOAD || route == OTLP || route == LOG_BATCH
+    route == EVENTS || route == BULK || route == COLUMNS || route == UPLOAD || route == OTLP || route == LOG_BATCH
 }
 
 priv fn writer_route(route: u32) -> bool {
@@ -173,6 +176,16 @@ priv struct BatchInput { pub events: Vec<EventInput> }
 priv struct BulkInput { pub batches: Vec<BatchInput> }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ColumnInput {
+    pub ids: Vec<u64>
+    pub sessions: Vec<u64>
+    pub actors: Vec<u64>
+    pub occurred_ms: Vec<u64>
+    pub name: str
+}
+
+@derive(std.Json)
 priv struct BulkResult { pub receipts: Vec<microlytics.core.Receipt> }
 
 priv fn event_batch(move input: BatchInput) -> microlytics.core.Batch {
@@ -186,6 +199,44 @@ priv fn event_batch(move input: BatchInput) -> microlytics.core.Batch {
     microlytics.core.Batch { events }
 }
 
+priv fn column_batches(req: http.Request) -> Vec<microlytics.core.Batch> fails { microlytics.core.Error } {
+    let .Ok(input) = try req.json<ColumnInput>() else { fail .Invalid }
+    let rows = input.ids.len()
+    if rows == 0 || input.sessions.len() != rows || input.actors.len() != rows ||
+        input.occurred_ms.len() != rows { fail .Invalid }
+    if rows > BATCH_ROWS * BULK_BATCHES { fail .Limit }
+    // Bound the shared name before cloning it into each event.
+    if input.name.is_empty() || input.name.len() > 128 { fail .Invalid }
+    let count = (rows + BATCH_ROWS - 1) / BATCH_ROWS
+    let batches = Vec.with_capacity<microlytics.core.Batch>(count)
+    for index in 0..count {
+        let start = index * BATCH_ROWS
+        let end = std.num.min(start + BATCH_ROWS, rows)
+        let events = Vec.with_capacity<microlytics.core.Event>(end - start)
+        for i in start..end {
+            events.push(microlytics.core.Event {
+                id: input.ids[i], session: input.sessions[i], actor: input.actors[i],
+                occurred_ms: input.occurred_ms[i], name: input.name.clone()
+            })
+        }
+        batches.push(microlytics.core.Batch { events })
+    }
+    batches
+}
+
+priv fn bulk_batches(req: http.Request) -> Vec<microlytics.core.Batch> fails { microlytics.core.Error } {
+    let .Ok(input) = try req.json<BulkInput>() else { fail .Invalid }
+    let count = input.batches.len()
+    if count == 0 { fail .Invalid }
+    if count > BULK_BATCHES { fail .Limit }
+    let batches = Vec.with_capacity<microlytics.core.Batch>(count)
+    for batch in move input.batches {
+        if batch.events.len() > BATCH_ROWS { fail .Limit }
+        batches.push(event_batch(move batch))
+    }
+    batches
+}
+
 priv fn receive(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, req: http.Request)
     -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, microlytics.core.Error } {
     let now = std.sys.Clock.wall().ns
@@ -197,17 +248,9 @@ priv fn receive(store: std.sync.Mutex<kv.KvDb>, scope: microlytics.core.Scope, r
         let receipt = store.with { mut db => microlytics.core.ingest(mut db, scope, batch, ms)? }
         return http.Response.json(200, receipt)
     }
-    if req.route_id == BULK {
-        let .Ok(input) = try req.json<BulkInput>() else { fail .Invalid }
-        let count = input.batches.len()
-        if count == 0 { fail .Invalid }
-        if count > 20 { fail .Limit }
-        let batches = Vec.with_capacity<microlytics.core.Batch>(count)
-        for batch in move input.batches {
-            if batch.events.len() > 500 { fail .Limit }
-            batches.push(event_batch(move batch))
-        }
-        let times = Vec.filled<u64>(count, ms)
+    if req.route_id == BULK || req.route_id == COLUMNS {
+        let batches = if req.route_id == COLUMNS { column_batches(req)? } else { bulk_batches(req)? }
+        let times = Vec.filled<u64>(batches.len(), ms)
         let receipts = store.with { mut db =>
             if db.is_poisoned() { fail kv.Error.Poisoned }
             microlytics.core.ingest_group(mut db, scope, batches, times)?
@@ -234,7 +277,9 @@ priv fn respond(store: std.sync.Mutex<kv.KvDb>, view_cache: std.sync.Mutex<micro
     scope: microlytics.core.Scope, req: http.Request, recordings: bool, admin: bool) -> http.Response
     needs { std.sys.Fs, std.sys.Clock } fails { kv.Error, microlytics.core.Error } {
     let route = req.route_id
-    if route == EVENTS || route == BULK || route == OTLP || route == LOG_BATCH { return receive(store, scope, req)? }
+    if route == EVENTS || route == BULK || route == COLUMNS || route == OTLP || route == LOG_BATCH {
+        return receive(store, scope, req)?
+    }
     if route == SCOPE { return http.Response.json(200, scope) }
     if route == 2 {
         let .Ok(q) = try req.json<microlytics.core.Query>() else { fail .Invalid }
@@ -285,7 +330,10 @@ pub layer Api(store: view std.sync.Mutex<kv.KvDb>, view_cache: view std.sync.Mut
         b.add(.Get, "/v1/scope", SCOPE)?
         b.add(.Get, "/v1/status", STATUS)?
         b.add(.Post, "/v1/events", EVENTS)?
-        if bulk { b.add(.Post, "/v1/events/bulk", BULK)? }
+        if bulk {
+            b.add(.Post, "/v1/events/bulk", BULK)?
+            b.add(.Post, "/v1/events/columns", COLUMNS)?
+        }
         b.add(.Post, "/v1/query", 2)?
         b.add(.Post, "/v1/sql", SQL)?
         b.add(.Post, "/v1/timeline", 3)?

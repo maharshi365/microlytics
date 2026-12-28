@@ -126,6 +126,7 @@ test "event ingestion rejects spoofed metadata and duplicate fields before stori
         provide { Api(store, cache, scope, move token, .None, false, backup, "", false, false) } {
             let router = http.compile_app()?
             assert send(router, "POST /v1/events/bulk", auth, "{}")?.status == 404
+            assert send(router, "POST /v1/events/columns", auth, "{}")?.status == 404
             let path = "POST /v1/events"
             let fields = "\"actor\":2,\"session\":3,\"occurred_ms\":4,\"name\":\"click\""
             let first = "{\"id\":1,$fields}"
@@ -199,6 +200,69 @@ test "bulk events commit atomically and return ordered receipts to writers" {
             let .Text(json) = retry.body else { fail microlytics.core.Error.Invalid }
             let repeated = std.json.decode<BulkResult>(json)?.receipts
             assert repeated.len() == 2 && repeated[0].duplicates == 1 && repeated[1].duplicates == 1
+        }
+    }
+}
+
+test "event columns validate before commit and share event IDs with ordinary writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-columns")?
+        defer std.r#test.TempDir.close(move dir)?
+        let scope = microlytics.core.Scope { project: 1, environment: 1 }
+        let store = std.sync.Mutex.new(kv.KvDb.open(dir.path())?)
+        defer close_store(move store)?
+        let cache = std.sync.Mutex.new(microlytics.core.reader_for(scope))
+        defer close_cache(move cache)
+        let backup = std.sync.Mutex.new(microlytics.maintenance.BackupStatus {})
+        defer microlytics.maintenance.drop_backup(move backup)
+        let writer = "write-01234567890123456789"
+        let auth = "Authorization: Bearer $writer\r\n"
+        provide { Api(store, cache, scope, "admin-01234567890123456789", .Some(move writer), false, backup, "", true, true) } {
+            let router = http.compile_app()?
+            let path = "POST /v1/events/columns"
+            let fields = "\"ids\":[1],\"sessions\":[3],\"actors\":[2],\"occurred_ms\":[4],\"name\":\"click\""
+            let one = "{$fields}"
+            assert send(router, path, "", one)?.status == 401
+            for bad in ["{$fields,\"properties\":null}", "{$fields,\"ids\":[1]}",
+                "{\"ids\":[],\"sessions\":[],\"actors\":[],\"occurred_ms\":[],\"name\":\"click\"}",
+                one.replace("[3]", "[]"), one.replace("[2]", "[2,2]"), one.replace("[4]", "[]"),
+                one.replace("click", ""), one.replace("[1]", "[0]")] {
+                assert send(router, path, auth, bad)?.status == 400
+            }
+            let many = std.text.join(Vec.filled<str>(10000, "999"), ",")
+            let large = "{\"ids\":[$many],\"sessions\":[$many],\"actors\":[$many],\"occurred_ms\":[$many],\"name\":\"click\"}"
+            assert send(router, path, auth, large.replace("]", ",1]"))?.status == 413
+            let padding = std.text.from_utf8(Vec.filled<u8>(1048576 - large.len(), 32))?
+            assert send(router, path, auth, "$large$padding ")?.status == 413
+            let ordinary = "{\"events\":[{\"id\":1,\"actor\":2,\"session\":3,\"occurred_ms\":4,\"name\":\"click\"}]}"
+            assert send(router, "POST /v1/events", auth, ordinary)?.status == 200
+            let ids = Vec.with_capacity<u64>(501)
+            for i in 1..=501 { ids.push(i) }
+            let columns = ColumnInput {
+                ids, sessions: Vec.filled<u64>(501, 3), actors: Vec.filled<u64>(501, 2),
+                occurred_ms: Vec.filled<u64>(501, 4), name: "click"
+            }
+            columns.ids[500] = 0
+            assert send(router, path, auth, std.json.encode(columns))?.status == 400
+            columns.ids[500] = 501
+            let result = send(router, path, auth, std.json.encode(columns))?
+            assert result.status == 200
+            let .Text(text) = result.body else { fail microlytics.core.Error.Invalid }
+            let receipts = std.json.decode<BulkResult>(text)?.receipts
+            assert receipts.len() == 2
+            assert receipts[0].sequence == 2 && receipts[0].accepted == 499 && receipts[0].duplicates == 1
+            assert receipts[1].sequence == 3 && receipts[1].accepted == 1
+            let last = ordinary.replace("\"id\":1", "\"id\":501")
+            let replay = send(router, "POST /v1/events", auth, last)?
+            assert replay.status == 200
+            let .Text(json) = replay.body else { fail microlytics.core.Error.Invalid }
+            assert std.json.decode<microlytics.core.Receipt>(json)?.duplicates == 1
+            assert send(router, path, auth, one.replace("click", "view"))?.status == 409
+            let maximum = send(router, path, auth, "$large$padding")?
+            assert maximum.status == 200
+            let .Text(payload) = maximum.body else { fail microlytics.core.Error.Invalid }
+            let full = std.json.decode<BulkResult>(payload)?.receipts
+            assert full.len() == 20 && full[0].accepted == 1 && full[19].duplicates == 500
         }
     }
 }
