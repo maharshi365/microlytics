@@ -5,6 +5,8 @@ import { readFileSync } from "node:fs";
 const [n, batch, clients] = Bun.argv.slice(2).map(Number);
 const format = Bun.argv[5] ?? "rows";
 const sessionLength = Number(Bun.argv[6] ?? 1);
+const actorCount = Number(process.env.MICROLYTICS_LAB_ACTORS ?? 1000);
+assert(Number.isSafeInteger(actorCount) && actorCount >= 1 && actorCount <= 20000);
 const projects = Number(Bun.argv[7] ?? 1);
 const projected = Bun.env.MICROLYTICS_LAB_PROJECTION === "1";
 const table = `default.microlytics_lab_${randomUUID().replaceAll("-", "")}`;
@@ -77,12 +79,12 @@ async function run() {
     const tables = Array.from({ length: projects }, (_, i) => i ? `${table}_${i}` : table);
     const insert = format === "rows" ? "FORMAT JSONEachRow" :
         `(id, session, actor, occurred_ms) FORMAT ${format === "native" ? "Native" : "JSONColumns"}`;
-    const expected = Array.from({ length: 1000 }, (_, i) => ({ actor: i + 1, count: 0 }));
+    const expected = Array.from({ length: actorCount }, (_, i) => ({ actor: i + 1, count: 0 }));
     const bodies = Array.from({ length: n / batch }, (_, i) => {
         const rows = Array.from({ length: batch }, (_, j) => {
             const id = i * batch + j + 1;
             const session = 1 + Math.floor((id - 1) / sessionLength);
-            const actor = 1 + session % 1000;
+            const actor = 1 + session % actorCount;
             expected[actor - 1].count++;
             return { id, session, actor, name: "click", occurred_ms: id };
         });
@@ -143,7 +145,7 @@ async function run() {
         const base = sample().cpu_ms;
         const ms = await benchmark(sql + settings, groups);
         const warm = { ...sample(base), latency_ms: latency(ms) };
-        let filtered, top10, distinct;
+        let filtered, top10, distinct, window;
         if (process.env.MICROLYTICS_LAB_GROUPING === "1") {
             stage = "name-filtered grouping";
             const direct = sql.replace(" GROUP BY", " WHERE name = 'click' GROUP BY");
@@ -154,6 +156,13 @@ async function run() {
                 GROUP BY actor HAVING count(*) >= 2 ORDER BY count(*) DESC, actor ASC LIMIT 10`, top));
             stage = "distinct actors";
             distinct = latency(await benchmark(`SELECT count(DISTINCT actor) AS count FROM ${table}`, [{ count: groups.length }]));
+            stage = "one percent time window";
+            const startMs = Math.floor(n * 0.47) + 13;
+            const endMs = startMs + Math.floor(n / 100);
+            const within = expected.map(({ actor }) => ({ actor, count: 0 }));
+            for (let id = startMs; id < endMs; id++) within[Math.ceil(id / sessionLength) % actorCount].count++;
+            window = latency(await benchmark(sql.replace(" GROUP BY",
+                ` WHERE occurred_ms >= ${startMs} AND occurred_ms < ${endMs} GROUP BY`), within.filter(r => r.count)));
         }
         let projection;
         if (projected) {
@@ -169,7 +178,7 @@ async function run() {
         for (const target of tables) {
             const integrity = await request(`SELECT count(), uniqExact(id), countIf(
                 id < 1 OR id > ${n} OR session != intDiv(id - 1, ${sessionLength}) + 1 OR
-                actor != session % 1000 + 1 OR occurred_ms != id OR name != 'click') FROM ${target}`);
+                actor != session % ${actorCount} + 1 OR occurred_ms != id OR name != 'click') FROM ${target}`);
             assert.equal(integrity.trim(), `${n}\t${n}\t0`);
         }
         return {
@@ -177,7 +186,7 @@ async function run() {
             payload_bytes: projects * bodies.reduce((sum, body) => sum + body.length, 0),
             ingest: { eps: Math.round(n * projects * 1000 / (end - begin)), latency_ms: latency(ingest), ...ingestion },
             cold: { ms: cold },
-            warm, filtered, top10, distinct, projection,
+            actorCount, warm, filtered, top10, distinct, window, projection,
         };
     } finally {
         for (const target of tables) assert.equal(await request(`DROP TABLE IF EXISTS ${target} SYNC`, true), "");

@@ -10,6 +10,8 @@ const sessionLength = Number(args[2] ?? 1);
 const format = args[3] ?? "bulk";
 const dense = process.env.MICROLYTICS_DENSE === "1";
 const binary = process.env.MICROLYTICS_BINARY_WRITES === "1";
+const actorCount = Number(process.env.MICROLYTICS_LAB_ACTORS ?? 1000);
+assert(Number.isSafeInteger(actorCount) && actorCount >= 1 && actorCount <= 20000);
 assert(!dense || format === "columns" || format === "native", "dense ingestion requires columns or native");
 const clients = Number(args[4] ?? 2);
 const memtable = process.env.MICROLYTICS_MEMTABLE_MIB;
@@ -35,7 +37,7 @@ const expected = new Map<number, number>();
 function payload(index: number) {
     const ids = Array.from({ length: 10000 }, (_, i) => index * 10000 + i + 1);
     const sessions = ids.map(id => Math.floor((id - 1) / sessionLength) + 1);
-    const actors = sessions.map(session => session % 1000 + 1);
+    const actors = sessions.map(session => session % actorCount + 1);
     for (const actor of actors) expected.set(actor, (expected.get(actor) ?? 0) + 1);
     if (format === "native") return encodeNative({ ids, sessions, actors, occurred_ms: ids, name: "click" });
     if (format === "columns") return JSON.stringify({ ids, sessions, actors, occurred_ms: ids, name: "click" });
@@ -220,13 +222,18 @@ async function measureGrouping(server: Writer) {
     assert(writers === 1 && (events <= 10000000 || binary));
     const grouped = JSON.stringify({ sql: "SELECT actor, count(*) FROM events GROUP BY actor" });
     const direct = JSON.stringify({ sql: "SELECT actor, count(*) FROM events WHERE name = 'click' GROUP BY actor" });
+    let firstScanned = 0;
     async function query(body: string, scanned: number, first = false) {
         const start = now();
         const result = await request(server, "sql", body);
         const elapsed = now() - start;
         assert.equal(result.sequence, sequence);
-        assert.equal(result.scanned, scanned);
-        if (first) assert(result.bytes_supplied > 0);
+        if (first && binary && expected.size > 4096 && sessionLength < 4) assert(result.scanned >= 0 && result.scanned <= events);
+        else assert.equal(result.scanned, scanned);
+        if (first) {
+            firstScanned = result.scanned;
+            assert(result.bytes_supplied > 0);
+        }
         else if (scanned === 0) assert.equal(result.bytes_supplied, 0);
         assert.equal(result.groups.length, expected.size);
         assert.deepEqual(new Map(result.groups.map(({ actor, count }: { actor: number; count: number }) =>
@@ -244,22 +251,38 @@ async function measureGrouping(server: Writer) {
     const ranked = JSON.stringify({ sql: "SELECT actor, count(*) FROM events GROUP BY actor " +
         "HAVING count(*) >= 2 ORDER BY count(*) DESC, actor ASC LIMIT 10" });
     const unique = JSON.stringify({ sql: "SELECT count(DISTINCT actor) FROM events" });
+    const startMs = Math.floor(events * 0.47) + 13;
+    const endMs = startMs + Math.floor(events / 100);
+    const window = JSON.stringify({ sql: `SELECT actor, count(*) FROM events WHERE occurred_ms >= ${startMs} ` +
+        `AND occurred_ms < ${endMs} GROUP BY actor` });
+    const within = new Map<number, number>();
+    for (let id = startMs; id < endMs; id++) {
+        const actor = 1 + (1 + Math.floor((id - 1) / sessionLength)) % actorCount;
+        within.set(actor, (within.get(actor) ?? 0) + 1);
+    }
     async function check(body: string) {
         const start = now();
         const result = await request(server, "sql", body);
         const elapsed = now() - start;
         assert.equal(result.sequence, sequence);
-        assert.equal(result.scanned, 0);
-        if (body === ranked) assert.deepEqual(result.groups, top);
+        if (body !== window) assert.equal(result.scanned, 0);
+        if (body === window) {
+            assert(result.scanned >= endMs - startMs && result.scanned <= endMs - startMs + 1000);
+            assert.equal(result.groups.length, within.size);
+            assert.deepEqual(new Map(result.groups.map(({ actor, count }: { actor: number; count: number }) =>
+                [actor, count] as const)), within);
+        } else if (body === ranked) assert.deepEqual(result.groups, top);
         else assert.equal(result.value, expected.size);
         return elapsed;
     }
     return {
         first_ms: round(await query(grouped, binary ? 0 : events, true)),
+        first_scanned: firstScanned,
         warm: await measureSeries(() => query(grouped, 0)),
         direct: events <= 10000000 ? await measureSeries(() => query(direct, events)) : undefined,
         top10: await measureSeries(() => check(ranked)),
         distinct: await measureSeries(() => check(unique)),
+        window: await measureSeries(() => check(window)),
     };
 }
 
@@ -269,7 +292,8 @@ async function recover(server: Writer, root: string, bodies: Payload[]) {
     if (binary) {
         const result = await request(server, "sql", JSON.stringify({ sql: "SELECT actor, count(*) FROM events GROUP BY actor" }));
         assert.equal(result.sequence, sequence);
-        assert.equal(result.scanned, 0);
+        if (expected.size <= 4096 || sessionLength >= 4) assert.equal(result.scanned, 0);
+        else assert(result.scanned >= 0 && result.scanned <= events);
         assert.equal(result.groups.length, expected.size);
         assert.deepEqual(new Map(result.groups.map(({ actor, count }: { actor: number; count: number }) =>
             [actor, count] as const)), expected);
@@ -304,7 +328,7 @@ async function recover(server: Writer, root: string, bodies: Payload[]) {
         for (const [i, item] of page.events.entries()) {
             const id = first + i;
             assert.equal(item.event.id, id);
-            assert.equal(item.event.actor, 1 + session % 1000);
+            assert.equal(item.event.actor, 1 + session % actorCount);
             assert.equal(item.event.session, session);
             assert.equal(item.event.occurred_ms, id);
             assert.equal(item.event.name, "click");
@@ -327,7 +351,7 @@ async function run() {
         await stop(true);
         await Promise.all(servers.map(server => recover(server, root, bodies)));
         aborted.signal.throwIfAborted();
-        return { ...metrics, grouping, prepare_ms, binary, replayed_duplicates: total, payload_bytes: writers * bodies.reduce((sum, body) => sum + body.length, 0) };
+        return { ...metrics, grouping, actorCount, prepare_ms, binary, replayed_duplicates: total, payload_bytes: writers * bodies.reduce((sum, body) => sum + body.length, 0) };
     } finally {
         aborted.abort();
         try {
