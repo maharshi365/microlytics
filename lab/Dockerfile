@@ -49,6 +49,6 @@ COPY --from=compiler /usr/local/bin/microlytics /usr/local/bin/sender /usr/local
 COPY --from=compiler /usr/local/bin/log-parity /usr/local/bin/log-parity
 COPY --from=compiler /usr/local/bin/actors /usr/local/bin/actors
 COPY lab/mixed.sh /usr/local/bin/mixed.sh
-COPY lab/load.ts lab/recovery.ts lab/instances.ts lab/update.sh lab/update_test.ts lab/sql_parity.ts /tmp/
+COPY lab/load.ts lab/recovery.ts lab/instances.ts lab/resources.ts lab/update.sh lab/update_test.ts lab/sql_parity.ts /tmp/
 RUN sed -i 's/\r$//' /usr/local/bin/mixed.sh /tmp/update.sh
 ENTRYPOINT ["/usr/local/bin/lab"]

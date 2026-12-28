@@ -78,6 +78,17 @@ services:
         condition: service_completed_successfully
     environment: *archive-environment
     entrypoint: ["bun", "/tmp/instances.ts"]
+  resources:
+    profiles: [resources]
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment: *archive-environment
+    entrypoint: ["bun", "/tmp/resources.ts"]
+    command: ["100000", "500", "4"]
   mixed:
     profiles: [mixed]
     build:
