@@ -3,6 +3,44 @@ namespace microlytics.custom
 priv struct SqlCase {
     sql: str
     expected: Vec<Vec<str>>
+    metadata_only: bool = false
+}
+
+priv fn snapshot_cases(appended: bool) -> Vec<SqlCase> {
+    [
+        SqlCase {
+            sql: "SELECT COUNT(*) FROM ledger"
+            expected: if appended { [["8"]] } else { [["5"]] }
+            metadata_only: true
+        },
+        SqlCase {
+            sql: "SELECT COUNT(*) FROM ledger LIMIT 1 OFFSET 1"
+            expected: []
+            metadata_only: true
+        },
+        SqlCase {
+            sql: "SELECT 1 FROM ledger LIMIT 3 OFFSET 4"
+            expected: if appended { [["1"], ["1"], ["1"]] } else { [["1"]] }
+        },
+        SqlCase {
+            sql: "SELECT units, label FROM ledger WHERE active = 'true' AND units >= 2 ORDER BY units, label"
+            expected: if appended { [["2", "b"], ["5", "aa"], ["5", "aa"], ["9", "O'Neil"]] }
+                else { [["2", "b"], ["5", "aa"]] }
+        },
+        SqlCase {
+            sql: "SELECT active, label FROM ledger WHERE label LIKE 'b%' OR units < -1 ORDER BY units, active"
+            expected: if appended { [["false", ""], ["true", "b"], ["false", "b"], ["true", "b"]] }
+                else { [["false", ""], ["true", "b"], ["true", "b"]] }
+        },
+    ]
+}
+
+priv fn ledger_rows(table: microlytics.core.ObjectTable, origin: Map<str, Vec<u8>>, sample: SqlCase)
+    -> Vec<Vec<str>> needs { std.sys.Fs } fails { microlytics.core.Error, std.NotFound } {
+    table.sql(sample.sql) { key, offset, length =>
+        assert !sample.metadata_only
+        origin.get(key)?.slice(offset, offset + length)
+    }?
 }
 
 priv fn ledger_cases() -> Vec<SqlCase> {
@@ -58,6 +96,8 @@ test "persisted SQL matches independent ledger rows after append and reopen with
             ]
         }
         for path in ["plain", "indexed"] {
+            let origin = Map.new<str, Vec<u8>>()
+            let first: Vec<u8> = []
             {
                 let db = microlytics.core.Engine.open(path)?
                 defer microlytics.core.Engine.close(move db)?
@@ -78,6 +118,10 @@ test "persisted SQL matches independent ledger rows after append and reopen with
                     .Text(["aa", "b"]), .Signed([0, 2]), .Boolean([false, true])
                 ] })?
                 assert db.sql("SELECT units FROM ledger WHERE label = 'aa' ORDER BY units")? == [["0"], ["5"]]
+                first = db.export_table("ledger") { key, bytes => origin.insert(key.clone(), bytes.to_vec()) }?
+                for sample in snapshot_cases(false) {
+                    assert db.sql(sample.sql)? == sample.expected
+                }
             }
             {
                 let db = microlytics.core.Engine.open(path)?
@@ -88,10 +132,19 @@ test "persisted SQL matches independent ledger rows after append and reopen with
             }
             let db = microlytics.core.Engine.open(path)?
             defer microlytics.core.Engine.close(move db)?
-            for sample in ledger_cases() {
+            let latest = db.export_table("ledger") { key, bytes => origin.insert(key.clone(), bytes.to_vec()) }?
+            let table = microlytics.core.ObjectTable.open(pinned(latest), latest)?
+            let previous = microlytics.core.ObjectTable.open(pinned(first), first)?
+            for sample in snapshot_cases(false) {
+                assert ledger_rows(previous, origin, sample)? == sample.expected
+            }
+            let cases = ledger_cases()
+            cases.append_cloned(snapshot_cases(true))
+            for sample in cases {
                 let rows = microlytics.core.execute_select(data, "ledger", sample.sql)?
                 assert rows == sample.expected
                 assert db.sql(sample.sql)? == rows
+                assert ledger_rows(table, origin, sample)? == rows
             }
             for sql in [
                 "SELECT SUM(label) FROM ledger",
