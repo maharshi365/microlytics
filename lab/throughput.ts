@@ -218,23 +218,31 @@ async function measure(bodies: Payload[]) {
 
 async function measureGrouping(server: Writer) {
     assert(writers === 1 && events <= 10000000);
-    const body = JSON.stringify({ sql: "SELECT actor, count(*) FROM events GROUP BY actor" });
-    const times: number[] = [];
-    let first_ms = 0;
-    for (let i = 0; i <= 200; i++) {
+    const grouped = JSON.stringify({ sql: "SELECT actor, count(*) FROM events GROUP BY actor" });
+    const direct = JSON.stringify({ sql: "SELECT actor, count(*) FROM events WHERE name = 'click' GROUP BY actor" });
+    async function query(body: string, scanned: number) {
         const start = now();
         const result = await request(server, "sql", body);
         const elapsed = now() - start;
-        if (i === 0) first_ms = round(elapsed);
-        else times.push(elapsed);
         assert.equal(result.sequence, sequence);
-        assert.equal(result.scanned, events);
+        assert.equal(result.scanned, scanned);
+        if (scanned === 0) assert.equal(result.bytes_supplied, 0);
         assert.equal(result.groups.length, expected.size);
         assert.deepEqual(new Map(result.groups.map(({ actor, count }: { actor: number; count: number }) =>
             [actor, count] as const)), expected);
+        return elapsed;
     }
-    times.sort((a, b) => a - b);
-    return { first_ms, p50_ms: round(times[99]), p95_ms: round(times[189]), p99_ms: round(times[197]) };
+    async function measureSeries(body: string, scanned: number) {
+        const times: number[] = [];
+        for (let i = 0; i < 200; i++) times.push(await query(body, scanned));
+        times.sort((a, b) => a - b);
+        return { p50_ms: round(times[99]), p95_ms: round(times[189]), p99_ms: round(times[197]) };
+    }
+    return {
+        first_ms: round(await query(grouped, events)),
+        warm: await measureSeries(grouped, 0),
+        direct: await measureSeries(direct, events),
+    };
 }
 
 async function recover(server: Writer, root: string, bodies: Payload[]) {

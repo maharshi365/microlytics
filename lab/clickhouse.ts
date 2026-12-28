@@ -93,8 +93,8 @@ async function run() {
         return rows.map(r => JSON.stringify(r)).join("\n") + "\n";
     });
     const sql = `SELECT actor, count(*) AS count FROM ${table} GROUP BY actor ORDER BY actor FORMAT JSON`;
-    async function query() {
-        return JSON.parse(await request(sql)).data;
+    async function query(statement = sql) {
+        return JSON.parse(await request(statement)).data;
     }
 
     sample();
@@ -135,6 +135,20 @@ async function run() {
             ms.push(now() - t);
             assert.deepEqual(result, groups);
         }
+        const warm = { ...sample(base), latency_ms: latency(ms) };
+        let filtered;
+        if (process.env.MICROLYTICS_LAB_GROUPING === "1") {
+            stage = "name-filtered grouping";
+            const direct = sql.replace(" GROUP BY", " WHERE name = 'click' GROUP BY");
+            const times: number[] = [];
+            for (let i = 0; i < 200; i++) {
+                const t = now();
+                const result = await query(direct);
+                times.push(now() - t);
+                assert.deepEqual(result, groups);
+            }
+            filtered = latency(times);
+        }
         stage = "verify IDs";
         for (const target of tables) {
             const integrity = await request(`SELECT count(), uniqExact(id), countIf(
@@ -147,7 +161,7 @@ async function run() {
             payload_bytes: projects * bodies.reduce((sum, body) => sum + body.length, 0),
             ingest: { eps: Math.round(n * projects * 1000 / (end - begin)), latency_ms: latency(ingest), ...ingestion },
             cold: { ms: cold },
-            warm: { ...sample(base), latency_ms: latency(ms) },
+            warm, filtered,
         };
     } finally {
         for (const target of tables) assert.equal(await request(`DROP TABLE IF EXISTS ${target} SYNC`, true), "");
