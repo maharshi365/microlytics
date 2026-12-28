@@ -1,0 +1,76 @@
+namespace microlytics.core
+
+test "large segment scans merge decimal keys in sequence order and stop at gaps" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("segments-order")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let index = read_totals(segment_fixture([7], 1), 1)?
+        let writes = kv.WriteBatch.new()
+        for i in 1..600 {
+            if i != 99 { writes.put("totals/$i", segment_fixture([7, i + 100], 3)) }
+        }
+        db.write_batch(writes)?
+        load_segments(mut db, "", 600, mut index)?
+        assert index.through == 99 && index.counts.lookup(7) == .Some(99)
+        assert index.counts.lookup(200).is_none()
+        let repair = kv.WriteBatch.new()
+        repair.put("totals/99", segment_fixture([7, 199], 3))
+        db.write_batch(repair)?
+        load_segments(mut db, "", 600, mut index)?
+        assert index.through == 600 && index.counts.lookup(7) == .Some(600)
+        assert index.counts.lookup(200) == .Some(2) && index.rows == 1798
+    }
+}
+
+priv fn segment_fixture(ids: [u64], rows: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(1)
+    out.push_u64_le(rows)
+    for i in 0..ids.len() {
+        out.push_u64_le(ids[i])
+        out.push_u32_le((i + 1).to_u32())
+    }
+    let checksum = std.hash.crc32(out.view_of())
+    out.push_u32_le(checksum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "actor segments reject corrupt data and duplicate small or large ids before retry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actor-segments")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let high = std.u64.MAX
+        let first = segment_fixture([1, 65537, high], 6)
+        let second = segment_fixture([high, 1, 65537], 6)
+        let bad_crc = second.clone()
+        bad_crc[16] = 5
+        let invalid = [bad_crc, segment_fixture([high, 1, 65537], 7),
+            segment_fixture([high, 0, 65537], 6), segment_fixture([1, high, 1], 6),
+            segment_fixture([high, 1, high], 6)]
+        let writes = kv.WriteBatch.new()
+        writes.put("totals/1", first)
+        db.write_batch(writes)?
+        for bad in invalid {
+            let index = read_totals(segment_fixture([1], 1), 1)?
+            let damage = kv.WriteBatch.new()
+            damage.put("totals/2", bad)
+            db.write_batch(damage)?
+            for attempt in 0..2 {
+                assert try { load_segments(mut db, "", 3, mut index)?; false } catch { Error.Corrupt => true, _ => ? }
+                assert index.through == 1 && index.rows == 1 && index.projected_rows == 1
+                assert index.counts.len() == 1 && index.counts.lookup(1) == .Some(1)
+            }
+            let repair = kv.WriteBatch.new()
+            repair.put("totals/2", second)
+            db.write_batch(repair)?
+            assert load_segments(mut db, "", 3, mut index)? == first.len() + second.len()
+            assert index.through == 3 && index.rows == 13 && index.projected_rows == 13
+            assert index.counts.len() == 3 && index.counts.lookup(1) == .Some(4)
+            assert index.counts.lookup(65537) == .Some(5) && index.counts.lookup(high) == .Some(4)
+        }
+    }
+}

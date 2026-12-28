@@ -4,7 +4,10 @@ namespace microlytics.core
 // stable write as the rows. A later unindexed suffix remains queryable.
 priv const TOTAL_ACTORS: u64 = 4096
 
-priv fn read_totals(data: [u8], current: u64) -> ActorIndex fails { Error } {
+@derive(Copy)
+priv struct TotalsHeader { through: u64, rows: u64, groups: u64 }
+
+priv fn totals_header(data: [u8], current: u64) -> TotalsHeader fails { Error } {
     if data.len() < 32 || data.len() > 20 + TOTAL_ACTORS * 12 || (data.len() - 20) % 12 != 0 ||
         std.bytes.load_u32_le(data, data.len() - 4) != std.hash.crc32(data[0..data.len() - 4]) { fail .Corrupt }
     let through = std.bytes.load_u64_le(data, 0)
@@ -12,7 +15,14 @@ priv fn read_totals(data: [u8], current: u64) -> ActorIndex fails { Error } {
     if through == 0 || through > current || through > 100000 || rows < through || rows > through * 500 {
         fail .Corrupt
     }
-    let n = (data.len() - 20) / 12
+    TotalsHeader { through, rows, groups: (data.len() - 20) / 12 }
+}
+
+priv fn read_totals(data: [u8], current: u64) -> ActorIndex fails { Error } {
+    let header = totals_header(data, current)?
+    let through = header.through
+    let rows = header.rows
+    let n = header.groups
     let index = ActorIndex { through, rows, projected_rows: rows, counts: Map.with_capacity(n) }
     let sum: u64 = 0
     for i in 0..n {
@@ -83,26 +93,131 @@ priv fn update_totals(mut db: kv.KvDb, mut tx: Ingestion, root: str, initial: u6
     tx.writes.put(key, out.view_of())
 }
 
+@derive(Copy)
+priv struct SegmentCount { end: u64 = 0, count: u64 = 0 }
+
+// Decimal sequence keys sort lexically. Keep offsets into one bounded buffer
+// so we can validate and merge in commit order without a point read per key.
+priv struct SegmentBuffer {
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    offsets: Vec<u64> = []
+    lengths: Vec<u64> = []
+    overflow: bool = false
+}
+
+priv fn collect_segments(mut db: kv.KvDb, root: str, first: u64, end: u64)
+    -> SegmentBuffer needs { std.sys.Fs } fails { kv.Error, Error } {
+    let prefix = "${root}totals/"
+    let buffer = SegmentBuffer { offsets: Vec.filled(end - first, 0), lengths: Vec.filled(end - first, 0) }
+    let invalid = false
+    db.scan_prefix_each_while(prefix) { key, data =>
+        if key.len() <= prefix.len() || key.len() > prefix.len() + 5 || key[prefix.len()] == '0' {
+            invalid = true
+            false
+        } else {
+            let seq: u64 = 0
+            for i in prefix.len()..key.len() {
+                if !std.text.is_ascii_digit(key[i]) { invalid = true; break }
+                seq = seq * 10 + (key[i] - '0').to_u64()
+            }
+            if !invalid && seq >= first && seq < end {
+                if data.is_empty() || buffer.lengths[seq - first] != 0 { invalid = true }
+                else if data.len() > 33554432 - buffer.data.len() { buffer.overflow = true }
+                else {
+                    buffer.offsets[seq - first] = buffer.data.len()
+                    buffer.lengths[seq - first] = data.len()
+                    buffer.data.push_bytes(data)
+                }
+            }
+            !invalid && !buffer.overflow
+        }
+    }?
+    if invalid { fail Error.Corrupt }
+    move buffer
+}
+
 priv fn load_segments(mut db: kv.KvDb, root: str, current: u64, mut index: ActorIndex)
     -> u64 needs { std.sys.Fs } fails { kv.Error, Error } {
     let bytes: u64 = 0
-    while index.through < current && index.through < 100000 {
-        let .Some(data) = db.get("${root}totals/${index.through}")? else { break }
-        let part = read_totals(data, std.num.min(20, current - index.through))?
-        bytes += data.len()
-        if bytes > 33554432 { break }
-        for i in 0..part.counts.len() {
-            let slot = index.counts.ensure(part.counts.keys_view()[i], 0)
-            if slot >= MAX_INDEX_ACTORS {
-                index = ActorIndex { bypass: true }
-                return bytes
-            }
-            let amount = part.counts.values_view()[i]
-            index.counts.with_value_mut(slot) { mut count => count += amount }
-        }
-        index.rows += part.rows
-        index.projected_rows += part.rows
-        index.through += part.through
+    let through = index.through
+    let rows: u64 = 0
+    let actors = index.counts.len()
+    let dense: Vec<SegmentCount> = []
+    let sparse = Map.new<u64, SegmentCount>()
+    let buffer = SegmentBuffer {}
+    if current - through > 512 && through < 100000 {
+        buffer = collect_segments(mut db, root, through, std.num.min(current, 100000))?
+        if buffer.overflow { buffer = SegmentBuffer {} }
     }
+    while through < current && through < 100000 {
+        let direct: Vec<u8> = []
+        if buffer.lengths.is_empty() {
+            let .Some(value) = db.get("${root}totals/$through")? else { break }
+            direct = move value
+        }
+        let data = if buffer.lengths.is_empty() { direct.view_of() } else {
+            let offset = buffer.offsets[through - index.through]
+            let len = buffer.lengths[through - index.through]
+            if len == 0 { break }
+            buffer.data.view_of()[offset..offset + len]
+        }
+        let limit = std.num.min(20, current - through)
+        if data.len() > 33554432 - bytes {
+            read_totals(data, limit)?
+            bytes += data.len()
+            break
+        }
+        let part = totals_header(data, limit)?
+        bytes += data.len()
+        through += part.through
+        rows += part.rows
+        if dense.is_empty() {
+            let size = std.num.min(current - index.through, 32) * 512
+            dense = Vec.filled(size, SegmentCount {})
+        }
+        // A segment's end sequence is unique. Keep it with the running count
+        // to detect duplicates without rebuilding a set for each segment.
+        let sum: u64 = 0
+        for i in 0..part.groups {
+            let actor = std.bytes.load_u64_le(data, 16 + i * 12)
+            let count = std.bytes.load_u32_le(data, 24 + i * 12).to_u64()
+            if actor == 0 || count == 0 { fail Error.Corrupt }
+            sum += count
+            if actor < dense.len() {
+                let old = dense[actor]
+                if old.end == through { fail Error.Corrupt }
+                if old.end == 0 && !index.counts.contains(actor) { actors += 1 }
+                dense[actor] = SegmentCount { end: through, count: old.count + count }
+            } else {
+                let slot = sparse.ensure(actor, SegmentCount {})
+                let last = sparse.values_view()[slot].end
+                if last == through { fail Error.Corrupt }
+                if last == 0 && !index.counts.contains(actor) { actors += 1 }
+                sparse.with_value_mut(slot) { mut entry =>
+                    entry.end = through
+                    entry.count += count
+                }
+            }
+        }
+        if sum != part.rows { fail Error.Corrupt }
+        if actors > MAX_INDEX_ACTORS {
+            index = ActorIndex { bypass: true }
+            return bytes
+        }
+    }
+    // Publish only after all reads and validation succeed.
+    for actor in 0..dense.len() {
+        let amount = dense[actor].count
+        if amount == 0 { continue }
+        let slot = index.counts.ensure(actor, 0)
+        index.counts.with_value_mut(slot) { mut count => count += amount }
+    }
+    sparse.for_each { actor, entry =>
+        let slot = index.counts.ensure(actor, 0)
+        index.counts.with_value_mut(slot) { mut count => count += entry.count }
+    }
+    index.rows += rows
+    index.projected_rows += rows
+    index.through = through
     bytes
 }
