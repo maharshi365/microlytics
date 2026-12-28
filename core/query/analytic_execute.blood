@@ -6,6 +6,7 @@ priv enum Reduction { Scalar, Count, Distinct, Min, Max, Sum, Avg }
 priv struct Projection {
     op: Reduction
     argument: Option<ValueExpr> = .None
+    distinct: bool = false
 }
 
 priv fn projection(data: Relation, text: str) -> Projection fails { Error } {
@@ -19,17 +20,15 @@ priv fn projection(data: Relation, text: str) -> Projection fails { Error } {
         return Projection { op: .Scalar, argument: .Some(compile_value(data, text)?) }
     }
     if !text.ends_with(")") { fail .Invalid }
-    let arg = text[open + 1..text.len() - 1].trim()
-    if op == .Count {
-        if arg == "*" { return Projection { op } }
-        if arg.len() <= 8 || !std.bytes.eq_ignore_ascii_case(arg, 0, 8, "distinct") ||
-            !std.text.is_ascii_space(arg.byte(8)) { fail .Invalid }
-        arg = arg[8..arg.len()].trim()
-        op = .Distinct
-    }
+    let raw = text[open + 1..text.len() - 1].trim()
+    if op == .Count && raw == "*" { return Projection { op } }
+    let (distinct, arg) = aggregate_argument(move raw)
+    if distinct && op == .Count { op = .Distinct }
     let expr = compile_value(data, arg)?
+    // Every relation column is non-null, so COUNT(column) counts the group.
+    if op == .Count && expr.op != "column" { fail .Invalid }
     if (op == .Avg || op == .Sum) && expr.kind != "int" { fail .Invalid }
-    Projection { op, argument: .Some(move expr) }
+    Projection { op, argument: .Some(move expr), distinct }
 }
 
 priv fn execution_integer(text: str) -> std.bigint.BigInt fails { Error } {
@@ -98,11 +97,15 @@ priv fn reduce_rows(data: Relation, field: Projection, rows: Vec<u64>) -> QueryC
     }
     if field.op == .Sum || field.op == .Avg {
         let total = std.bigint.BigInt.zero()
+        let seen: Set<str> = Set.new()
         for row in rows {
-            total = total.add(execution_integer(eval_value(data, expr, row)?)?)
+            let number = execution_integer(eval_value(data, expr, row)?)?
+            if field.distinct && !seen.insert(number.to_str()) { continue }
+            total = total.add(number)
         }
         if field.op == .Avg && rows.is_empty() { return QueryCell { text: "nan" } }
-        let divisor: u64 = if field.op == .Avg { rows.len() } else { 1 }
+        let count = if field.distinct { seen.len() } else { rows.len() }
+        let divisor: u64 = if field.op == .Avg { count } else { 1 }
         return QueryCell { text: total.to_str(), number: move total, divisor, numeric: true }
     }
     let best = QueryCell { text: if expr.kind == "int" { "0" } else { "" } }
@@ -153,19 +156,25 @@ priv struct RankedGroup {
     keys: Vec<QueryCell> = []
 }
 
-priv fn rank_compare(a: RankedGroup, b: RankedGroup, descending: Vec<bool>) -> Ordering {
+priv fn compare_keys(a: RankedGroup, b: RankedGroup, descending: Vec<bool>) -> Ordering {
     for i in 0..descending.len() {
         let order = a.keys[i].compare(b.keys[i])
         if order != .Equal { return if descending[i] { order.reverse() } else { order } }
     }
-    a.id.cmp(b.id)
+    .Equal
 }
 
-priv fn rank_groups(data: Relation, stmt: Statement, groups: Vec<Vec<u64>>, ordering: Vec<Projection>) -> Vec<RankedGroup> fails { Error } {
+priv fn rank_compare(a: RankedGroup, b: RankedGroup, descending: Vec<bool>) -> Ordering {
+    let order = compare_keys(a, b, descending)
+    if order == .Equal { return a.id.cmp(b.id) }
+    order
+}
+
+priv fn rank_groups(data: Relation, stmt: Statement, groups: Vec<Vec<u64>>, fields: Vec<Projection>, ordering: Vec<Projection>) -> Vec<RankedGroup> fails { Error } {
     let comparison: SqlComparison = .AtLeast
     let threshold: u64 = 0
     if !stmt.having.is_empty() {
-        let end = (stmt.having.find(")") ?? fail Error.Invalid) + 1
+        let end = having_operand_end(stmt.having)?
         if projection(data, stmt.having[0..end].clone())?.op != .Count { fail .Invalid }
         let tail = stmt.having[end..stmt.having.len()].trim()
         let width: u64 = if tail.starts_with("<=") || tail.starts_with(">=") ||
@@ -182,10 +191,27 @@ priv fn rank_groups(data: Relation, stmt: Statement, groups: Vec<Vec<u64>>, orde
     for id in 0..groups.len() {
         if !matches_count(comparison, groups[id].len(), threshold) { continue }
         let item = RankedGroup { id }
-        for field in ordering { item.keys.push(reduce_rows(data, field, groups[id])?) }
+        if stmt.distinct {
+            for field in fields { item.keys.push(reduce_rows(data, field, groups[id])?) }
+        } else {
+            for field in ordering { item.keys.push(reduce_rows(data, field, groups[id])?) }
+        }
         ranked.push(move item)
     }
-    if !ordering.is_empty() {
+    if stmt.distinct {
+        // Compare full typed projections, including exact averages, before paging.
+        let ascending = Vec.filled<bool>(fields.len(), false)
+        ranked.sort_by { a, b => rank_compare(a, b, ascending) }
+        let unique: Vec<RankedGroup> = []
+        for i in 0..ranked.len() {
+            if i > 0 && compare_keys(ranked[i - 1], ranked[i], ascending) == .Equal { continue }
+            let item = RankedGroup { id: ranked[i].id }
+            for field in ordering { item.keys.push(reduce_rows(data, field, groups[item.id])?) }
+            unique.push(move item)
+        }
+        ranked = move unique
+    }
+    if stmt.distinct || !ordering.is_empty() {
         ranked.sort_by { a, b => rank_compare(a, b, stmt.descending) }
     }
     move ranked
@@ -216,8 +242,11 @@ pub fn execute_select(data: Relation, table: str, sql: str) -> Vec<Vec<str>> fai
     for text in stmt.fields {
         if text == "*" {
             for name in data.names {
-                fields.push(projection(data, name)?)
-                scalars.push(name.clone())
+                let quoted = "\""
+                quoted.push(name.replace("\"", "\"\""))
+                quoted.push("\"")
+                fields.push(projection(data, quoted)?)
+                scalars.push(move quoted)
             }
         } else {
             let field = projection(data, text)?
@@ -227,19 +256,26 @@ pub fn execute_select(data: Relation, table: str, sql: str) -> Vec<Vec<str>> fai
     }
     for text in stmt.ordering {
         let field = projection(data, text)?
+        if stmt.distinct {
+            let selected = for key in stmt.fields {
+                if key == "*" && field.op == .Scalar && field.argument is .Some(arg) && arg.op == "column" { break true }
+                if same_expression(key, text) { break true }
+            } else { false }
+            if !selected { fail .Invalid }
+        }
         if field.op == .Scalar { scalars.push(text.clone()) } else { grouped = true }
         ordering.push(move field)
     }
     if grouped {
         for text in scalars {
             let found = for key in stmt.groups {
-                if key == text || (!text.contains("'") && std.text.eq_ignore_ascii_case(key, text)) { break true }
+                if same_expression(key, text) { break true }
             } else { false }
             if !found { fail .Invalid }
         }
     }
     let groups = group_rows(data, first.len(), filters, keys, grouped)?
-    let ranked = rank_groups(data, stmt, groups, ordering)?
+    let ranked = rank_groups(data, stmt, groups, fields, ordering)?
     let start = std.num.min(stmt.offset, ranked.len())
     let end = start + std.num.min(stmt.limit, ranked.len() - start)
     let result: Vec<Vec<str>> = []

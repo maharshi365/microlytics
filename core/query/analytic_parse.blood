@@ -1,6 +1,7 @@
 namespace microlytics.core
 
 pub struct Statement {
+    pub distinct: bool = false
     pub table: str = ""
     pub fields: Vec<str> = []
     pub aliases: Vec<str> = []
@@ -16,6 +17,7 @@ pub struct Statement {
 priv struct SelectCursor {
     text: str
     pos: u64 = 0
+    has_or: bool = false
 }
 
 priv fn SelectCursor.skip_space(mut c: SelectCursor) {
@@ -57,7 +59,7 @@ priv fn SelectCursor.quoted(mut c: SelectCursor) fails { Error } {
         if b == quote {
             if c.pos == c.text.len() || c.text.byte(c.pos) != quote { return }
             c.pos += 1
-        } else if b == 92 && c.pos < c.text.len() {
+        } else if quote != 34 && b == 92 && c.pos < c.text.len() {
             c.pos += 1
         }
     }
@@ -72,7 +74,7 @@ priv fn SelectCursor.identifier(mut c: SelectCursor) -> str fails { Error } {
     if first == 34 || first == 96 {
         c.quoted()?
         if c.pos == start + 2 { fail .Invalid }
-        return c.text[start + 1..c.pos - 1].clone()
+        return decode_identifier(c.text[start..c.pos])
     }
     if !std.text.is_ascii_alpha(first) && first != 95 { fail .Invalid }
     while c.pos < c.text.len() {
@@ -80,7 +82,7 @@ priv fn SelectCursor.identifier(mut c: SelectCursor) -> str fails { Error } {
         if !std.text.is_ascii_alnum(b) && b != 95 { break }
         c.pos += 1
     }
-    for word in ["select", "as", "from", "where", "group", "by", "having", "order",
+    for word in ["select", "distinct", "all", "as", "from", "where", "group", "by", "having", "order",
         "asc", "desc", "limit", "offset", "and", "or", "when", "then", "else", "end"] {
         if std.bytes.eq_ignore_ascii_case(c.text, start, c.pos, word) { fail .Invalid }
     }
@@ -131,7 +133,7 @@ priv fn SelectCursor.operand(mut c: SelectCursor, depth: u64) fails { Error } {
                     let _ = c.identifier()?
                     if !c.take("from") { fail .Invalid }
                 } else {
-                    let _ = c.take("distinct")
+                    let _ = c.take("distinct") || c.take("all")
                 }
                 c.arguments(depth)?
             }
@@ -152,11 +154,19 @@ priv fn SelectCursor.expression(mut c: SelectCursor, depth: u64, split_and: bool
             c.take("*") || c.take("/") || c.take("%") { continue }
         let negated = c.take("not")
         if c.take("like") { continue }
-        if c.take("in") {
+        if c.take("between") {
+            c.expression(depth + 1, true)?
+            if !c.take("and") { fail .Invalid }
+            continue
+        } else if c.take("in") {
             if !c.take("(") { fail .Invalid }
             c.arguments(depth)?
         } else if negated { fail .Invalid }
-        if c.take("or") || (!split_and && c.take("and")) { continue }
+        if c.take("or") {
+            if split_and { c.has_or = true }
+            continue
+        }
+        if !split_and && c.take("and") { continue }
         break
     }
 }
@@ -168,12 +178,40 @@ priv fn SelectCursor.raw_expression(mut c: SelectCursor, split_and: bool) -> str
     c.text[start..c.pos].trim()
 }
 
+priv fn decode_identifier(text: str) -> str {
+    let inner = text[1..text.len() - 1].clone()
+    if text.starts_with("\"") { return inner.replace("\"\"", "\"") }
+    inner
+}
+
+priv fn aggregate_argument(move text: str) -> (bool, str) {
+    let c = SelectCursor { text: move text }
+    let distinct = c.take("distinct")
+    if !distinct { let _ = c.take("all") }
+    (distinct, c.text[c.pos..c.text.len()].trim())
+}
+
+priv fn having_operand_end(text: str) -> u64 fails { Error } {
+    let c = SelectCursor { text: text.clone() }
+    c.operand(0)?
+    c.pos
+}
+
+priv fn same_expression(a: str, b: str) -> bool {
+    if a == b || (!a.contains("'") && std.text.eq_ignore_ascii_case(a, b)) { return true }
+    let left = SelectCursor { text: a.clone() }
+    let right = SelectCursor { text: b.clone() }
+    let x = left.identifier() ?? return false
+    let y = right.identifier() ?? return false
+    left.pos == a.len() && right.pos == b.len() && std.text.eq_ignore_ascii_case(x, y)
+}
+
 priv fn Statement.resolve(s: Statement, move expr: str) -> str {
     let quoted = (expr.starts_with("`") && expr.ends_with("`")) ||
         (expr.starts_with("\"") && expr.ends_with("\""))
-    let edge: u64 = if quoted { 1 } else { 0 }
+    let name = if quoted { decode_identifier(expr) } else { expr.clone() }
     for i in 0..s.aliases.len() {
-        if std.bytes.eq_ignore_ascii_case(expr, edge, expr.len() - edge, s.aliases[i]) {
+        if std.text.eq_ignore_ascii_case(name, s.aliases[i]) {
             return s.fields[i].clone()
         }
     }
@@ -184,6 +222,8 @@ pub fn parse_select(sql: str) -> Statement fails { Error } {
     let c = SelectCursor { text: sql.clone() }
     let s = Statement {}
     if !c.take("select") { fail .Invalid }
+    s.distinct = c.take("distinct")
+    if !s.distinct { let _ = c.take("all") }
     loop {
         let field = if c.take("*") { "*" } else { c.raw_expression(false)? }
         s.fields.push(move field)
@@ -199,10 +239,14 @@ pub fn parse_select(sql: str) -> Statement fails { Error } {
     if !c.take("from") { fail .Invalid }
     s.table = c.identifier()?
     if c.take("where") {
+        c.skip_space()
+        let start = c.pos
         loop {
             s.predicates.push(c.raw_expression(true)?)
             if !c.take("and") { break }
         }
+        // An OR can join several conjunctions. Compile the full predicate together.
+        if c.has_or { s.predicates = [c.text[start..c.pos].trim()] }
     }
     if c.take("group") {
         if !c.take("by") { fail .Invalid }
@@ -227,6 +271,20 @@ pub fn parse_select(sql: str) -> Statement fails { Error } {
     if c.take("limit") {
         s.limit = c.number()?
         if c.take("offset") { s.offset = c.number()? }
+    } else {
+        if c.take("offset") {
+            s.offset = c.number()?
+            if !c.take("row") && !c.take("rows") { fail .Invalid }
+        }
+        if c.take("fetch") {
+            if !c.take("first") && !c.take("next") { fail .Invalid }
+            s.limit = 1
+            if !c.take("row") && !c.take("rows") {
+                s.limit = c.number()?
+                if !c.take("row") && !c.take("rows") { fail .Invalid }
+            }
+            if !c.take("only") { fail .Invalid }
+        }
     }
     let _ = c.take(";")
     c.skip_space()

@@ -1,0 +1,79 @@
+namespace microlytics.core
+
+priv fn inventory_sample() -> Relation {
+    Relation {
+        names: ["bin", "units", "part\"id"]
+        kinds: ["text", "int", "text"]
+        columns: [
+            ["A", "B", "A", "B", "C", "A"],
+            ["10", "2", "+010", "4", "-1", "2"],
+            ["bolt", "nut", "bolt", "", "pin", "nut"],
+        ]
+    }
+}
+
+test "standard quoted identifiers decode doubled quotes in names and aliases" {
+    let sql = "SELECT \"part\"\"id\" AS \"order\"\" by\", COUNT(\"units\")
+        FROM \"stock\"\"room\" WHERE \"part\"\"id\" <> ''
+        GROUP BY \"part\"\"id\" ORDER BY \"order\"\" by\" DESC"
+    assert execute_select(inventory_sample(), "stock\"room", sql)? ==
+        [["pin", "1"], ["nut", "2"], ["bolt", "2"]]
+    let data = Relation { names: ["x)y", "order"], kinds: ["int", "text"], columns: [["3"], ["ok"]] }
+    assert execute_select(data, "t", "SELECT COUNT(\"x)y\") FROM t HAVING COUNT(\"x)y\") = 1")? == [["1"]]
+    assert execute_select(data, "t", "SELECT DISTINCT * FROM t ORDER BY \"order\"")? == [["3", "ok"]]
+}
+
+test "standard counts include empty text and respect filters and having" {
+    let data = inventory_sample()
+    let sql = "SELECT bin, COUNT(\"part\"\"id\"), COUNT(DISTINCT units), SUM(units), MIN(units), MAX(units)
+        FROM stock GROUP BY bin HAVING COUNT(units) >= 2 ORDER BY COUNT(units)"
+    assert execute_select(data, "stock", sql)? == [["B", "2", "2", "6", "2", "4"], ["A", "3", "2", "22", "2", "10"]]
+    assert execute_select(data, "stock", "SELECT COUNT(units) FROM stock WHERE units > 10")? == [["0"]]
+    assert execute_select(data, "stock", "SELECT COUNT(ALL units), SUM(DISTINCT units), AVG(DISTINCT units) FROM stock")? ==
+        [["6", "15", "3.75"]]
+}
+
+test "standard distinct compares projected tuples before offset and fetch" {
+    let data = inventory_sample()
+    let sql = "SELECT DISTINCT units AS qty, bin FROM stock ORDER BY qty DESC, bin"
+    assert execute_select(data, "stock", "$sql OFFSET 1 ROW FETCH NEXT 3 ROWS ONLY")? ==
+        [["4", "B"], ["2", "A"], ["2", "B"]]
+    assert execute_select(data, "stock", "SELECT DISTINCT * FROM stock ORDER BY units DESC FETCH FIRST ROW ONLY")? ==
+        [["A", "10", "bolt"]]
+    assert execute_select(data, "stock", "SELECT units FROM stock ORDER BY units OFFSET 5 ROWS")? == [["+010"]]
+    assert execute_select(data, "stock", "SELECT DISTINCT MIN(units) AS n FROM stock GROUP BY bin ORDER BY n")? ==
+        [["-1"], ["2"]]
+    assert execute_select(data, "stock", "SELECT DISTINCT \"units\" FROM stock ORDER BY units FETCH FIRST 0 ROWS ONLY")?.is_empty()
+}
+
+test "standard distinct compares average values across different group sizes" {
+    let data = Relation {
+        names: ["zone", "cost"], kinds: ["text", "int"],
+        columns: [["a", "a", "b", "c", "c"], ["1", "3", "2", "2", "3"]]
+    }
+    assert execute_select(data, "prices", "SELECT DISTINCT AVG(cost) AS price FROM prices GROUP BY zone ORDER BY price DESC")? ==
+        [["2.5"], ["2"]]
+}
+
+test "portable aggregate and filter syntax preserves boolean precedence" {
+    let sql = "SELECT ALL bin, SUM(ALL units), AVG(units) FROM stock
+        WHERE bin = 'C' AND units < 0 OR bin NOT IN ('B', 'C') AND units BETWEEN 2 AND 4
+        GROUP BY bin ORDER BY bin"
+    assert execute_select(inventory_sample(), "stock", sql)? == [["A", "2", "2"], ["C", "-1", "-1"]]
+    let outside = "SELECT bin FROM stock WHERE units NOT BETWEEN 2 AND 10 OR (units = 4 AND bin = 'B') ORDER BY bin"
+    assert execute_select(inventory_sample(), "stock", outside)? == [["B"], ["C"]]
+}
+
+test "standard select rejects ambiguous ordering and invalid arguments and pages" {
+    for sql in [
+        "SELECT DISTINCT bin FROM stock ORDER BY units", "SELECT COUNT(missing) FROM stock",
+        "SELECT COUNT() FROM stock", "SELECT COUNT(units, bin) FROM stock",
+        "SELECT COUNT(DISTINCT *) FROM stock", "SELECT DISTINCT ALL bin FROM stock",
+        "SELECT \"part\"id\" FROM stock", "SELECT \"\" FROM stock",
+        "SELECT bin FROM stock OFFSET 2", "SELECT bin FROM stock FETCH 2 ROWS ONLY",
+        "SELECT bin FROM stock FETCH FIRST -1 ROW ONLY", "SELECT bin FROM stock FETCH NEXT 1 ROW",
+        "SELECT bin FROM stock OFFSET 1 ROWS LIMIT 2", "SELECT bin FROM stock WHERE units BETWEEN 1 AND 'x'",
+    ] {
+        assert try { execute_select(inventory_sample(), "stock", sql)?; false } catch { Error.Invalid => true, _ => ? }
+    }
+}

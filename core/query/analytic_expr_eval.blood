@@ -106,6 +106,9 @@ priv fn eval_value(data: Relation, expr: ValueExpr, row: u64) -> str fails { Err
 }
 
 priv fn expr_test(data: Relation, expr: ValueExpr, row: u64) -> bool fails { Error } {
+    if expr.op == "or" {
+        return expr_test(data, expr.args[0], row)? || expr_test(data, expr.args[1], row)?
+    }
     if expr.op == "and" {
         return expr_test(data, expr.args[0], row)? && expr_test(data, expr.args[1], row)?
     }
@@ -121,7 +124,11 @@ priv fn expr_test(data: Relation, expr: ValueExpr, row: u64) -> bool fails { Err
         let rhs = eval_value(data, expr.args[i], row)?
         let order = if expr.args[0].kind == "int" { expr_int(lhs)?.cmp(expr_int(rhs)?) } else { lhs.cmp(rhs) }
         match expr.op {
-            "in" => { if order == .Equal { return true } }
+            "in" | "not in" => { if order == .Equal { return expr.op == "in" } }
+            "between" | "not between" => {
+                if i == 1 && order == .Less { return expr.op == "not between" }
+                if i == 2 { return (order != .Greater) != (expr.op == "not between") }
+            }
             "=" => return order == .Equal
             "<>" => return order != .Equal
             "!=" => return order != .Equal
@@ -132,7 +139,7 @@ priv fn expr_test(data: Relation, expr: ValueExpr, row: u64) -> bool fails { Err
             _ => fail .Invalid
         }
     }
-    false
+    expr.op == "not in"
 }
 
 priv fn eval_predicate(data: Relation, pred: Predicate, row: u64) -> bool fails { Error } {

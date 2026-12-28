@@ -71,7 +71,7 @@ test "analytical execution rejects invalid plans before scanning" {
     for sql in [
         "SELECT * FROM unknown", "SELECT label, COUNT(*) FROM sales", "SELECT SUM(label) FROM sales",
         "SELECT label FROM sales ORDER BY missing", "SELECT COUNT(*) FROM sales HAVING SUM(label) > 0",
-        "SELECT COUNT(*) FROM sales ORDER BY label", "SELECT COUNT(label) FROM sales",
+        "SELECT COUNT(*) FROM sales ORDER BY label", "SELECT COUNT(missing) FROM sales",
     ] {
         assert try { execute_select(data, "sales", sql)?; false } catch { Error.Invalid => true, _ => ? }
     }
