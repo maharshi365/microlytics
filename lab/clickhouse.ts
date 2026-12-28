@@ -49,9 +49,12 @@ async function run() {
     assert.equal(Bun.env.MICROLYTICS_CLICKHOUSE_LAB, "1",
         "set MICROLYTICS_CLICKHOUSE_LAB=1 only for an isolated test server");
     assert(Bun.argv.length <= 8 && [n, batch, clients, sessionLength, projects].every(x => Number.isSafeInteger(x) && x > 0) &&
-        n >= 1000 && n <= 1000000 && projects <= 16 && clients * projects <= 64 && batch <= 10000 && n % batch === 0 &&
+        n >= 1000 && projects <= 16 && ((n <= 10000000 && n * projects <= 16000000) ||
+            (projects === 1 && format === "columns" && sessionLength >= 10 && n <= 50000000)) &&
+        clients * projects <= 64 && batch <= 10000 && n % batch === 0 &&
         (format === "rows" || format === "columns"),
-        "expected N BATCH CLIENTS [rows|columns] [SESSION_LENGTH] [PROJECTS], 1000 <= N <= 1000000 divisible by BATCH <= 10000");
+        "expected N BATCH CLIENTS [rows|columns] [SESSION_LENGTH] [PROJECTS], 1000 <= N <= 10000000 divisible by BATCH <= 10000, " +
+        "at most 16M total; one column project with >=10 events/session permits 50M events");
     const tables = Array.from({ length: projects }, (_, i) => i ? `${table}_${i}` : table);
     const insert = format === "columns" ? "(id, session, actor, occurred_ms) FORMAT JSONColumns" : "FORMAT JSONEachRow";
     const expected = Array.from({ length: 1000 }, (_, i) => ({ actor: i + 1, count: 0 }));

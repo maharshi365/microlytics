@@ -7,6 +7,8 @@ const writers = Number(args[0]);
 const events = Number(args[1]);
 const sessionLength = Number(args[2] ?? 1);
 const format = args[3] ?? "bulk";
+const dense = process.env.MICROLYTICS_DENSE === "1";
+assert(!dense || format === "columns", "dense ingestion requires columns");
 const clients = Number(args[4] ?? 2);
 const memtable = process.env.MICROLYTICS_MEMTABLE_MIB;
 const perWriter = process.env.MICROLYTICS_LAB_MEMTABLES?.split(",");
@@ -16,11 +18,14 @@ if (perWriter) {
         "expected one memtable size in MiB per writer, without a global override");
 }
 const total = writers * events;
+const longRun = writers === 1 && dense && sessionLength >= 10;
 assert(args.length <= 5 && [writers, events, sessionLength, clients].every(n => Number.isSafeInteger(n) && n > 0)
-    && writers <= 16 && clients <= 16 && events % 10000 === 0 && events <= 1000000 && total <= 16000000
+    && writers <= 16 && clients <= 16 && events % 10000 === 0 &&
+    ((events <= 10000000 && total <= 16000000) || (longRun && total <= 50000000))
     && (format === "bulk" || format === "columns"),
-    "expected WRITERS (1..16) EVENTS_PER_WRITER (10000..1000000 in steps of 10000) " +
-    "[SESSION_LENGTH=1] [FORMAT=bulk|columns] [CLIENTS_PER_WRITER=2 (1..16)]");
+    "expected WRITERS (1..16) EVENTS_PER_WRITER (10000..10000000 in steps of 10000, at most 16M total) " +
+    "[SESSION_LENGTH=1] [FORMAT=bulk|columns] [CLIENTS_PER_WRITER=2 (1..16)]; " +
+    "one dense writer with >=10 events/session permits 50M events");
 
 const sequence = events / 500;
 const path = `events/${format}`;
@@ -91,6 +96,7 @@ async function start(server: Writer, root: string, recovered: boolean) {
             MICROLYTICS_TOKEN: admin,
             MICROLYTICS_WRITE_TOKEN: token,
             MICROLYTICS_BULK: "1",
+            MICROLYTICS_DENSE: dense && !recovered ? "1" : "0",
             MICROLYTICS_COMPACT_MS: "0",
             ...(size !== undefined ? { MICROLYTICS_MEMTABLE_MIB: size } : {}),
         },
@@ -141,7 +147,9 @@ function sample(server: Writer) {
     const cpu_ms = (Number(fields[11]) + Number(fields[12])) * 10;
     const status = readFileSync(`${proc}/status`, "utf8");
     const rss_kib = Number(status.match(/^VmRSS:\s+(\d+) kB/m)![1]);
-    return { cpu_ms, rss_kib };
+    const io = readFileSync(`${proc}/io`, "utf8");
+    const written = Number(io.match(/^write_bytes:\s+(\d+)/m)![1]);
+    return { cpu_ms, rss_kib, written };
 }
 
 type Receipt = { accepted: number; duplicates: number; sequence: number; received_ms: number };
@@ -166,13 +174,16 @@ async function measure(bodies: string[]) {
     const perSecond: number[] = [];
     const baseline = servers.map(sample);
     const begin = now();
+    let gap = 0;
     let end = begin;
     await Promise.all(servers.flatMap(server =>
         Array.from({ length: Math.min(clients, bodies.length) }, async (_, client) => {
             for (let i = client; i < bodies.length; i += clients) {
                 const sent = now();
                 const result = await request(server, path, bodies[i]);
-                end = now();
+                const ack = now();
+                gap = Math.max(gap, ack - end);
+                end = ack;
                 latency.push(end - sent);
                 verify(server, result.receipts);
                 const second = Math.floor((end - begin) / 1000);
@@ -180,10 +191,11 @@ async function measure(bodies: string[]) {
                 perSecond[second] += 10000;
             }
         })));
-    let cpu_ms = 0, rss_kib = 0;
+    let cpu_ms = 0, rss_kib = 0, written = 0;
     for (const [i, server] of servers.entries()) {
         const sampleEnd = sample(server);
         cpu_ms += sampleEnd.cpu_ms - baseline[i].cpu_ms;
+        written += sampleEnd.written - baseline[i].written;
         rss_kib += sampleEnd.rss_kib;
         assert.equal(server.seen.size, sequence);
     }
@@ -192,25 +204,52 @@ async function measure(bodies: string[]) {
     const elapsed = end - begin;
     latency.sort((a, b) => a - b);
     return {
-        elapsed_ms: round(elapsed), eps: round(total * 1000 / elapsed), per_second: perSecond,
+        elapsed_ms: round(elapsed), eps: round(total * 1000 / elapsed), max_ack_gap_ms: round(gap), per_second: perSecond,
         p95_ms: round(latency[Math.ceil(latency.length * .95) - 1]),
         p99_ms: round(latency[Math.ceil(latency.length * .99) - 1]), max_ms: round(latency.at(-1)!),
-        cpu_ms, rss_mib: round(rss_kib / 1024),
+        cpu_ms, rss_mib: round(rss_kib / 1024), write_bytes_per_event: round(written / total),
     };
 }
 
 async function recover(server: Writer, root: string, bodies: string[]) {
     await start(server, root, true);
-    const sql = "SELECT actor, count(*) FROM events GROUP BY actor";
-    const result = await request(server, "sql", JSON.stringify({ sql }), deadline(120000));
-    assert.equal(result.sequence, sequence);
-    assert(Array.isArray(result.groups) && result.groups.length === expected.size);
-    const remaining = new Map(expected);
-    for (const { actor, count } of result.groups) {
-        assert.equal(count, remaining.get(actor), `project ${server.project}: actor ${actor}`);
-        assert(remaining.delete(actor));
+    // Each SQL scan is limited to ten million rows. Every generated timestamp equals its ID.
+    const totals = new Map<number, number>();
+    for (let begin = 1; begin <= events; begin += 10000000) {
+        const end = Math.min(events + 1, begin + 10000000);
+        const filter = events <= 10000000 ? "" : ` WHERE occurred_ms >= ${begin} AND occurred_ms < ${end}`;
+        const sql = `SELECT actor, count(*) FROM events${filter} GROUP BY actor`;
+        const result = await request(server, "sql", JSON.stringify({ sql }), deadline(120000));
+        assert.equal(result.sequence, sequence);
+        const seen = new Set<number>();
+        let rows = 0;
+        for (const { actor, count } of result.groups) {
+            assert(!seen.has(actor) && expected.has(actor) && Number.isSafeInteger(count) && count > 0);
+            seen.add(actor);
+            rows += count;
+            totals.set(actor, (totals.get(actor) ?? 0) + count);
+        }
+        assert.equal(rows, end - begin);
     }
-    assert.equal(remaining.size, 0);
+    assert.deepEqual(totals, expected, `project ${server.project}: recovered actor counts`);
+    // Check raw event reconstruction as well as the analytical counts.
+    for (const session of new Set([1, Math.ceil(events / sessionLength)])) {
+        const first = (session - 1) * sessionLength + 1;
+        const rows = Math.min(sessionLength, events - first + 1);
+        const page = await request(server, "timeline", JSON.stringify({ session, limit: 100, expected_events: rows }));
+        assert.equal(page.more, rows > 100);
+        assert.equal(page.events.length, Math.min(rows, 100));
+        for (const [i, item] of page.events.entries()) {
+            const id = first + i;
+            assert.equal(item.event.id, id);
+            assert.equal(item.event.actor, 1 + session % 1000);
+            assert.equal(item.event.session, session);
+            assert.equal(item.event.occurred_ms, id);
+            assert.equal(item.event.name, "click");
+            assert.equal(item.microlytics.project, server.project);
+            assert(item.microlytics.received_ms > 0);
+        }
+    }
     for (const body of bodies) verify(server, (await request(server, path, body)).receipts, true);
 }
 
@@ -238,7 +277,7 @@ const timer = setTimeout(() => abort("throughput deadline exceeded"), 900000);
 try {
     const metrics = await run();
     console.log(JSON.stringify({
-        ok: true, writers, events_per_writer: events, session_length: sessionLength, format,
+        ok: true, writers, events_per_writer: events, session_length: sessionLength, format, dense,
         clients_per_writer: clients, memtable_mib: perWriter ?? memtable, total_events: total, ...metrics, recovered_writers: writers,
     }));
 } finally {
