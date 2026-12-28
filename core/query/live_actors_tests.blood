@@ -1,5 +1,54 @@
 namespace microlytics.core
 
+test "actor totals stop at the cardinality budget and retain the complete prefix" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actor-budget")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 71, environment: 2 }
+        binary_writes(mut db, s, true)?
+        for block in 0..2 {
+            let n: u64 = if block == 0 { 4000 } else { 1000 }
+            let c = vector_rows(n)
+            for i in 0..n {
+                let id = block * 4000 + i + 1
+                c.ids[i] = id
+                c.actors[i] = id
+                c.sessions[i] = id
+            }
+            ingest_vectors(mut db, s, c, 1, true)?
+        }
+        let q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX }
+        let view = reader_for(s)
+        let grouped = live_actors(mut db, mut view, q)?
+        assert grouped.sequence == 10 && grouped.groups.len() == 5000 && grouped.scanned == 1000
+        assert grouped.groups == actor_counts(mut db, s, q)?.groups
+    }
+}
+
+test "ordinary binary rollup adds only accepted rows from reused sessions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ordinary-totals")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 77, environment: 4 }
+        binary_writes(mut db, s, true)?
+        ingest(mut db, s, Batch { events: [event(1, 99)] }, 1)?
+        let batches = [Batch { events: [event(1, 99), event(2, 80)] },
+            Batch { events: [event(2, 80), event(3, 70)] }]
+        ingest_group(mut db, s, batches, [2, 3])?
+        ingest_group(mut db, s, batches, [4, 5])?
+        let q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX }
+        let view = reader_for(s)
+        let result = live_actors(mut db, mut view, q)?
+        assert result.scanned == 0 && result.sequence == 3
+        assert result.groups == [ActorGroup { actor: 7, count: 3 }]
+        assert result.groups == actor_counts(mut db, s, q)?.groups
+    }
+}
+
 test "live grouping stages pending batches atomically and crosses compaction mid-block" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("live-actors")?
@@ -13,7 +62,7 @@ test "live grouping stages pending batches atomically and crosses compaction mid
         let c = vector_rows(1000)
         ingest_vectors(mut db, s, c, 55, true)?
         let first = live_actors(mut db, mut view, q)?
-        assert first.scanned == 1000 && first.groups == [ActorGroup { actor: 7, count: 1000 }]
+        assert first.scanned == 0 && first.bytes_supplied > 0 && first.groups == [ActorGroup { actor: 7, count: 1000 }]
         assert view.parts.is_empty()
         for i in 0..63 {
             let e = Event { id: 1001 + i, actor: 3, session: 5000, occurred_ms: i, name: "open" }
@@ -43,5 +92,43 @@ test "live grouping stages pending batches atomically and crosses compaction mid
         assert subset.scanned == 0 && subset.groups == first.groups
         q.name = .Some("open")
         assert live_actors(mut db, mut view, q)?.groups.is_empty()
+    }
+}
+
+test "first grouping reads committed counts across restart, retries and mixed layouts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actor-rollup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = Scope { project: 72, environment: 1 }
+        {
+            let db = kv.KvDb.open(dir.path())?
+            defer kv.KvDb.close(move db)?
+            binary_writes(mut db, s, true)?
+            let a = column_batch(1, 1)
+            let b = column_batch(501, 501)
+            for i in 0..500 { b.events[i].actor = 1 + i % 250 }
+            ingest_columns(mut db, s, [a], 11)?
+            let batches = [b]
+            ingest_columns(mut db, s, batches, 12)?
+            assert ingest_columns(mut db, s, batches, 13)?[0].duplicates == 500
+        }
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let q = ActorQuery { start_ms: 0, end_ms: std.u64.MAX }
+        let view = reader_for(s)
+        let groups = live_actors(mut db, mut view, q)?
+        assert groups.groups == actor_counts(mut db, s, q)?.groups
+        assert groups.scanned == 0 && groups.groups.len() == 250 && groups.groups[6].count == 502
+        binary_writes(mut db, s, false)?
+        ingest(mut db, s, Batch { events: [event(1001, 90)] }, 100)?
+        let reopened = reader_for(s)
+        let mixed = live_actors(mut db, mut reopened, q)?
+        assert mixed.scanned == 1 && mixed.groups == actor_counts(mut db, s, q)?.groups
+        let bad = kv.WriteBatch.new()
+        bad.put("${prefix(s)}actor_totals", "broken")
+        db.write_batch(bad)?
+        let cold = reader_for(s)
+        assert try { live_actors(mut db, mut cold, q)?; false } catch { Error.Corrupt => true, _ => ? }
+        assert cold.actor_index.through == 0
     }
 }

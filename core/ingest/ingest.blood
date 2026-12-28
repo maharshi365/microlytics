@@ -8,6 +8,7 @@ priv struct Ingestion {
     binary: bool
     writes: kv.WriteBatch = kv.WriteBatch.new()
     pending: Map<u64, Session> = Map.new()
+    accepted_actors: Map<u64, u64> = Map.new()
     seen: Map<u64, EventPosition> = Map.new()
 }
 
@@ -23,6 +24,8 @@ pub fn ingest(mut db: kv.KvDb, s: Scope, batch: Batch, now_ms: u64) -> Receipt
     let tx = Ingestion { sequence: counter(mut db, "${root}sequence")?, binary: binary_enabled(mut db, root)? }
     let receipt = stage_batch(mut db, mut tx, root, [], batch, now_ms)?
     if receipt.accepted > 0 {
+        let initial = tx.sequence - 1
+        update_totals(mut db, mut tx, root, initial)?
         finish_ingestion(mut tx, root)
         db.write_batch(tx.writes)?
     }
@@ -47,6 +50,7 @@ pub fn ingest_group(mut db: kv.KvDb, s: Scope, batches: [Batch], times: [u64]) -
         receipts.push(stage_batch(mut db, mut tx, root, batches[0..i], batches[i], times[i])?)
     }
     if tx.sequence != current {
+        update_totals(mut db, mut tx, root, current)?
         finish_ingestion(mut tx, root)
         db.write_batch_with(tx.writes, .Stable)?
     }
@@ -153,7 +157,11 @@ priv fn stage_batch(mut db: kv.KvDb, mut tx: Ingestion, root: str, prior_batches
             let states = tx.pending.values_view_mut()
             states[j] = state
         } else { tx.pending.insert(e.session, state) }
-        if tx.binary { tx.writes.put(key.view_of(), encode_event_record(e)?) }
+        if tx.binary {
+            let actor = tx.accepted_actors.ensure(e.actor, 0)
+            tx.accepted_actors.with_value_mut(actor) { mut n => n += 1 }
+            tx.writes.put(key.view_of(), encode_event_record(e)?)
+        }
         else { tx.writes.put(key.view_of(), encoded) }
         index_key(mut link, root, "t/", e.session)
         link.push_byte('/')

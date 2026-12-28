@@ -8,7 +8,8 @@ priv fn analytics_key(suffix: [u8]) -> bool {
         let family = suffix[0]
         return family == 'c' || family == 'p' || family == 'z' || family == 'l'
     }
-    same(suffix, "sequence") || same(suffix, "sealed") || same(suffix, "recording_revision")
+    same(suffix, "sequence") || same(suffix, "sealed") || same(suffix, "recording_revision") ||
+        same(suffix, "actor_totals")
 }
 
 priv fn unpack(mut writes: kv.WriteBatch, data: [u8], root: str, mut counters: CheckpointCounters,

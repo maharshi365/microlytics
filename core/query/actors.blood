@@ -29,6 +29,7 @@ priv struct ActorIndex {
     counts: Map<u64, u64> = Map.new<u64, u64>()
     through: u64 = 0
     rows: u64 = 0
+    projected_rows: u64 = 0
     bypass: bool = false
 }
 

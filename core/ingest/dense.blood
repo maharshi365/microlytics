@@ -178,6 +178,7 @@ priv fn put_dense(mut tx: Ingestion, root: str, first: u64, now_ms: u64, data: [
 
 priv fn commit_dense(mut db: kv.KvDb, mut tx: Ingestion, root: str, initial: u64)
     needs { std.sys.Fs } fails { kv.Error, Error } {
+    update_totals(mut db, mut tx, root, initial)?
     if initial == 0 || counter(mut db, "${root}dense_sequence")? == initial {
         let value = std.bytes.Bytes.with_capacity(8)
         value.push_u64_le(tx.sequence)

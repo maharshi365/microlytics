@@ -27,13 +27,19 @@ pub fn live_actors(mut db: kv.KvDb, mut reader: ReadView, q: ActorQuery) -> Acto
     }
     let root = prefix(reader.scope)
     let current = counter(mut db, "${root}sequence")?
-    let through = reader.actor_index.through
-    if through > current { fail Error.Corrupt }
+    if reader.actor_index.through > current { fail Error.Corrupt }
     let result = ActorResult { sequence: current }
     if q.actors is .Some(ids) {
         if ids.is_empty() { return move result }
         if ids.len() > MAX_ACTORS { fail .Limit }
     }
+    if reader.actor_index.through == 0 && current != 0 {
+        if db.get("${root}actor_totals")? is .Some(data) {
+            reader.actor_index = read_totals(data, current)?
+            result.bytes_supplied = data.len()
+        }
+    }
+    let through = reader.actor_index.through
     if through < current {
         let sealed = counter(mut db, "${root}sealed")?
         if sealed > current || sealed % WIDTH != 0 { fail Error.Corrupt }
@@ -50,7 +56,7 @@ pub fn live_actors(mut db: kv.KvDb, mut reader: ReadView, q: ActorQuery) -> Acto
             }
             _ => ?
         }
-        if reader.actor_index.rows + delta.scanned > 10000000 { fail .Limit }
+        if reader.actor_index.rows - reader.actor_index.projected_rows + delta.scanned > 10000000 { fail .Limit }
         for group in delta.groups {
             let slot = reader.actor_index.counts.ensure(group.actor, 0)
             if slot >= MAX_INDEX_ACTORS {
@@ -64,7 +70,7 @@ pub fn live_actors(mut db: kv.KvDb, mut reader: ReadView, q: ActorQuery) -> Acto
         reader.actor_index.through = current
         if through == 0 && q.actors.is_none() { return move delta }
         result.scanned = delta.scanned
-        result.bytes_supplied = delta.bytes_supplied
+        result.bytes_supplied += delta.bytes_supplied
     }
     if q.actors is .Some(ids) { select_ids(reader.actor_index, ids, mut result) }
     else {

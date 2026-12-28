@@ -80,6 +80,11 @@ test "full restore retains dense identity and timeline links after compaction" {
         assert microlytics.core.compact(mut source, s, 1)?.through == 64
         serve_reader(capture(mut source, s, b)?)?
         assert restore(mut copy, s, b)?.sequence == 64
+        let reader = microlytics.core.reader_for(s)
+        let q = microlytics.core.ActorQuery { start_ms: 0, end_ms: std.u64.MAX }
+        let grouped = microlytics.core.live_actors(mut copy, mut reader, q)?
+        assert grouped.sequence == 64 && grouped.scanned == 0 &&
+            grouped.groups == [microlytics.core.ActorGroup { actor: 9, count: 32000 }]
         let block = copy.get("${prefix(s)}d/31501")?.unwrap_or([])
         assert !block.is_empty() && block[0] == 2 && block.len() < 12000
         let page = microlytics.core.timeline(mut copy, s, microlytics.core.Page { session: 64, limit: 1 })?
