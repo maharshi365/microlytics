@@ -107,8 +107,7 @@ async function ingest(body: ReturnType<typeof full>, prior: number, retry: boole
 async function verify(...allowed: number[]) {
     const { sequence, groups } = await request("sql", { sql: "SELECT actor, count(*) FROM events GROUP BY actor" });
     assert(allowed.includes(sequence), `unexpected recovered sequence ${sequence}, expected ${allowed}`);
-    // The last two sequences each add one new event.
-    const count = sequence === 42 ? 20002 : sequence * 500;
+    const count = sequence === 43 ? 20004 : sequence === 42 ? 20002 : sequence * 500;
     assert.equal(groups.length, count);
     for (let i = 0; i < count; i++) {
         assert.deepEqual(groups[i], { actor: i + 1, count: 1 });
@@ -169,6 +168,9 @@ async function run(dir: string) {
     await serve(dir);
     await verify(20);
     await ingest(first, 0, true);
+    // A client can replay across the original batch boundary after losing a receipt.
+    const replay = await request("events", batch(499, 500, 501, 502), writer);
+    assert.deepEqual([replay.sequence, replay.accepted, replay.duplicates], [20, 0, 4]);
     await verify(20);
 
     await interrupt(second);
@@ -190,6 +192,17 @@ async function run(dir: string) {
     await verify(42);
     check(await request(bulk, mixed, writer), [[42, 0, 1], [42, 0, 2], [42, 0, 1]]);
     await verify(42);
+    // Two senders race to flush the same buffered events through different routes.
+    const shared = batch(20003, 20004);
+    const [single, grouped] = await Promise.all([
+        request("events", shared, writer),
+        request(bulk, { batches: [shared] }, writer),
+    ]);
+    const receipts = [single, ...grouped.receipts].sort((a, b) => b.accepted - a.accepted);
+    check({ receipts }, [[43, 2, 0], [43, 0, 2]]);
+    await stop();
+    await serve(dir);
+    await verify(43);
     return recovered;
 }
 
@@ -198,7 +211,7 @@ const timeout = setTimeout(() => abort("bulk test exceeded 120s"), 120000);
 try {
     const recovered = await run(root);
     aborted.signal.throwIfAborted();
-    console.log(JSON.stringify({ recovered_sequence: recovered, events: 20002, sequence: 42 }));
+    console.log(JSON.stringify({ recovered_sequence: recovered, events: 20004, sequence: 43 }));
 } finally {
     clearTimeout(timeout);
     try {
