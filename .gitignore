@@ -7,3 +7,5 @@
 *.o
 *.obj
 /microlytics
+/research_notes/
+/reports/
