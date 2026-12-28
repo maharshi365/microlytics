@@ -256,7 +256,7 @@ pub fn Engine.explain(mut engine: Engine, q: Query) -> QueryPlan needs { std.sys
     QueryPlan { sources, indexes, batches, early_limit, metadata_count, rows, generation: entry.generation, ids, bound }
 }
 
-priv fn Engine.read_batches(mut engine: Engine, plan: QueryPlan, q: Query, each: DataSet -> bool fails E)
+priv fn Engine.read_batches(mut engine: Engine, plan: QueryPlan, q: Query, each: (move RecordBatch) -> bool fails E)
     needs { std.sys.Fs } fails { kv.Error, Error, E } {
     engine.last = QueryStats {}
     let remaining = if plan.early_limit { q.maximum } else { std.u64.MAX }
@@ -303,7 +303,7 @@ priv fn Engine.read_batches(mut engine: Engine, plan: QueryPlan, q: Query, each:
         }
         remaining -= n
         engine.last.rows_returned += n
-        if !each(DataSet { schema: plan.sources.clone(), batch: RecordBatch { columns } })? { break }
+        if !each(RecordBatch { columns: move columns })? { break }
     }
 }
 
@@ -312,7 +312,9 @@ pub fn Engine.visit(mut engine: Engine, q: Query, each: DataSet -> bool fails E)
     needs { std.sys.Fs } fails { kv.Error, Error, E } {
     let plan = engine.explain(q)?
     if !plan.early_limit { fail .Invalid }
-    engine.read_batches(plan, q, each)?
+    engine.read_batches(plan, q) { move batch =>
+        each(DataSet { schema: plan.sources.clone(), batch: move batch })?
+    }?
 }
 
 pub fn Engine.query(mut engine: Engine, q: Query) -> DataSet needs { std.sys.Fs } fails { kv.Error, Error } {
@@ -326,8 +328,8 @@ pub fn Engine.query(mut engine: Engine, q: Query) -> DataSet needs { std.sys.Fs 
         result.batch.columns.push(.Unsigned([plan.rows]))
     } else {
         for field in plan.sources.fields { result.batch.columns.push(empty_vector(field.kind)) }
-        engine.read_batches(plan, q) { page =>
-            for i in 0..page.batch.columns.len() { result.batch.columns[i].extend(page.batch.columns[i])? }
+        engine.read_batches(plan, q) { move page =>
+            result.batch.extend_move(move page)?
             true
         }?
         if grouped { result = result.aggregate(q.keys, q.measures)? }
