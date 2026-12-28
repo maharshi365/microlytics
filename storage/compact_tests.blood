@@ -1,0 +1,45 @@
+namespace microlytics.storage
+
+priv fn decode_byte(move raw: Vec<u8>) -> Option<BlockPart> {
+    if raw.len() != 1 || raw[0] > 64 { return .None }
+    let value = raw[0].to_u64()
+    .Some(BlockPart { payload: [raw[0], 7], lower: 64 - value, upper: 64 + value })
+}
+
+test "compaction persists decoded bytes and bounds and leaves the tail pending" {
+    provide { std.sys.MemFs } {
+        {
+            let db = kv.KvDb.open("blocks")?
+            defer kv.KvDb.close(move db)?
+            let writes = kv.WriteBatch.new()
+            put_counter(mut writes, "a/sequence", 65)
+            for i in 1..=65 { writes.put("a/p/$i", [i.to_u8()]) }
+            writes.put("a/w/1", [1])
+            db.write_batch(writes)?
+            assert try { compact(mut db, "a/", 1, 383, decode_byte)?; false } catch { Error.Limit => true, _ => ? }
+            assert counter(mut db, "a/sealed")? == 0 && db.contains("a/w/1")?
+            let stats = compact(mut db, "a/", 2, 384, decode_byte)?
+            assert stats.through == 64 && stats.blocks == 1 && stats.bytes == 384
+        }
+        let db = kv.KvDb.open("blocks")?
+        defer kv.KvDb.close(move db)?
+        assert counter(mut db, "a/sealed")? == 64
+        assert !db.contains("a/p/1")? && !db.contains("a/w/1")?
+        let block = load_block(mut db, "a/", 63, 64)?
+        assert part_at(block, 0)? == [1, 7] && part_at(block, 63)? == [64, 7]
+        assert load_block(mut db, "a/", 64, 64)? == [65]
+        let .Some(bounds) = db.get("a/z/64")? else { assert false; return }
+        assert std.bytes.load_u64_le(bounds, 0) == 0 && std.bytes.load_u64_le(bounds, 8) == 128
+    }
+}
+
+test "counter rejects a truncated value" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("counters")?
+        defer kv.KvDb.close(move db)?
+        let writes = kv.WriteBatch.new()
+        writes.put("short", [1])
+        db.write_batch(writes)?
+        assert try { counter(mut db, "short")?; false } catch { Error.Corrupt => true, _ => ? }
+    }
+}

@@ -172,12 +172,13 @@ pub fn query(mut db: kv.KvDb, scope: Scope, q: Query) -> Counts
     let sealed = counter(mut db, "${root}sealed")?
     if sealed > current || sealed % WIDTH != 0 { fail Error.Corrupt }
     let cut = state.counts.sequence
-    if std.num.min(cut, sealed) / WIDTH + (cut - std.num.min(cut, sealed)) > 100000 { fail .Limit }
+    let packed = std.num.min(cut, sealed)
+    if packed / WIDTH + (cut - packed) > 100000 { fail .Limit }
     let index: u64 = 0
     while index < sealed && index < cut {
         let take = std.num.min(WIDTH, cut - index)
         if !q.full_scan {
-            if db.get("${root}z/${index + WIDTH}")? is .Some(bounds) {
+            if microlytics.storage.block_bounds(mut db, root, index + WIDTH)? is .Some(bounds) {
                 state.counts.kv_index_bytes += bounds.len()
                 if bounds.len() != 16 { fail Error.Corrupt }
                 let lo = std.bytes.load_u64_le(bounds, 0)
@@ -200,22 +201,10 @@ pub fn query(mut db: kv.KvDb, scope: Scope, q: Query) -> Counts
         }
         index += WIDTH
     }
-    if cut == current {
-        let fault: Option<Error> = .None
-        db.scan_prefix_each_while("${root}p/") { _key, data =>
-            state.counts.kv_payload_bytes += data.len()
-            if (try consume(mut state, q, data)) is .Err(err) {
-                fault = .Some(err)
-                false
-            } else { true }
-        }?
-        if fault is .Some(err) { fail err }
-    } else {
-        for i in std.num.min(cut, sealed)..cut {
-            let .Some(data) = db.get("${root}p/${i + 1}")? else { fail Error.Corrupt }
-            state.counts.kv_payload_bytes += data.len()
-            consume(mut state, q, data)?
-        }
-    }
+    let fault = microlytics.storage.visit_pending(mut db, root, packed, cut, current, Error.Corrupt) { data =>
+        state.counts.kv_payload_bytes += data.len()
+        try consume(mut state, q, data)
+    }?
+    if fault is .Some(err) { fail err }
     finish(move state, q)?
 }

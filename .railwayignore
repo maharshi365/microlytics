@@ -2,6 +2,8 @@
 !/workspace.blood
 !/package.blood
 !/package.lock
+!/storage/
+!/storage/*.blood
 !/core/
 !/core/**/
 !/core/**/*.blood

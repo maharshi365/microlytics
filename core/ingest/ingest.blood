@@ -178,21 +178,15 @@ priv fn stage_batch(mut db: kv.KvDb, mut tx: Ingestion, root: str, prior_batches
         tx.sequence += 1
         let projection = pack(batch.events, indexes)
         if tx.binary { track_bounds(mut tx.pending_bounds, projection.view_of()) }
-        tx.writes.put("${root}p/${tx.sequence}", projection.view_of())
+        microlytics.storage.stage_part(mut tx.writes, root, tx.sequence, projection.view_of())
     }
     Receipt { sequence: tx.sequence, received_ms: now_ms, accepted: indexes.len(), duplicates: batch.events.len() - indexes.len() }
 }
 
 priv fn finish_ingestion(mut tx: Ingestion, root: str) {
     if tx.pending_bounds.batches > 1 {
-        let bounds = std.bytes.Bytes.with_capacity(29)
-        bounds.push_u64_le(tx.sequence)
-        bounds.push_u64_le(tx.pending_bounds.lo)
-        bounds.push_u64_le(tx.pending_bounds.hi)
-        bounds.push_byte(tx.pending_bounds.batches.to_u8())
-        let checksum = std.hash.crc32(bounds.view_of())
-        bounds.push_u32_le(checksum)
-        tx.writes.put("${root}w/${tx.sequence}", bounds.view_of())
+        microlytics.storage.stage_window(mut tx.writes, root, tx.sequence,
+            tx.pending_bounds.lo, tx.pending_bounds.hi, tx.pending_bounds.batches.to_u8())
     }
     let key = std.bytes.Bytes.with_capacity(root.len() + 2 + 20)
     let data: [u8; 256] = [0; 256]
@@ -208,7 +202,5 @@ priv fn finish_ingestion(mut tx: Ingestion, root: str) {
         if size <= data.len() { tx.writes.put(key.view_of(), data[0..size]) }
         else { tx.writes.put(key.view_of(), std.json.encode(state)) }
     }
-    let value = std.bytes.Bytes.with_capacity(8)
-    value.push_u64_le(tx.sequence)
-    tx.writes.put("${root}sequence", value.view_of())
+    microlytics.storage.stage_sequence(mut tx.writes, root, tx.sequence)
 }

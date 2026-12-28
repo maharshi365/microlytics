@@ -2,6 +2,7 @@
 !workspace.blood
 !package.blood
 !package.lock
+!storage/*.blood
 !core/**/*.blood
 !otlp/*.blood
 !remote/**/*.blood

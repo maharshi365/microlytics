@@ -1,0 +1,137 @@
+namespace microlytics.storage
+
+priv fn valid_field(name: str, kind: str, mut seen: Set<str>) -> bool {
+    !name.trim().is_empty() && seen.insert(std.text.ascii_lower_str(name)) &&
+        (kind == "int" || kind == "text" || kind == "date" || kind == "datetime")
+}
+
+priv fn calendar_value(kind: str, s: str) -> bool {
+    if kind == "text" { return true }
+    let pattern = if kind == "date" { "0000-00-00" } else { "0000-00-00 00:00:00" }
+    if s.len() != pattern.len() { return false }
+    for i in 0..s.len() {
+        if pattern.byte(i) == '0' {
+            if !std.text.is_ascii_digit(s.byte(i)) { return false }
+        } else if s.byte(i) != pattern.byte(i) { return false }
+    }
+    let year = std.num.parse_u64(s[0..4]) ?? 0
+    let month = std.num.parse_u64(s[5..7]) ?? 0
+    let day = std.num.parse_u64(s[8..10]) ?? 0
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let days: u64 = match month {
+        2 => if leap { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+    if year == 0 || month == 0 || month > 12 || day == 0 || day > days { return false }
+    kind == "date" || ((std.num.parse_u64(s[11..13]) ?? 24) < 24 &&
+        (std.num.parse_u64(s[14..16]) ?? 60) < 60 && (std.num.parse_u64(s[17..19]) ?? 60) < 60)
+}
+
+// Zigzag keeps small signed values close together for page compression.
+priv fn signed_code(n: i64) -> u64 {
+    if n < 0 { (-(n + 1)).to_u64() * 2 + 1 } else { n.to_u64() * 2 }
+}
+
+priv fn signed_value(code: u64) -> i64 {
+    let half = (code / 2).to_i64()
+    if code % 2 == 0 { half } else { -half - 1 }
+}
+
+priv fn put_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_u64_le(s.len())
+    out.push_str(s)
+}
+
+// Bind the numeric pages to their position and dictionary in the schema.
+priv fn codes_checksum(codes: Vec<u64>) -> u32 {
+    let bytes = std.bytes.Bytes.new()
+    for code in codes { bytes.push_u64_le(code) }
+    std.hash.crc32c(bytes.view_of())
+}
+
+priv fn encode_field(mut meta: std.bytes.Bytes, kind: str, values: Vec<str>) -> Vec<u64> fails { Error } {
+    let codes = Vec.with_capacity<u64>(values.len())
+    if kind == "int" {
+        // Keep only exceptional decimal spellings (leading zeroes, explicit signs).
+        let extra: Vec<u64> = []
+        for i in 0..values.len() {
+            let parsed: Option<i64> = try std.num.parse_i64(values[i])
+            let .Some(n) = parsed else { fail .Invalid }
+            codes.push(signed_code(n))
+            if values[i] != "$n" { extra.push(i) }
+        }
+        meta.push_u64_le(extra.len())
+        for i in extra {
+            meta.push_u64_le(i)
+            put_string(mut meta, values[i])
+        }
+    } else {
+        let dict = Map.new<str, u64>()
+        for value in values {
+            if dict.lookup(value) is .Some(code) { codes.push(code) }
+            else {
+                if !calendar_value(kind, value) { fail .Invalid }
+                let code = dict.len()
+                dict.insert(value.clone(), code)
+                codes.push(code)
+            }
+        }
+        meta.push_u64_le(dict.len())
+        for value in dict.keys_view() { put_string(mut meta, value) }
+    }
+    meta.push_u32_le(codes_checksum(codes))
+    codes
+}
+
+priv fn next_word(data: [u8], mut pos: u64) -> u64 fails { Error } {
+    if data.len() - pos < 8 { fail .Corrupt }
+    let value = std.bytes.load_u64_le(data, pos)
+    pos += 8
+    value
+}
+
+priv fn next_string(data: [u8], mut pos: u64) -> str fails { Error } {
+    let len = next_word(data, mut pos)?
+    if len > data.len() - pos { fail .Corrupt }
+    let start = pos
+    pos += len
+    std.text.from_utf8_slice(data[start..pos]) catch { std.Malformed {..} => fail .Corrupt }
+}
+
+priv fn decode_field(data: [u8], mut pos: u64, kind: str, codes: Vec<u64>) -> Vec<str> fails { Error } {
+    let size = next_word(data, mut pos)?
+    if size > codes.len() { fail .Corrupt }
+    let values = Vec.with_capacity<str>(codes.len())
+    if kind == "int" {
+        for code in codes { values.push("${signed_value(code)}") }
+        let start: u64 = 0
+        for _ in 0..size {
+            let i = next_word(data, mut pos)?
+            if i < start || i >= codes.len() { fail .Corrupt }
+            let s = next_string(data, mut pos)?
+            let parsed: Option<i64> = try std.num.parse_i64(s)
+            let .Some(n) = parsed else { fail .Corrupt }
+            if signed_code(n) != codes[i] { fail .Corrupt }
+            values[i] = move s
+            start = i + 1
+        }
+    } else {
+        let dict: Vec<str> = []
+        for _ in 0..size {
+            let s = next_string(data, mut pos)?
+            if !calendar_value(kind, s) { fail .Corrupt }
+            dict.push(move s)
+        }
+        let used: u64 = 0
+        for code in codes {
+            if code >= size || code > used { fail .Corrupt }
+            if code == used { used += 1 }
+            values.push(dict[code].clone())
+        }
+        if used != size { fail .Corrupt }
+    }
+    if data.len() - pos < 4 || std.bytes.load_u32_le(data, pos) != codes_checksum(codes) { fail .Corrupt }
+    pos += 4
+    values
+}

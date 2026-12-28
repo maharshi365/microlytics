@@ -6,12 +6,14 @@ RUN curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0
     && tar xzf blood.tar.gz && rm blood.tar.gz
 WORKDIR /work
 COPY workspace.blood package.blood package.lock ./
+COPY storage/package.blood ./storage/
 COPY core/package.blood ./core/
 COPY otlp/package.blood ./otlp/
 COPY remote/package.blood ./remote/
 COPY lab/package.blood ./lab/
 RUN blood pkg fetch
 COPY lab/ ./lab/
+COPY storage/*.blood ./storage/
 COPY core/ ./core/
 COPY otlp/*.blood ./otlp/
 COPY remote/ ./remote/

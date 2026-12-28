@@ -4,6 +4,7 @@ Package {
     entry: "microlytics.lab.main"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty]
     deps: [
+        Dep { name: "microlytics.storage", caps: [.Fs] }
         Dep { name: "microlytics.core", caps: [.Fs] }
         Dep { name: "microlytics.otlp", caps: [.Fs] }
         Dep { name: "microlytics.remote", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

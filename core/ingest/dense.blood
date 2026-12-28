@@ -168,11 +168,11 @@ priv fn put_dense(mut tx: Ingestion, root: str, first: u64, now_ms: u64, data: [
             let pending = std.bytes.Bytes.with_capacity(8 + packed.len())
             pending.push_u64_le(std.u64.MAX)
             pending.push_bytes(packed)
-            tx.writes.put("${root}p/${tx.sequence}", pending.view_of())
-        } else { tx.writes.put("${root}p/${tx.sequence}", projection) }
+            microlytics.storage.stage_part(mut tx.writes, root, tx.sequence, pending.view_of())
+        } else { microlytics.storage.stage_part(mut tx.writes, root, tx.sequence, projection) }
     } else {
         tx.writes.put("${root}d/$first", data)
-        tx.writes.put("${root}p/${tx.sequence}", projection)
+        microlytics.storage.stage_part(mut tx.writes, root, tx.sequence, projection)
     }
     Receipt { sequence: tx.sequence, accepted: 500, duplicates: 0, received_ms: now_ms }
 }

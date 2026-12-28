@@ -42,9 +42,12 @@ pub enum Error { Invalid, Conflict, Missing, Limit, Corrupt, Disabled, Behind }
 pub fn prefix(s: Scope) -> str { "v1/${s.project}/${s.environment}/" }
 
 priv fn counter(mut db: kv.KvDb, key: str) -> u64 needs { std.sys.Fs } fails { kv.Error, Error } {
-    let .Some(data) = db.get(key)? else { return 0 }
-    if data.len() != 8 { fail Error.Corrupt }
-    std.bytes.load_u64_le(data, 0)
+    microlytics.storage.counter(mut db, key) catch {
+        microlytics.storage.Error.Corrupt => fail Error.Corrupt
+        microlytics.storage.Error.Invalid => fail Error.Invalid
+        microlytics.storage.Error.Limit => fail Error.Limit
+        _ => ?
+    }
 }
 
 priv fn read_session(mut db: kv.KvDb, key: [u8], mut data: std.bytes.Bytes) -> Option<Session>

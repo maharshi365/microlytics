@@ -75,7 +75,7 @@ priv fn compact_dense(data: [u8]) -> Vec<u8> fails { Error } {
             if value < low { low = value }
             if value > high { high = value }
         }
-        let stream = encode_numbers(values, low, high)
+        let stream = microlytics.storage.encode_numbers(values, low, high)
         if out.len() + 2 + stream.len() >= data.len() { return copy_dense_bytes(data) }
         out.push_u16_le(stream.len().to_u16())
         out.push_bytes(stream)

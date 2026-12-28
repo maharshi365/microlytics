@@ -1,0 +1,149 @@
+namespace microlytics.storage
+
+@derive(Copy)
+pub enum Error { Invalid, Corrupt, Limit }
+
+priv fn bit_width(value: u64) -> u64 {
+    let width: u64 = 0
+    let rest = value
+    while rest != 0 {
+        rest = rest >> 1
+        width += 1
+    }
+    width
+}
+
+// Low bits first. At most seven pending bits carry over to the next row.
+priv fn append_bits(mut out: std.bytes.Bytes, values: [u64], base: u64, width: u64) {
+    let bits: u64 = 0
+    let pending: u64 = 0
+    for value in values {
+        bits = bits | ((value - base) << pending)
+        pending += width
+        while pending >= 8 {
+            out.push_byte((bits & 255).to_u8())
+            bits = bits >> 8
+            pending -= 8
+        }
+    }
+    if pending != 0 { out.push_byte(bits.to_u8()) }
+}
+
+priv fn unpack_bits(data: [u8], rows: u64, base: u64, width: u64) -> Vec<u64> fails { Error } {
+    if data.len() != (rows * width + 7) / 8 { fail .Corrupt }
+    let values = Vec.with_capacity<u64>(rows)
+    let bits: u64 = 0
+    let pending: u64 = 0
+    let pos: u64 = 0
+    let mask: u64 = (1 << width) - 1
+    for i in 0..rows {
+        while pending < width {
+            bits = bits | (data[pos].to_u64() << pending)
+            pos += 1
+            pending += 8
+        }
+        let delta = bits & mask
+        if delta > std.u64.MAX - base { fail .Corrupt }
+        values.push(base + delta)
+        bits = bits >> width
+        pending -= width
+    }
+    if bits != 0 { fail .Corrupt }
+    values
+}
+
+// Width 64 denotes raw little-endian words without a base.
+pub fn encode_numbers(values: [u64], low: u64, high: u64) -> Vec<u8> {
+    if values.len() == 0 || values.len() > 500 { return [] }
+    let width: u64 = if high < low { 64 } else { bit_width(high - low) }
+    if width <= 56 {
+        let found_base = false
+        for value in values {
+            if value < low || value > high {
+                width = 64
+                break
+            }
+            if value == low { found_base = true }
+        }
+        if !found_base { width = 64 }
+    }
+    let out = std.bytes.Bytes.new()
+    if width > 56 || 8 + (values.len() * width + 7) / 8 >= values.len() * 8 {
+        out.push_byte(64)
+        for value in values { out.push_u64_le(value) }
+    } else {
+        out.push_byte(width.to_u8())
+        out.push_u64_le(low)
+        append_bits(mut out, values, low, width)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_numbers(data: [u8], rows: u64) -> Vec<u64> fails { Error } {
+    if rows == 0 || rows > 500 || data.len() < 9 { fail .Corrupt }
+    let width = data[0].to_u64()
+    if width == 64 {
+        if data.len() != 1 + rows * 8 { fail .Corrupt }
+        let values = Vec.with_capacity<u64>(rows)
+        for i in 0..rows { values.push(std.bytes.load_u64_le(data, 1 + i * 8)) }
+        return values
+    }
+    if width > 56 { fail .Corrupt }
+    let base = std.bytes.load_u64_le(data, 1)
+    let values = unpack_bits(data[9..data.len()], rows, base, width)?
+    if !values.contains(base) { fail .Corrupt }
+    values
+}
+
+priv fn read_dictionary(data: [u8], count: u64, rows: u64) -> Set<str> fails { Error } {
+    if count == 0 || count > rows { fail .Corrupt }
+    let dictionary = Set.new<str>()
+    let pos: u64 = 0
+    for i in 0..count {
+        if pos >= data.len() { fail .Corrupt }
+        let len = data[pos].to_u64()
+        pos += 1
+        if len == 0 || len > 128 || pos + len > data.len() { fail .Corrupt }
+        let .Ok(value) = try std.text.from_utf8_slice(data[pos..pos + len]) else { fail .Corrupt }
+        if !dictionary.insert(move value) { fail .Corrupt }
+        pos += len
+    }
+    if pos != data.len() { fail .Corrupt }
+    dictionary
+}
+
+priv fn validate_codes(codes: [u64], count: u64) fails { Error } {
+    let next: u64 = 0
+    for code in codes {
+        if code > next || code >= count { fail .Corrupt }
+        if code == next { next += 1 }
+    }
+    if next != count { fail .Corrupt }
+}
+
+pub fn encode_dictionary(dictionary: [u8], count: u64, codes: [u64]) -> Vec<u8> fails { Error } {
+    if codes.len() > 500 { fail .Limit }
+    read_dictionary(dictionary, count, codes.len())?
+    validate_codes(codes, count)?
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(count.to_u16())
+    out.push_bytes(dictionary)
+    append_bits(mut out, codes, 0, bit_width(count - 1))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_strings(data: [u8], rows: u64) -> Vec<str> fails { Error } {
+    if rows == 0 || rows > 500 || data.len() < 2 { fail .Corrupt }
+    let count = std.bytes.load_u16_le(data, 0).to_u64()
+    if count == 0 || count > rows { fail .Corrupt }
+    let width = bit_width(count - 1)
+    let size = (rows * width + 7) / 8
+    if data.len() < 2 + size { fail .Corrupt }
+    let start = data.len() - size
+    let dictionary = read_dictionary(data[2..start], count, rows)?
+    let codes = unpack_bits(data[start..data.len()], rows, 0, width)?
+    validate_codes(codes, count)?
+    let values = Vec.with_capacity<str>(rows)
+    for code in codes { values.push(dictionary.items_view()[code].clone()) }
+    values
+}

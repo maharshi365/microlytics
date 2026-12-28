@@ -1,0 +1,38 @@
+namespace microlytics.storage
+
+test "numbers preserve little-endian bases and low-bit-first deltas" {
+    let packed = encode_numbers([258, 261, 259, 260, 261], 258, 261)
+    assert packed == [2, 2, 1, 0, 0, 0, 0, 0, 0, 156, 3]
+    assert decode_numbers(packed, 5)? == [258, 261, 259, 260, 261]
+    let constant = Vec.filled<u64>(500, std.u64.MAX)
+    let data = encode_numbers(constant, std.u64.MAX, std.u64.MAX)
+    assert data.len() == 9 && data[0] == 0
+    assert decode_numbers(data, 500)? == constant
+    let raw = encode_numbers([0, std.u64.MAX], 0, std.u64.MAX)
+    assert raw.len() == 17 && raw[0] == 64
+    assert decode_numbers(raw, 2)? == [0, std.u64.MAX]
+}
+
+test "numbers tolerate false bounds and reject malformed streams" {
+    assert decode_numbers(encode_numbers([9, 7], 9, 8), 2)? == [9, 7]
+    assert decode_numbers(encode_numbers([9, 7], 8, 9), 2)? == [9, 7]
+    let data = encode_numbers([0, 1], 0, 1)
+    for i in 0..data.len() { assert (try decode_numbers(data[0..i], 2)).is_err() }
+    assert (try decode_numbers(data, std.u64.MAX)).is_err()
+    data[9] = 4
+    assert (try decode_numbers(data, 2)).is_err()
+    data[0] = 57
+    assert (try decode_numbers(data, 2)).is_err()
+    assert (try decode_numbers([1,255,255,255,255,255,255,255,255,2], 2)).is_err()
+}
+
+test "dictionary preserves first use order and validates entries and codes" {
+    let data = encode_dictionary([1,97,2,195,169], 2, [0,1,0,1])?
+    assert data == [2,0,1,97,2,195,169,10]
+    assert decode_strings(data, 4)? == ["a", "é", "a", "é"]
+    assert (try encode_dictionary([1,97,1,98], 2, [1,0])).is_err()
+    assert (try encode_dictionary([1,97,1,98], 2, [0,0])).is_err()
+    assert (try encode_dictionary([1,97,1,97], 2, [0,1])).is_err()
+    assert (try decode_strings([1,0,1,255], 1)).is_err()
+    assert (try decode_strings([2,0,1,97,1,98,6], 2)).is_err()
+}

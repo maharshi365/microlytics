@@ -1,0 +1,44 @@
+namespace microlytics.storage
+
+pub fn stage_part(mut writes: kv.WriteBatch, root: str, sequence: u64, data: [u8]) {
+    writes.put("${root}p/$sequence", data)
+}
+
+pub fn stage_window(mut writes: kv.WriteBatch, root: str, sequence: u64, lo: u64, hi: u64, count: u8) {
+    let bounds = std.bytes.Bytes.with_capacity(29)
+    bounds.push_u64_le(sequence)
+    bounds.push_u64_le(lo)
+    bounds.push_u64_le(hi)
+    bounds.push_byte(count)
+    let checksum = std.hash.crc32(bounds.view_of())
+    bounds.push_u32_le(checksum)
+    writes.put("${root}w/$sequence", bounds.view_of())
+}
+
+pub fn stage_sequence(mut writes: kv.WriteBatch, root: str, sequence: u64) {
+    put_counter(mut writes, "${root}sequence", sequence)
+}
+
+pub fn block_bounds(mut db: kv.KvDb, root: str, end: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { kv.Error } {
+    db.get("${root}z/$end")?
+}
+
+pub fn visit_pending<E: Copy>(mut db: kv.KvDb, root: str, begin: u64, end: u64, current: u64,
+    missing: E, each: [u8] -> Result<(), E> from {}) -> Option<E> needs { std.sys.Fs } fails { kv.Error } {
+    if end == current {
+        let fault: Option<E> = .None
+        db.scan_prefix_each_while("${root}p/") { _key, data =>
+            if each(data) is .Err(err) {
+                fault = .Some(err)
+                false
+            } else { true }
+        }?
+        return fault
+    }
+    for i in begin..end {
+        let .Some(data) = db.get("${root}p/${i + 1}")? else { return .Some(missing) }
+        if each(data) is .Err(err) { return .Some(err) }
+    }
+    .None
+}

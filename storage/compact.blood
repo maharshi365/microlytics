@@ -1,0 +1,101 @@
+namespace microlytics.storage
+
+pub const BLOCK_WIDTH: u64 = 64
+
+pub fn counter(mut db: kv.KvDb, key: str) -> u64 needs { std.sys.Fs } fails { kv.Error, Error } {
+    let .Some(data) = db.get(key)? else { return 0 }
+    if data.len() != 8 { fail Error.Corrupt }
+    std.bytes.load_u64_le(data, 0)
+}
+
+pub fn put_counter(mut writes: kv.WriteBatch, key: str, value: u64) {
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(value)
+    writes.put(key, data.view_of())
+}
+
+pub struct BlockPart {
+    pub payload: Vec<u8>
+    pub lower: u64
+    pub upper: u64
+}
+
+@derive(Copy)
+pub struct Compaction {
+    pub sequence: u64
+    pub through: u64
+    pub blocks: u64 = 0
+    pub bytes: u64 = 0
+    pub max_block_bytes: u64 = 0
+}
+
+pub fn block_position(mut db: kv.KvDb, root: str) -> Compaction
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let sequence = counter(mut db, "${root}sequence")?
+    let through = counter(mut db, "${root}sealed")?
+    if through > sequence || through % BLOCK_WIDTH != 0 { fail Error.Corrupt }
+    Compaction { sequence, through }
+}
+
+// Commit each complete block, its bounds and input deletions in one WAL frame.
+pub fn compact(mut db: kv.KvDb, root: str, limit: u64, max_bytes: u64,
+    decode: (move Vec<u8>) -> Option<BlockPart>) -> Compaction
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let stats = block_position(mut db, root)?
+    while stats.sequence - stats.through >= BLOCK_WIDTH && stats.blocks < limit {
+        let writes = kv.WriteBatch.new()
+        let block = std.bytes.Bytes.new()
+        let first = std.u64.MAX
+        let last: u64 = 0
+        for i in 0..BLOCK_WIDTH { block.push_u32_le(0) }
+        for i in 0..BLOCK_WIDTH {
+            let key = "${root}p/${stats.through + i + 1}"
+            let .Some(data) = db.get(key)? else { fail Error.Corrupt }
+            let .Some(part) = decode(move data) else { fail Error.Corrupt }
+            if part.lower > part.upper || part.payload.is_empty() { fail Error.Corrupt }
+            let end = block.len() + part.payload.len()
+            if end > max_bytes || end > std.u32.MAX.to_u64() { fail Error.Limit }
+            first = std.num.min(first, part.lower)
+            last = std.num.max(last, part.upper)
+            block.push_bytes(part.payload)
+            block.put_u32_le(i * 4, end.to_u32())
+            writes.delete(key)
+            let window = "${root}w/${stats.through + i + 1}"
+            if db.contains(window)? { writes.delete(window) }
+        }
+        stats.through += BLOCK_WIDTH
+        stats.blocks += 1
+        stats.bytes += block.len()
+        stats.max_block_bytes = std.num.max(stats.max_block_bytes, block.len())
+        writes.put("${root}c/${stats.through}", block.view_of())
+        let bounds = std.bytes.Bytes.new()
+        bounds.push_u64_le(first)
+        bounds.push_u64_le(last)
+        writes.put("${root}z/${stats.through}", bounds.view_of())
+        put_counter(mut writes, "${root}sealed", stats.through)
+        db.write_batch(writes)?
+    }
+    stats
+}
+
+pub fn part_offset(block: [u8], i: u64) -> u64
+    requires block.len() >= BLOCK_WIDTH * 4 && i < BLOCK_WIDTH {
+    if i == 0 { BLOCK_WIDTH * 4 } else { std.bytes.load_u32_le(block, (i - 1) * 4).to_u64() }
+}
+
+pub fn part_at(block: [u8], i: u64) -> [u8] from { block } fails { Error } {
+    if block.len() < BLOCK_WIDTH * 4 || i >= BLOCK_WIDTH { fail .Corrupt }
+    let start = part_offset(block, i)
+    let end = std.bytes.load_u32_le(block, i * 4).to_u64()
+    if start < BLOCK_WIDTH * 4 || end > block.len() || end <= start ||
+        (i == BLOCK_WIDTH - 1 && end != block.len()) { fail .Corrupt }
+    block[start..end]
+}
+
+pub fn load_block(mut db: kv.KvDb, root: str, index: u64, sealed: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    if index == std.u64.MAX || sealed % BLOCK_WIDTH != 0 { fail Error.Corrupt }
+    let key = if index < sealed { "${root}c/${(index / BLOCK_WIDTH + 1) * BLOCK_WIDTH}" } else { "${root}p/${index + 1}" }
+    let .Some(bytes) = db.get(key)? else { fail Error.Corrupt }
+    move bytes
+}

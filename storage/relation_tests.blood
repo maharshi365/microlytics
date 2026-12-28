@@ -1,0 +1,84 @@
+namespace microlytics.storage
+
+test "relation metadata, dictionary and numeric page damage fail closed" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("case")?
+        defer kv.KvDb.close(move db)?
+        assert create_relation(mut db, "t", ["v", "w"], ["text", "int"], [["a", "a", "b"], ["1", "2", "3"]])?
+        for key in ["relations/1/t", "relations/meta/1/0", "tables/12/relation/1/0/0/0"] {
+            let .Some(data) = db.get(key)? else { fail Error.Corrupt }
+            data[0] = data[0] ^ 1
+            db.put(key, data)?
+            assert try { read_relation(mut db, "t")?; false } catch { Error.Corrupt => true, _ => ? }
+            data[0] = data[0] ^ 1
+            db.put(key, data)?
+            assert read_relation(mut db, "t")?.is_some()
+        }
+        let .Some(page) = db.get("tables/12/relation/1/0/0/0")? else { fail Error.Corrupt }
+        db.put("tables/12/relation/1/0/1/0", page)?
+        assert try { read_relation(mut db, "t")?; false } catch { Error.Corrupt => true, _ => ? }
+    }
+}
+
+test "105 mixed columns reopen with 10000 rows" {
+    provide { std.sys.MemFs } {
+        let names: Vec<str> = []
+        let kinds: Vec<str> = []
+        let columns: Vec<Vec<str>> = []
+        for i in 0..105 {
+            names.push("field$i")
+            kinds.push(if i % 2 == 0 { "int" } else { "text" })
+            let values = Vec.with_capacity<str>(10000)
+            for j in 0..10000 {
+                values.push(if i % 2 == 0 { "-${i + j}" } else { "word-$i-${j % 77}" })
+            }
+            columns.push(move values)
+        }
+        {
+            let db = kv.KvDb.open("mixed")?
+            defer kv.KvDb.close(move db)?
+            assert create_relation(mut db, "mixed", names, kinds, columns)?
+        }
+        let db = kv.KvDb.open("mixed")?
+        defer kv.KvDb.close(move db)?
+        let .Some(data) = read_relation(mut db, "mixed")? else { fail Error.Corrupt }
+        assert data.names == names && data.kinds == kinds && data.columns == columns
+    }
+}
+
+test "relation creation skips interrupted physical writes and spans row and dictionary chunks" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("partial")?
+        defer kv.KvDb.close(move db)?
+        let id = reserve_relation(mut db)?
+        append(mut db, "relation/$id/0", [[42]])?
+        assert read_relation(mut db, "t")?.is_none()
+        let long = "漢"
+        for _ in 0..19 { long.push(long.clone()) }
+        let values = Vec.filled<str>(10001, "ok")
+        values[10000] = long.clone()
+        assert create_relation(mut db, "t", ["v"], ["text"], [move values])?
+        let .Some(data) = read_relation(mut db, "t")? else { fail Error.Corrupt }
+        assert data.columns[0].len() == 10001
+        assert data.columns[0][9999] == "ok" && data.columns[0][10000] == long
+    }
+}
+
+test "relations span physical table widths and support empty rows" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("wide")?
+        defer kv.KvDb.close(move db)?
+        let names: Vec<str> = []
+        let columns: Vec<Vec<str>> = []
+        for i in 0..257 {
+            names.push("c$i")
+            columns.push(["$i"])
+        }
+        assert create_relation(mut db, "wide", names, Vec.filled<str>(257, "int"), columns)?
+        let .Some(data) = read_relation(mut db, "wide")? else { fail Error.Corrupt }
+        assert data.names == names && data.columns == columns
+        assert create_relation(mut db, "empty", ["v"], ["int"], [[]])?
+        let .Some(empty) = read_relation(mut db, "empty")? else { fail Error.Corrupt }
+        assert empty.columns == [[]] && empty.names == ["v"]
+    }
+}

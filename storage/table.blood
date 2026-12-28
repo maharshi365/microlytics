@@ -1,0 +1,143 @@
+namespace microlytics.storage
+
+priv const MAX_COLUMNS: u64 = 256
+
+@derive(Copy, Eq)
+pub struct Group { pub value: u64, pub count: u64 }
+
+// The worst retained group is at the root of a max heap.
+impl Ord for Group {
+    fn unordered(_v: Group) -> bool { false }
+
+    fn cmp(a: Group, b: Group) -> Ordering {
+        if a.count == b.count { a.value.cmp(b.value) } else { b.count.cmp(a.count) }
+    }
+}
+
+@derive(Copy)
+priv struct TableInfo { width: u64, rows: u64 }
+
+priv fn table_root(table: str) -> str fails { Error } {
+    if table.is_empty() { fail .Invalid }
+    if table.len() > 255 { fail .Limit }
+    "tables/${table.len()}/$table"
+}
+
+priv fn put_record(mut writes: kv.WriteBatch, key: str, mut record: std.bytes.Bytes) {
+    let checksum = std.hash.crc32c(record.view_of())
+    record.push_u32_le(checksum)
+    writes.put(key, record.view_of())
+}
+
+priv fn verify_record(data: [u8]) fails { Error } {
+    if data.len() < 4 { fail .Corrupt }
+    let end = data.len() - 4
+    if std.hash.crc32c(data[0..end]) != std.bytes.load_u32_le(data, end) { fail .Corrupt }
+}
+
+priv fn table_info(mut db: kv.KvDb, root: str) -> TableInfo
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let .Some(data) = db.get(root)? else { return TableInfo { width: 0, rows: 0 } }
+    if data.len() != 20 { fail Error.Corrupt }
+    verify_record(data)?
+    let width = std.bytes.load_u64_le(data, 0)
+    let rows = std.bytes.load_u64_le(data, 8)
+    if width == 0 || width > MAX_COLUMNS || rows == 0 { fail Error.Corrupt }
+    TableInfo { width, rows }
+}
+
+priv fn put_page(mut writes: kv.WriteBatch, key: str, values: [u64]) {
+    let low = values[0]
+    let high = low
+    for value in values {
+        if value < low { low = value }
+        if value > high { high = value }
+    }
+    let encoded = encode_numbers(values, low, high)
+    let page = std.bytes.Bytes.with_capacity(encoded.len() + 8)
+    page.push_u32_le(values.len().to_u32())
+    page.push_bytes(encoded)
+    put_record(mut writes, key, mut page)
+}
+
+pub fn append(mut db: kv.KvDb, table: str, columns: [Vec<u64>])
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let root = table_root(table)?
+    if columns.len() == 0 || columns[0].is_empty() { fail Error.Invalid }
+    let rows = columns[0].len()
+    if rows > 10000 || columns.len() > MAX_COLUMNS { fail Error.Limit }
+    for column in columns {
+        if column.len() != rows { fail Error.Invalid }
+    }
+    let info = table_info(mut db, root)?
+    if info.width != 0 && info.width != columns.len() { fail Error.Invalid }
+    if rows > std.u64.MAX - info.rows { fail Error.Limit }
+    let writes = kv.WriteBatch.new()
+    for i in 0..columns.len() {
+        let start: u64 = 0
+        while start < rows {
+            let end = std.num.min(start + 500, rows)
+            put_page(mut writes, "$root/$i/${info.rows + start}", columns[i].view_of()[start..end])
+            start = end
+        }
+    }
+    let meta = std.bytes.Bytes.new()
+    meta.push_u64_le(columns.len())
+    meta.push_u64_le(info.rows + rows)
+    put_record(mut writes, root, mut meta)
+    db.write_batch_with(writes, .Stable)?
+}
+
+pub fn count(mut db: kv.KvDb, table: str) -> u64 needs { std.sys.Fs } fails { kv.Error, Error } {
+    table_info(mut db, table_root(table)?)?.rows
+}
+
+pub fn visit_column(mut db: kv.KvDb, table: str, column: u64, visit: |[u64]| -> ())
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let root = table_root(table)?
+    let info = table_info(mut db, root)?
+    if info.rows == 0 { return }
+    if column >= info.width { fail Error.Invalid }
+    let start: u64 = 0
+    let page = std.bytes.Bytes.new()
+    while start < info.rows {
+        page.clear()
+        if !db.get_into("$root/$column/$start", mut page)? { fail Error.Corrupt }
+        let data = page.view_of()
+        if data.len() <= 8 { fail Error.Corrupt }
+        verify_record(data)?
+        let rows = std.bytes.load_u32_le(data, 0).to_u64()
+        if rows == 0 || rows > 500 || rows > info.rows - start { fail Error.Corrupt }
+        let values = decode_numbers(data[4..data.len() - 4], rows)?
+        visit(values)
+        start += rows
+    }
+}
+
+pub fn distinct(mut db: kv.KvDb, table: str, column: u64) -> u64
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let seen = Set.new<u64>()
+    visit_column(mut db, table, column) { values =>
+        for value in values { let _ = seen.insert(value) }
+    }?
+    seen.len()
+}
+
+pub fn top(mut db: kv.KvDb, table: str, column: u64, limit: u64) -> Vec<Group>
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let counts = Map.new<u64, u64>()
+    visit_column(mut db, table, column) { values =>
+        for value in values {
+            let _ = counts.update_or_insert(value, || 1, |mut n| { n += 1 })
+        }
+    }?
+    let heap = std.BinaryHeap.with_capacity<Group>(std.num.min(limit, counts.len()))
+    counts.for_each { value, count =>
+        let group = Group { value, count }
+        if heap.len() < limit { heap.push(group) }
+        else if heap.peek_cloned() is .Some(worst) {
+            if group.cmp(worst) == .Less { let _ = heap.replace_top(group) }
+        }
+    }
+    std.BinaryHeap.into_sorted_vec(move heap)
+}

@@ -272,7 +272,7 @@ pub fn actor_counts(mut db: kv.KvDb, s: Scope, q: ActorQuery) -> ActorResult
     while index < packed {
         let take = std.num.min(WIDTH, packed - index)
         if !q.full_scan && (q.start_ms != 0 || q.end_ms != std.u64.MAX) {
-            if db.get("${root}z/${index + WIDTH}")? is .Some(bounds) {
+            if microlytics.storage.block_bounds(mut db, root, index + WIDTH)? is .Some(bounds) {
                 if bounds.len() != 16 { fail Error.Corrupt }
                 let lo = std.bytes.load_u64_le(bounds, 0)
                 let hi = std.bytes.load_u64_le(bounds, 8)
@@ -292,20 +292,9 @@ pub fn actor_counts(mut db: kv.KvDb, s: Scope, q: ActorQuery) -> ActorResult
     let pending_end = if !q.full_scan && (q.start_ms != 0 || q.end_ms != std.u64.MAX) {
         scan_pending_windows(mut db, root, mut state, q, packed, cut)?
     } else { cut }
-    if pending_end == current {
-        let fault: Option<Error> = .None
-        db.scan_prefix_each_while("${root}p/") { _key, data =>
-            if (try actor_part(mut state, q, data)) is .Err(err) {
-                fault = .Some(err)
-                false
-            } else { true }
-        }?
-        if fault is .Some(err) { fail err }
-    } else {
-        for i in packed..pending_end {
-            let .Some(part) = db.get("${root}p/${i + 1}")? else { fail Error.Corrupt }
-            actor_part(mut state, q, part)?
-        }
-    }
+    let fault = microlytics.storage.visit_pending(mut db, root, packed, pending_end, current, Error.Corrupt) { data =>
+        try actor_part(mut state, q, data)
+    }?
+    if fault is .Some(err) { fail err }
     finish_actors(move state, q.join_name.is_some())?
 }

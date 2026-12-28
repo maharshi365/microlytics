@@ -1,0 +1,30 @@
+namespace microlytics.storage
+
+test "pending cuts read numbered parts until a gap and current scans stop on visitor failure" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("parts")?
+        defer kv.KvDb.close(move db)?
+        let writes = kv.WriteBatch.new()
+        stage_part(mut writes, "a/", 9, [9])
+        stage_part(mut writes, "a/", 10, [10])
+        stage_part(mut writes, "a/", 12, [12])
+        stage_sequence(mut writes, "a/", 12)
+        db.write_batch(writes)?
+        let current = counter(mut db, "a/sequence")?
+        assert current == 12
+        let seen: Vec<u8> = []
+        let gap = visit_pending(mut db, "a/", 8, 11, current, Error.Corrupt) { data =>
+            seen.push(data[0])
+            .Ok(())
+        }?
+        assert gap is .Some(.Corrupt)
+        assert seen == [9, 10]
+        seen.clear()
+        let stopped = visit_pending(mut db, "a/", 8, current, current, Error.Corrupt) { data =>
+            seen.push(data[0])
+            .Err(Error.Limit)
+        }?
+        assert stopped is .Some(.Limit)
+        assert seen.len() == 1
+    }
+}

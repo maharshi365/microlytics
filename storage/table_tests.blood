@@ -1,0 +1,108 @@
+namespace microlytics.storage
+
+test "distinct and top include late duplicates beyond 1048576 groups" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("high-cardinality")?
+        defer kv.KvDb.close(move db)?
+        for batch in 0..105 {
+            let values = Vec.with_capacity<u64>(10000)
+            for i in 0..10000 { values.push(batch * 10000 + i) }
+            append(mut db, "a", [move values])?
+        }
+        append(mut db, "a", [[1049999, 7, 1049999, 1048576]])?
+        assert distinct(mut db, "a", 0)? == 1050000
+        let groups = top(mut db, "a", 0, 3)?
+        assert groups.len() == 3
+        assert groups[0].value == 1049999 && groups[0].count == 3
+        assert groups[1].value == 7 && groups[1].count == 2
+        assert groups[2].value == 1048576 && groups[2].count == 2
+    }
+}
+
+test "large column counts exact groups and breaks frequency ties by value" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("large")?
+        defer kv.KvDb.close(move db)?
+        for batch in 0..100 {
+            let values = Vec.with_capacity<u64>(10000)
+            for i in 0..10000 {
+                values.push(79999 - ((batch * 10000 + i) % 80000))
+            }
+            append(mut db, "a", [move values])?
+        }
+        assert count(mut db, "a")? == 1000000
+        assert distinct(mut db, "a", 0)? == 80000
+        let groups = top(mut db, "a", 0, 10)?
+        assert groups.len() == 10
+        for i in 0..10 {
+            assert groups[i].value == 40000 + i && groups[i].count == 13
+        }
+    }
+}
+
+test "column pages survive reopen and append across short pages" {
+    provide { std.sys.MemFs } {
+        {
+            let db = kv.KvDb.open("tables")?
+            defer kv.KvDb.close(move db)?
+            assert count(mut db, "a")? == 0
+            let values: Vec<u64> = []
+            for i in 0..10000 { values.push(i % 4) }
+            append(mut db, "a", [values, Vec.filled<u64>(10000, 7)])?
+            append(mut db, "a", [[3, 2], [0, std.u64.MAX]])?
+            append(mut db, "a/0", [[9]])?
+        }
+        let db = kv.KvDb.open("tables")?
+        defer kv.KvDb.close(move db)?
+        append(mut db, "a", [[3], [std.u64.MAX]])?
+        assert count(mut db, "a")? == 10003
+        assert count(mut db, "a/0")? == 1
+        assert distinct(mut db, "a", 0)? == 4
+        assert distinct(mut db, "a", 1)? == 3
+        let first = top(mut db, "a", 0, 3)?
+        assert first.len() == 3
+        assert first[0].value == 3 && first[0].count == 2502
+        assert first[1].value == 2 && first[1].count == 2501
+        assert first[2].value == 0 && first[2].count == 2500
+        let second = top(mut db, "a", 1, std.u64.MAX)?
+        assert second.len() == 3
+        assert second[1].value == std.u64.MAX && second[1].count == 2
+        assert second[2].value == 0 && second[2].count == 1
+    }
+}
+
+test "invalid table appends preserve rows and width" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("invalid")?
+        defer kv.KvDb.close(move db)?
+        assert try { append(mut db, "", [[1]])?; false } catch { Error.Invalid => true, _ => ? }
+        assert try { append(mut db, "a", [])?; false } catch { Error.Invalid => true, _ => ? }
+        assert try { append(mut db, "a", [[]])?; false } catch { Error.Invalid => true, _ => ? }
+        assert try { append(mut db, "a", [Vec.filled<u64>(10001, 0)])?; false }
+            catch { Error.Limit => true, _ => ? }
+        append(mut db, "a", [[1], [2]])?
+        assert try { append(mut db, "a", [[3]])?; false } catch { Error.Invalid => true, _ => ? }
+        assert try { append(mut db, "a", [[3], [4, 5]])?; false } catch { Error.Invalid => true, _ => ? }
+        assert try { distinct(mut db, "a", 2)?; false } catch { Error.Invalid => true, _ => ? }
+        assert count(mut db, "a")? == 1
+        assert top(mut db, "a", 0, 0)?.is_empty()
+    }
+}
+
+test "only reads of the damaged column fail until metadata is damaged" {
+    provide { std.sys.MemFs } {
+        let db = kv.KvDb.open("damaged")?
+        defer kv.KvDb.close(move db)?
+        append(mut db, "a", [[1, 2], [3, 3]])?
+        let root = table_root("a")?
+        let .Some(page) = db.get("$root/1/0")? else { fail Error.Corrupt }
+        page[4] = page[4] ^ 1
+        db.put("$root/1/0", page)?
+        assert count(mut db, "a")? == 2
+        assert distinct(mut db, "a", 0)? == 2
+        assert try { top(mut db, "a", 1, 1)?; false } catch { Error.Corrupt => true, _ => ? }
+        db.put(root, [0])?
+        assert try { count(mut db, "a")?; false } catch { Error.Corrupt => true, _ => ? }
+        assert try { append(mut db, "a", [[4], [5]])?; false } catch { Error.Corrupt => true, _ => ? }
+    }
+}

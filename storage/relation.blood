@@ -1,0 +1,134 @@
+namespace microlytics.storage
+
+pub struct RelationData {
+    pub names: Vec<str>
+    pub kinds: Vec<str>
+    pub columns: Vec<Vec<str>>
+}
+
+// Reserve a fresh physical name before any append. Interrupted imports stay
+// unreachable and a retry never appends to their partial row groups.
+priv fn reserve_relation(mut db: kv.KvDb) -> u64 needs { std.sys.Fs } fails { kv.Error, Error } {
+    let key = "relations/sequence"
+    let id: u64 = 1
+    if db.get(key)? is .Some(data) {
+        if data.len() != 12 { fail Error.Corrupt }
+        verify_record(data)?
+        let last = std.bytes.load_u64_le(data, 0)
+        if last == std.u64.MAX { fail Error.Limit }
+        id = last + 1
+    }
+    if db.get("relations/meta/$id/0")?.is_some() { fail Error.Corrupt }
+    let writes = kv.WriteBatch.new()
+    let record = std.bytes.Bytes.new()
+    record.push_u64_le(id)
+    put_record(mut writes, key, mut record)
+    db.write_batch_with(writes, .Stable)?
+    id
+}
+
+priv fn write_columns(mut db: kv.KvDb, id: u64, codes: Vec<Vec<u64>>, rows: u64)
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    let first: u64 = 0
+    while first < codes.len() {
+        let end = std.num.min(first + MAX_COLUMNS, codes.len())
+        let physical = "relation/$id/$first"
+        if count(mut db, physical)? != 0 { fail Error.Corrupt }
+        let start: u64 = 0
+        while start < rows {
+            let stop = std.num.min(start + 10000, rows)
+            let batch: Vec<Vec<u64>> = []
+            for i in first..end { batch.push(codes[i].slice(start, stop)) }
+            append(mut db, physical, batch)?
+            start = stop
+        }
+        first = end
+    }
+}
+
+pub fn create_relation(mut db: kv.KvDb, table: str, names: [str], kinds: [str], columns: [Vec<str>]) -> bool
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    if table.is_empty() || names.len() == 0 || names.len() != kinds.len() || names.len() != columns.len() {
+        fail Error.Invalid
+    }
+    let key = "relations/${table.len()}/$table"
+    if db.get(key)?.is_some() { return false }
+    let rows = columns[0].len()
+    let seen = Set.new<str>()
+    let meta = std.bytes.Bytes.new()
+    let codes: Vec<Vec<u64>> = []
+    put_string(mut meta, table)
+    for i in 0..names.len() {
+        if !valid_field(names[i], kinds[i], mut seen) || columns[i].len() != rows { fail Error.Invalid }
+        put_string(mut meta, names[i])
+        put_string(mut meta, kinds[i])
+        codes.push(encode_field(mut meta, kinds[i], columns[i])?)
+    }
+    let id = reserve_relation(mut db)?
+    write_columns(mut db, id, codes, rows)?
+    let start: u64 = 0
+    while start < meta.len() {
+        let end = std.num.min(start + 1048576, meta.len())
+        let chunk = kv.WriteBatch.new()
+        chunk.put("relations/meta/$id/$start", meta.view_of()[start..end])
+        db.write_batch_with(chunk, .Stable)?
+        start = end
+    }
+    let record = std.bytes.Bytes.new()
+    record.push_u64_le(id)
+    record.push_u64_le(rows)
+    record.push_u64_le(names.len())
+    record.push_u64_le(meta.len())
+    record.push_u32_le(std.hash.crc32c(meta.view_of()))
+    let publish = kv.WriteBatch.new()
+    put_record(mut publish, key, mut record)
+    db.write_batch_with(publish, .Stable)?
+    true
+}
+
+pub fn read_relation(mut db: kv.KvDb, table: str) -> Option<RelationData>
+    needs { std.sys.Fs } fails { kv.Error, Error } {
+    if table.is_empty() { fail Error.Invalid }
+    let .Some(record) = db.get("relations/${table.len()}/$table")? else { return .None }
+    if record.len() != 40 { fail Error.Corrupt }
+    verify_record(record)?
+    let id = std.bytes.load_u64_le(record, 0)
+    let rows = std.bytes.load_u64_le(record, 8)
+    let width = std.bytes.load_u64_le(record, 16)
+    let len = std.bytes.load_u64_le(record, 24)
+    if id == 0 || width == 0 { fail Error.Corrupt }
+    let meta = std.bytes.Bytes.new()
+    while meta.len() < len {
+        let .Some(chunk) = db.get("relations/meta/$id/${meta.len()}")? else { fail Error.Corrupt }
+        if chunk.is_empty() || chunk.len() > len - meta.len() { fail Error.Corrupt }
+        meta.push_bytes(chunk)
+    }
+    if std.hash.crc32c(meta.view_of()) != std.bytes.load_u32_le(record, 32) { fail Error.Corrupt }
+    let pos: u64 = 0
+    if next_string(meta.view_of(), mut pos)? != table { fail Error.Corrupt }
+    let result = RelationData { names: [], kinds: [], columns: [] }
+    let seen = Set.new<str>()
+    for i in 0..width {
+        let name = next_string(meta.view_of(), mut pos)?
+        let kind = next_string(meta.view_of(), mut pos)?
+        if !valid_field(name, kind, mut seen) { fail Error.Corrupt }
+        let local = i % MAX_COLUMNS
+        let physical = "relation/$id/${i - local}"
+        if local == 0 {
+            let info = table_info(mut db, table_root(physical)?)?
+            if info.rows != rows || (rows != 0 && info.width != std.num.min(MAX_COLUMNS, width - i)) {
+                fail Error.Corrupt
+            }
+        }
+        let codes: Vec<u64> = []
+        visit_column(mut db, physical, local) { page =>
+            for value in page { codes.push(value) }
+        }?
+        if codes.len() != rows { fail Error.Corrupt }
+        result.columns.push(decode_field(meta.view_of(), mut pos, kind, codes)?)
+        result.names.push(move name)
+        result.kinds.push(move kind)
+    }
+    if pos != len { fail Error.Corrupt }
+    .Some(move result)
+}
