@@ -33,6 +33,91 @@ priv fn import_relation(path: str, table: str, input: str)
     microlytics.core.save_relation(mut db, table, data)?
 }
 
+priv fn import_engine(path: str, table: str, input: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, kv.Error, microlytics.core.Error } {
+    let data = std.json.decode<microlytics.core.Relation>(std.sys.Fs.read_text(input)?)?
+    if data.names.is_empty() || data.names.len() != data.kinds.len() ||
+        data.names.len() != data.columns.len() { fail microlytics.core.Error.Invalid }
+    let rows = data.columns[0].len()
+    let spec = microlytics.core.TableSpec.new()
+    for i in 0..data.names.len() {
+        if data.columns[i].len() != rows { fail microlytics.core.Error.Invalid }
+        let kind: microlytics.core.DataType = match data.kinds[i] {
+            "int" => .Int64
+            "text" => .Text
+            "date" => .Date
+            "datetime" => .DateTime
+            _ => fail microlytics.core.Error.Invalid
+        }
+        spec = spec.column(data.names[i].clone(), kind)
+    }
+    let engine = microlytics.core.Engine.open(path)?
+    defer microlytics.core.Engine.close(move engine)?
+    engine.create(table, spec)?
+    let start: u64 = 0
+    while start < rows {
+        let end = std.num.min(rows, start + 10000)
+        let batch = microlytics.core.RecordBatch { columns: [] }
+        for i in 0..data.names.len() {
+            match spec.schema.fields[i].kind {
+                .Int64 => {
+                    let values: Vec<i64> = Vec.with_capacity(end - start)
+                    for j in start..end {
+                        let value = std.num.parse_i64(data.columns[i][j]) catch {
+                            _ => fail microlytics.core.Error.Invalid
+                        }
+                        values.push(value)
+                    }
+                    batch.columns.push(.Signed(move values))
+                }
+                .Text => batch.columns.push(.Text(data.columns[i].slice(start, end)))
+                .Date => batch.columns.push(.Date(data.columns[i].slice(start, end)))
+                .DateTime => batch.columns.push(.DateTime(data.columns[i].slice(start, end)))
+                _ => fail microlytics.core.Error.Invalid
+            }
+        }
+        engine.append(table, batch)?
+        start = end
+    }
+}
+
+priv fn engine_query(mut engine: microlytics.core.Engine, sql: str) -> Answer needs { std.sys.Fs } {
+    let rows = engine.sql(sql) catch {
+        microlytics.core.Error.Invalid => return failure("Engine.sql: Invalid")
+        microlytics.core.Error.Conflict => return failure("Engine.sql: Conflict")
+        microlytics.core.Error.Missing => return failure("Engine.sql: Missing")
+        microlytics.core.Error.Limit => return failure("Engine.sql: Limit")
+        microlytics.core.Error.Corrupt => return failure("Engine.sql: Corrupt")
+        microlytics.core.Error.Disabled => return failure("Engine.sql: Disabled")
+        microlytics.core.Error.Behind => return failure("Engine.sql: Behind")
+        kv.Error.Corrupt => return failure("Engine.sql: kv.Corrupt")
+        kv.Error.Io => return failure("Engine.sql: kv.Io")
+        kv.Error.CommitUnknown => return failure("Engine.sql: kv.CommitUnknown")
+        kv.Error.KeyOutOfOrder => return failure("Engine.sql: kv.KeyOutOfOrder")
+        kv.Error.KeyTooLarge => return failure("Engine.sql: kv.KeyTooLarge")
+        kv.Error.InvalidOption => return failure("Engine.sql: kv.InvalidOption")
+        kv.Error.Locked => return failure("Engine.sql: kv.Locked")
+        kv.Error.Poisoned => return failure("Engine.sql: kv.Poisoned")
+        kv.Error.Exhausted => return failure("Engine.sql: kv.Exhausted")
+        kv.Error.NotFound => return failure("Engine.sql: kv.NotFound")
+        kv.Error.Usage => return failure("Engine.sql: kv.Usage")
+    }
+    Answer { ok: true, rows: move rows, error: "" }
+}
+
+priv fn run_engine(path: str, table: str, input: str, queries: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, kv.Error, microlytics.core.Error } {
+    if input != "-" { import_engine(path, table, input)? }
+    let engine = microlytics.core.Engine.open(path)?
+    defer microlytics.core.Engine.close(move engine)?
+    for sql in queries {
+        std.sys.Stdio.write_out(std.json.encode(engine_query(mut engine, sql)))?
+        std.sys.Stdio.write_out("\n")?
+    }
+}
+
 priv fn load(path: str, table: str) -> microlytics.core.Relation
     needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
     let db = kv.KvDb.open(path)?
@@ -72,11 +157,44 @@ priv layer App(data: view microlytics.core.Relation, table: str): http.App {
     }
 }
 
-priv fn serve(path: str, table: str)
+priv layer EngineApp(store: view std.sync.Mutex<microlytics.core.Engine>): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", HEALTH)?
+        b.add(.Post, "/sql", SQL)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id == HEALTH { return http.Response.text(200, "ok\n") }
+        let .Ok(sql) = try std.text.from_utf8_slice(req.body_bytes()) else {
+            return http.Response.text(400, "Expected UTF-8 SQL\n")
+        }
+        let answer = store.with { mut engine => engine_query(mut engine, sql) }
+        if !answer.ok { return http.Response.text(400, move answer.error) }
+        http.Response.json(200, answer.rows)
+    }
+}
+
+priv fn close_engine(move store: std.sync.Mutex<microlytics.core.Engine>) needs { std.sys.Fs } fails { kv.Error } {
+    microlytics.core.Engine.close(std.sync.Mutex.into_inner(move store))?
+}
+
+priv fn serve(path: str, table: str, use_engine: bool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Poll }
     fails { std.sys.IoError, kv.Error, microlytics.core.Error, http.RouteConflict } {
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer std.sys.Signals.close(move signals)?
+    if use_engine {
+        let store = std.sync.Mutex.new(microlytics.core.Engine.open(path)?)
+        defer close_engine(move store)?
+        let _ = store.with { mut engine => engine.snapshot(table)? }
+        let listener = http.listen(8080)?
+        defer std.sys.Net.close(move listener)?
+        provide { EngineApp(store) } {
+            http.serve_on_signals(listener, signals, http.ServeOptions {}) { _now => .Continue }?
+        }
+        return
+    }
     let data = load(path, table)?
     let listener = http.listen(8080)?
     defer std.sys.Net.close(move listener)?
@@ -89,18 +207,21 @@ pub fn main() -> u8
     fails { std.sys.IoError, std.Malformed, std.json.Bad, kv.Error, microlytics.core.Error, http.RouteConflict } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        let use_engine = !args.is_empty() && args[0] == "--engine"
+        if use_engine { args = args.slice(1, args.len()) }
         if args.len() == 3 && args[0] == "serve" && !args[1].is_empty() && !args[2].is_empty() {
-            serve(args[1], args[2])?
+            serve(args[1], args[2], use_engine)?
             return 0
         }
         if args.len() != 4 || args[0].is_empty() || args[1].is_empty() || args[2].is_empty() || args[3].is_empty() {
-            std.sys.Stdio.eprintln("usage: analytics DB_PATH TABLE INPUT_JSON QUERIES_JSON")
-            std.sys.Stdio.eprintln("       analytics import DB_PATH TABLE INPUT_JSON")
-            std.sys.Stdio.eprintln("       analytics serve DB_PATH TABLE")
+            std.sys.Stdio.eprintln("usage: analytics [--engine] DB_PATH TABLE INPUT_JSON QUERIES_JSON")
+            std.sys.Stdio.eprintln("       analytics [--engine] import DB_PATH TABLE INPUT_JSON")
+            std.sys.Stdio.eprintln("       analytics [--engine] serve DB_PATH TABLE")
             return 2
         }
         if args[0] == "import" {
-            import_relation(args[1], args[2], args[3])?
+            if use_engine { import_engine(args[1], args[2], args[3])? }
+            else { import_relation(args[1], args[2], args[3])? }
             return 0
         }
         let queries = if args[3].trim().starts_with("[") {
@@ -108,7 +229,8 @@ pub fn main() -> u8
         } else {
             std.json.decode<Vec<str>>(std.sys.Fs.read_text(args[3])?)?
         }
-        run(args[0], args[1], args[2], queries)?
+        if use_engine { run_engine(args[0], args[1], args[2], queries)? }
+        else { run(args[0], args[1], args[2], queries)? }
         0
     }
 }
@@ -148,7 +270,7 @@ test "analytics serve drains on termination and closes its signal watcher" {
         provide { std.sys.MemFs, std.sys.Signals.Test, PendingTerm, EphemeralListener } {
             std.sys.write_text("input.json", r#"{"names":["n"],"kinds":["int"],"columns":[["1"]]}"#)?
             import_relation("db", "sales", "input.json")?
-            serve("db", "sales")?
+            serve("db", "sales", false)?
             assert std.sys.Signals.Test.open_count() == 0
         }
     }
@@ -194,5 +316,63 @@ test "analytics emits one line per query and reuses the saved table without inpu
         assert good.ok && good.error.is_empty() && good.rows == [["a\nb"]]
         let reopened = std.json.decode<Answer>(lines[2])?
         assert reopened.ok && reopened.rows == [["1"]]
+    }
+}
+
+test "engine HTTP queries native dates and signed values after reopening the imported table" {
+    provide { std.sys.MemFs } {
+        let data = microlytics.core.Relation {
+            names: ["city", "amount", "day", "stamp"]
+            kinds: ["text", "int", "date", "datetime"]
+            columns: [["Zürich", "Paris"], ["-3", "10"], ["2013-07-14", "2013-07-15"],
+                ["2013-07-14 09:12:13", "2013-07-15 11:55:32"]]
+        }
+        std.sys.write_text("input.json", std.json.encode(data))?
+        import_engine("db", "sales", "input.json")?
+        let store = std.sync.Mutex.new(microlytics.core.Engine.open("db")?)
+        defer close_engine(move store)?
+        provide { EngineApp(store) } {
+            assert http.call(.Get, "/health").status == 200
+            let sql = "SELECT city, amount, extract(minute FROM stamp) FROM sales WHERE day = '2013-07-14'"
+            let result = http.call_req(http.TestReq.post("/sql").body_text(sql))
+            assert result.status == 200 && result.body_text()? == r#"[["Zürich","-3","12"]]"#
+            let bad = http.call_req(http.TestReq.post("/sql").body_text("bad sql"))
+            assert bad.status == 400 && bad.body_text()? == "Engine.sql: Invalid"
+            let total = http.call_req(http.TestReq.post("/sql").body_text("SELECT SUM(amount) FROM sales"))
+            assert total.status == 200 && total.body_text()? == r#"[["7"]]"#
+        }
+    }
+}
+
+test "engine command reports each failure and includes the partial final import batch after reopen" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let values = Vec.filled<str>(10000, "1")
+        values.push("-8")
+        let data = microlytics.core.Relation { names: ["n"], kinds: ["int"], columns: [move values] }
+        std.sys.write_text("input.json", std.json.encode(data))?
+        run_engine("db", "sales", "input.json", ["bad sql", "SELECT SUM(n) FROM sales"])?
+        run_engine("db", "sales", "-", ["SELECT COUNT(*) FROM sales"])?
+        let lines = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+        assert lines.len() == 3
+        let bad = std.json.decode<Answer>(lines[0])?
+        assert !bad.ok && bad.error == "Engine.sql: Invalid"
+        let sum = std.json.decode<Answer>(lines[1])?
+        assert sum.ok && sum.rows == [["9992"]]
+        let count = std.json.decode<Answer>(lines[2])?
+        assert count.ok && count.rows == [["10001"]]
+    }
+}
+
+test "engine service closes the reopened database on termination" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Signals.Test, PendingTerm, EphemeralListener } {
+            std.sys.write_text("input.json", r#"{"names":["n"],"kinds":["int"],"columns":[["1"]]}"#)?
+            import_engine("db", "sales", "input.json")?
+            serve("db", "sales", true)?
+            assert std.sys.Signals.Test.open_count() == 0
+            let engine = microlytics.core.Engine.open("db")?
+            defer microlytics.core.Engine.close(move engine)?
+            assert engine.sql("SELECT n FROM sales")? == [["1"]]
+        }
     }
 }

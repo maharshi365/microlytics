@@ -6,13 +6,13 @@ import { parseArgs } from "node:util";
 
 const { values } = parseArgs({
     args: Bun.argv.slice(2),
-    options: { "watch-memory": { type: "boolean" }, rows: { type: "string", default: "100000" } },
+    options: { "watch-memory": { type: "boolean" }, rows: { type: "string", default: "100000" }, engine: { type: "boolean" } },
 });
 const rows = Number(values.rows);
 assert(Number.isInteger(rows) && rows > 0 && rows <= 100000, "--rows must be an integer from 1 to 100000");
 const root = resolve(import.meta.dir, "../..");
 const cache = join(tmpdir(), "microlytics-clickbench");
-const run = `full-${crypto.randomUUID()}`;
+const run = `${values.engine ? "full-engine" : "full"}-${crypto.randomUUID()}`;
 const results = join(cache, run);
 const helper = join(import.meta.dir, "full-data.ts");
 
@@ -28,6 +28,7 @@ assert(watch || docker === "linux true", "Requires Linux Docker with hard memory
 const revision = command(["git", "rev-parse", "HEAD"]);
 const manifest = {
     revision, dirty: Boolean(command(["git", "status", "--porcelain"])),
+    microlyticsPath: values.engine ? "Engine.sql" : "preloaded Relation",
     clickbench: "cb4612030073ce5afb3f2ca6ec1cc58d45230260",
     started: new Date().toISOString(), finished: "", verified: false,
     versions: { bun: Bun.version, docker: command(["docker", "version", "--format", "{{.Server.Version}}"]) },
@@ -36,6 +37,7 @@ const manifest = {
     queries: 43, tries: 3, startupTries: 3, concurrent: false, timezone: "UTC",
     clickhouse: { max_threads: 2, use_query_cache: 0, format: "JSONCompactStringsEachRow", engine: "MergeTree" },
     caveats: [
+        ...(values.engine ? ["Engine.sql on every request; typed 10,000-row imports. Try 1 after restart, tries 2 and 3 warm."] : []),
         "Scaled local run, no ranking. Sequential isolated containers, ClickHouse first.",
         "Restart before each query; OS cache retained. No cache drops or global sync.",
         "Startup is the driver median of three readiness measurements after import.",
@@ -49,6 +51,7 @@ const manifest = {
 };
 mkdirSync(results, { recursive: true });
 console.log(`Results: ${results}`);
+console.log(`Microlytics: ${manifest.microlyticsPath}`);
 const input = mkdtempSync(join(cache, "full-input-"));
 const images: string[] = [];
 function save() {
@@ -70,6 +73,7 @@ function execute(engine: string, image: string, inputFile: string) {
     chmodSync(output, 0o777);
     const result = Bun.spawnSync(["docker", "run", "--rm", "--init", "--name", run, "--network", "none",
         "--cpus", "2", ...(watch ? [] : ["--memory", "3g", "--memory-swap", "3g"]), "-e", "TZ=UTC",
+        ...(engine === "microlytics" && values.engine ? ["-e", "ANALYTICS_ENGINE=1"] : []),
         "-v", `${import.meta.dir}:/src:ro`, "-v", `${input}:/input:ro`, "-v", `${output}:/results`,
         "--entrypoint", "timeout", image, "-k", "5", "1200", "bash", "/src/watch-memory.sh",
         "bash", "/src/full/benchmark.sh", engine], { stdout: "pipe", stderr: "pipe" });
@@ -91,7 +95,7 @@ function execute(engine: string, image: string, inputFile: string) {
     };
     manifest.engines[engine] = metrics;
     save();
-    if (result.exitCode !== 0) console.error(log.slice(-3000));
+    if (result.exitCode !== 0) console.error(values.engine ? log : log.slice(-3000));
     assert.equal(result.exitCode, 0, `${engine} driver failed; see ${engine}.driver.log`);
     assert.equal(csv.length, 129, `${engine}: incomplete trial timings`);
     assert(metrics.storageBytes > 0 && metrics.loadSeconds >= 0 && metrics.startupSeconds >= 0, "Missing driver metrics");

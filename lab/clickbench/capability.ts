@@ -184,7 +184,7 @@ export async function reference(dir: string, statements: string[], watch: boolea
         "--queries-file", "/data/reference.sql");
 }
 
-async function capability(dir: string, watch: boolean, image?: string) {
+async function capability(dir: string, watch: boolean, image?: string, engine = false) {
     const [schema, sql] = await Promise.all([pinned("create.sql", schemaHash), pinned("queries.sql", queryHash)]);
     const { names, kinds, statements, validate } = relation(schema, size);
     const tests = queries(sql, true);
@@ -209,7 +209,8 @@ async function capability(dir: string, watch: boolean, image?: string) {
     console.log(`${names.length} columns; Q4 reference AVG(toInt128(UserID)); native originals followed by edge variants`);
     let lines: string[] = [];
     if (image) {
-        lines = container(watch, image, ["-v", `${dir}:/input:ro`], "analytics", "/tmp/db", "hits",
+        if (engine) console.log("Microlytics: Engine.sql on every original and edge query");
+        lines = container(watch, image, ["-v", `${dir}:/input:ro`], "analytics", ...(engine ? ["--engine"] : []), "/tmp/db", "hits",
             "/input/input.json", "/input/queries.json").split("\n");
     }
     for (const batch of [tests.slice(0, 43), tests.slice(43)]) {
@@ -248,8 +249,12 @@ async function capability(dir: string, watch: boolean, image?: string) {
 if (import.meta.main) {
     const { values } = parseArgs({
         args: Bun.argv.slice(2),
-        options: { "watch-memory": { type: "boolean" }, "reference-only": { type: "boolean" }, image: { type: "string" } },
+        options: {
+            "watch-memory": { type: "boolean" }, "reference-only": { type: "boolean" },
+            image: { type: "string" }, engine: { type: "boolean" },
+        },
     });
+    assert(!(values.engine && values["reference-only"]), "--engine requires a Microlytics run");
     const watch = await checkRuntime(size, !!values["watch-memory"]);
     const dir = mkdtempSync(join(cache, "capability-"));
     let built = false;
@@ -260,7 +265,7 @@ if (import.meta.main) {
             command(["docker", "build", "-q", "-t", image, "-f", "lab/Dockerfile", "--target", "lab", "."]);
             built = true;
         }
-        await capability(dir, watch, image);
+        await capability(dir, watch, image, values.engine);
     } finally {
         Bun.spawnSync(["docker", "rm", "-fv", run]);
         if (built) Bun.spawnSync(["docker", "image", "rm", `${run}:lab`]);

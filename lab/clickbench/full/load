@@ -5,5 +5,7 @@ if [[ $ENGINE == clickhouse ]]; then
     clickhouse-client --max_threads=2 --async_insert=0 \
         --query "INSERT INTO hits FORMAT JSONCompactStringsEachRow" < /input/rows.jsonl
 else
-    analytics import /data/db hits /input/input.json
+    args=()
+    if [[ ${ANALYTICS_ENGINE:-0} == 1 ]]; then args+=(--engine); fi
+    analytics "${args[@]}" import /data/db hits /input/input.json
 fi

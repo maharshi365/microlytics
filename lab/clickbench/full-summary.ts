@@ -41,7 +41,11 @@ function summarize(dir: string) {
         first: { clickhouse: 0, microlytics: 0, ties: 0 },
         hot: { clickhouse: 0, microlytics: 0, ties: 0 },
     };
-    const baseline = "Scaled local full-query baseline (43 queries); no true cold caches; no ranking.";
+    const manifest = join(dir, "manifest.json");
+    const engine = statSync(manifest, { throwIfNoEntry: false }) &&
+        JSON.parse(readFileSync(manifest, "utf8")).microlyticsPath === "Engine.sql";
+    const baseline = engine ? "Scaled local Engine.sql run (43 queries); no true cold caches; no ranking."
+        : "Scaled local full-query baseline (43 queries); no true cold caches; no ranking.";
     const method = "First = try 1 after process restart; hot = min(tries 2, 3). Lower time wins.";
     const ratio = `ClickBench official pairwise hot ratio: geometric mean of (Microlytics ms + ${offsetMs}) / (ClickHouse ms + ${offsetMs})`;
     const row = (id: string, cells: string[]) => [id.padEnd(5), ...cells.map(cell => cell.padStart(12))].join(" ");
