@@ -43,6 +43,36 @@ test "dense vectors match every stored byte and retry without changes" {
     }
 }
 
+test "compressed pending projections match plain analytics through every read path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pending_vectors")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = kv.KvDb.open(dir.path())?
+        defer kv.KvDb.close(move db)?
+        let s = Scope { project: 1, environment: 1 }
+        let plain = Scope { project: 1, environment: 2 }
+        binary_writes(mut db, s, true)?
+        let c = vector_rows(1000)
+        ingest_vectors(mut db, s, c, 900, true)?
+        ingest_vectors(mut db, plain, c, 900, true)?
+        let packed = db.get("${prefix(s)}p/1")?.unwrap_or([])
+        let raw = db.get("${prefix(plain)}p/1")?.unwrap_or([])
+        assert packed.len() < raw.len() / 2
+        let g = granule(packed)?
+        let expected = granule(raw)?
+        assert g.actors == expected.actors && g.times == expected.times && g.names == expected.names
+        assert (try granule(packed[0..packed.len() - 1])).is_err()
+        assert progress(mut db, s)?.pending_rows == 1000
+        let q = ActorQuery { start_ms: 0, end_ms: 501 }
+        assert actor_counts(mut db, s, q)?.scanned == 1000
+        q.at_sequence = .Some(1)
+        assert actor_counts(mut db, s, q)?.scanned == 500
+        let view = reader_for(s)
+        assert refresh(mut db, mut view)?
+        assert view.parts[0] == raw
+    }
+}
+
 test "partial and disabled vectors use ordinary rows for the whole group" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("vector_partial")?

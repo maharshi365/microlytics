@@ -113,6 +113,7 @@ priv fn count_actor(mut state: ActorScan, actor: u64) fails { Error } {
 }
 
 priv fn actor_part(mut state: ActorScan, q: ActorQuery, data: [u8]) fails { Error } {
+    if packed_projection(data) { return actor_part(mut state, q, unpack_projection(data)?)? }
     if data.len() < 24 || data.len() > MAX_BATCH_BYTES { fail .Corrupt }
     state.parts += 1
     if state.parts > state.result.sequence { fail .Corrupt }

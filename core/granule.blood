@@ -146,6 +146,7 @@ pub fn decode_names(data: [u8], rows: u64) -> Vec<str> fails { Error } {
 }
 
 pub fn granule(data: [u8]) -> Granule fails { Error } {
+    if packed_projection(data) { return granule(unpack_projection(data)?)? }
     let rows = projection_rows(data)?
     let count = std.bytes.load_u32_le(data, 20).to_u64()
     let start = data.len() - rows * 26

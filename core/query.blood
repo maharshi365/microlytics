@@ -47,6 +47,7 @@ priv struct Accumulator {
 priv fn same(a: [u8], b: [u8]) -> bool { a == b }
 
 priv fn consume(mut state: Accumulator, q: Query, data: [u8]) fails { Error } {
+    if packed_projection(data) { return consume(mut state, q, unpack_projection(data)?)? }
     state.counts.bytes_supplied += data.len()
     if data.len() < 24 { fail .Corrupt }
     state.counts.bytes_examined += 24

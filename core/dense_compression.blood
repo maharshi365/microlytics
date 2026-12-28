@@ -1,5 +1,37 @@
 namespace microlytics.core
 
+priv fn packed_projection(data: [u8]) -> bool {
+    data.len() >= 8 && std.bytes.load_u64_le(data, 0) == std.u64.MAX
+}
+
+priv fn unpack_projection(data: [u8]) -> Vec<u8> fails { Error } {
+    if data.len() < 9 || data[8] != 2 { fail .Corrupt }
+    let raw = expand_dense(data[8..data.len()])?
+    let start = 10 + raw[9].to_u64()
+    let lo = std.u64.MAX
+    let hi: u64 = 0
+    for i in 0..500 {
+        let t = std.bytes.load_u64_le(raw, start + i * 24 + 16)
+        lo = std.num.min(lo, t)
+        hi = std.num.max(hi, t)
+    }
+    let out = std.bytes.Bytes.with_capacity(13025 + raw[9].to_u64())
+    out.push_u64_le(lo)
+    out.push_u64_le(hi)
+    out.push_u32_le(500)
+    out.push_u32_le(1)
+    out.push_bytes(raw[9..start])
+    let codes: [u8; 1000] = [0; 1000]
+    out.push_bytes(codes)
+    let offsets: [u64; 3] = [16, 0, 8]
+    for field in offsets {
+        for i in 0..500 {
+            out.push_u64_le(std.bytes.load_u64_le(raw, start + i * 24 + field))
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
 priv fn dense_header_size(data: [u8]) -> u64 fails { Error } {
     if data.len() < 10 || (data[0] != 1 && data[0] != 2) { fail .Corrupt }
     let len = data[9].to_u64()

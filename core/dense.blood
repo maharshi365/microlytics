@@ -159,9 +159,20 @@ priv fn stage_dense_session(mut db: kv.KvDb, mut tx: Ingestion, mut stage: Dense
 priv fn put_dense(mut tx: Ingestion, root: str, first: u64, now_ms: u64, data: [u8], projection: [u8]) -> Receipt
     fails { Error } {
     tx.sequence += 1
-    if tx.binary { tx.writes.put("${root}d/$first", compact_dense(data)?) }
-    else { tx.writes.put("${root}d/$first", data) }
-    tx.writes.put("${root}p/${tx.sequence}", projection)
+    if tx.binary {
+        let packed = compact_dense(data)?
+        tx.writes.put("${root}d/$first", packed)
+        if packed[0] == 2 {
+            // A valid projection's minimum timestamp can never be MAX.
+            let pending = std.bytes.Bytes.with_capacity(8 + packed.len())
+            pending.push_u64_le(std.u64.MAX)
+            pending.push_bytes(packed)
+            tx.writes.put("${root}p/${tx.sequence}", pending.view_of())
+        } else { tx.writes.put("${root}p/${tx.sequence}", projection) }
+    } else {
+        tx.writes.put("${root}d/$first", data)
+        tx.writes.put("${root}p/${tx.sequence}", projection)
+    }
     Receipt { sequence: tx.sequence, accepted: 500, duplicates: 0, received_ms: now_ms }
 }
 
