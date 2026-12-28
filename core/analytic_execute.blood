@@ -21,6 +21,7 @@ priv struct Projection {
     op: Reduction
     argument: Option<ValueExpr> = .None
     distinct: bool = false
+    term: Option<ColumnTerm> = .None
 }
 
 priv fn projection(data: Relation, text: str) -> Projection fails { Error } {
@@ -42,16 +43,27 @@ priv fn projection(data: Relation, text: str) -> Projection fails { Error } {
     // Every relation column is non-null, so COUNT(column) counts the group.
     if op == .Count && expr.op != "column" { fail .Invalid }
     if (op == .Avg || op == .Sum) && expr.kind != "int" { fail .Invalid }
-    Projection { op, argument: .Some(move expr), distinct }
+    let term: Option<ColumnTerm> = if !distinct && op != .Count { column_term(expr) } else { .None }
+    Projection { op, argument: .Some(move expr), distinct, term: move term }
 }
 
 priv fn execution_integer(text: str) -> std.bigint.BigInt fails { Error } {
     std.bigint.BigInt.parse_radix(text, 10) catch { std.Malformed { .. } => fail Error.Invalid }
 }
 
+priv fn canonical_integer(text: str) -> bool {
+    if text == "0" { return true }
+    let start: u64 = if text.starts_with("-") { 1 } else { 0 }
+    if text.len() <= start || text.byte(start) == 48 { return false }
+    for i in start..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return false }
+    }
+    true
+}
+
 priv fn grouping_value(data: Relation, expr: ValueExpr, row: u64) -> str fails { Error } {
     let value = eval_value(data, expr, row)?
-    if expr.kind == "int" { return execution_integer(value)?.to_str() }
+    if expr.kind == "int" && !canonical_integer(value) { return execution_integer(value)?.to_str() }
     move value
 }
 
@@ -95,8 +107,19 @@ priv fn query_cell(kind: str, move text: str) -> QueryCell fails { Error } {
     QueryCell { text: move text }
 }
 
-priv fn reduce_rows(data: Relation, field: Projection, rows: Vec<u64>) -> QueryCell fails { Error } {
+priv fn reduce_rows(data: Relation, field: Projection, rows: Vec<u64>, mut summaries: Vec<ColumnSummary>) -> QueryCell fails { Error } {
     if field.op == .Count { return query_cell("int", "${rows.len()}")? }
+    if field.term is .Some(term) {
+        let values = data.columns.get_view(term.column) ?? fail Error.Corrupt
+        for summary in summaries {
+            if summary.column == term.column { return summary_cell(values, summary, term, field.op, rows.len())? }
+        }
+        if summarize_column(values, term.column, rows) is .Some(summary) {
+            let cell = summary_cell(values, summary, term, field.op, rows.len())?
+            summaries.push(move summary)
+            return move cell
+        }
+    }
     let .Some(expr) = field.argument else { fail .Invalid }
     if field.op == .Scalar {
         let .Some(row) = rows.get_cloned(0) else { fail .Invalid }
@@ -148,12 +171,17 @@ priv fn group_rows(data: Relation, count: u64, filters: Vec<Predicate>, keys: Ve
             groups[0].push(row)
             continue
         }
-        let key = ""
-        for expr in keys {
-            let value = grouping_value(data, expr, row)?
-            std.text.push_u64(mut key, value.len())
-            key.push(":")
-            key.push(value)
+        let key = if keys.len() == 1 {
+            grouping_value(data, keys[0], row)?
+        } else {
+            let compound = ""
+            for expr in keys {
+                let value = grouping_value(data, expr, row)?
+                std.text.push_u64(mut compound, value.len())
+                compound.push(":")
+                compound.push(value)
+            }
+            move compound
         }
         if index.lookup(key) is .Some(id) {
             groups[id].push(row)
@@ -168,6 +196,7 @@ priv fn group_rows(data: Relation, count: u64, filters: Vec<Predicate>, keys: Ve
 priv struct RankedGroup {
     id: u64
     keys: Vec<QueryCell> = []
+    summaries: Vec<ColumnSummary> = []
 }
 
 priv fn compare_keys(a: RankedGroup, b: RankedGroup, descending: Vec<bool>) -> Ordering {
@@ -206,9 +235,9 @@ priv fn rank_groups(data: Relation, stmt: Statement, groups: Vec<Vec<u64>>, fiel
         if !matches_count(comparison, groups[id].len(), threshold) { continue }
         let item = RankedGroup { id }
         if stmt.distinct {
-            for field in fields { item.keys.push(reduce_rows(data, field, groups[id])?) }
+            for field in fields { item.keys.push(reduce_rows(data, field, groups[id], mut item.summaries)?) }
         } else {
-            for field in ordering { item.keys.push(reduce_rows(data, field, groups[id])?) }
+            for field in ordering { item.keys.push(reduce_rows(data, field, groups[id], mut item.summaries)?) }
         }
         ranked.push(move item)
     }
@@ -219,8 +248,8 @@ priv fn rank_groups(data: Relation, stmt: Statement, groups: Vec<Vec<u64>>, fiel
         let unique: Vec<RankedGroup> = []
         for i in 0..ranked.len() {
             if i > 0 && compare_keys(ranked[i - 1], ranked[i], ascending) == .Equal { continue }
-            let item = RankedGroup { id: ranked[i].id }
-            for field in ordering { item.keys.push(reduce_rows(data, field, groups[item.id])?) }
+            let item = RankedGroup { id: ranked[i].id, summaries: std.mem.take(mut ranked[i].summaries) }
+            for field in ordering { item.keys.push(reduce_rows(data, field, groups[item.id], mut item.summaries)?) }
             unique.push(move item)
         }
         ranked = move unique
@@ -298,8 +327,9 @@ pub fn Statement.execute(stmt: Statement, data: Relation, table: str) -> Vec<Vec
     let result: Vec<Vec<str>> = []
     for i in start..end {
         let record: Vec<str> = []
+        let id = ranked[i].id
         for field in fields {
-            record.push(reduce_rows(data, field, groups[ranked[i].id])?.render()?)
+            record.push(reduce_rows(data, field, groups[id], mut ranked[i].summaries)?.render()?)
         }
         result.push(move record)
     }

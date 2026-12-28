@@ -1,0 +1,57 @@
+namespace microlytics.custom
+
+priv fn integers(move values: Vec<str>) -> microlytics.core.Relation {
+    microlytics.core.Relation { names: ["x"], kinds: ["int"], columns: [move values] }
+}
+
+test "integer extrema keep the first spelling only for bare columns" {
+    let data = integers(["-00", "0", "007", "7"])
+    assert microlytics.core.execute_select(data, "t",
+        "SELECT min(x), max(x), min(x + 0), max(x - 0), sum(2 + x), avg(x - 2) FROM t")? ==
+        [["-00", "007", "0", "7", "22", "1.5"]]
+    assert microlytics.core.execute_select(integers(["+03", "-02", "-2", "3"]), "t",
+        "SELECT min(x), max(x), min(1 - x * 2), max(x * -2), sum(3 - x * 2), avg(x * -2), min(-x) FROM t")? ==
+        [["-02", "+03", "-5", "4", "8", "-1", "-3"]]
+}
+
+test "grouped reductions use numeric keys and independent distinct denominators" {
+    let data = microlytics.core.Relation { names: ["g", "x"], kinds: ["int", "int"],
+        columns: [["01", "1", "1", "-0", "0"], ["02", "2", "5", "-1", "3"]] }
+    assert microlytics.core.execute_select(data, "t",
+        "SELECT g, sum(x), avg(x + 1), sum(distinct x), avg(distinct x), count(distinct x) FROM t GROUP BY g ORDER BY avg(x) DESC")? ==
+        [["01", "9", "4", "7", "3.5", "2"], ["-0", "2", "2", "2", "1", "2"]]
+    assert microlytics.core.execute_select(data, "t",
+        "SELECT DISTINCT sum(2 * x - 1), avg(1 - x) FROM t GROUP BY g ORDER BY avg(1 - x)")? ==
+        [["15", "-2"], ["2", "0"]]
+    let wide = integers(["+18446744073709551616", "18446744073709551616", "-1"])
+    assert microlytics.core.execute_select(wide, "t", "SELECT x, count(*) FROM t GROUP BY x ORDER BY x")? ==
+        [["-1", "1"], ["+18446744073709551616", "2"]]
+}
+
+test "wide and empty reductions preserve exact totals and defaults" {
+    let data = integers(["9223372036854775807", "9223372036854775807"])
+    assert microlytics.core.execute_select(data, "t",
+        "SELECT sum(x), avg(x), sum(x - 1), avg(x - 1) FROM t")? ==
+        [["18446744073709551614", "9223372036854775807", "18446744073709551612", "9223372036854775806"]]
+    assert microlytics.core.execute_select(integers(["18446744073709551616", "-1"]), "t",
+        "SELECT sum(x), max(x) FROM t")? == [["18446744073709551615", "18446744073709551616"]]
+    assert microlytics.core.execute_select(integers([]), "t",
+        "SELECT sum(x), avg(x), min(x), max(x), count(x) FROM t")? == [["0", "nan", "0", "0", "0"]]
+}
+
+test "arithmetic errors follow projection and row order before cancellation" {
+    let data = integers(["9223372036854775807", "-9223372036854775808"])
+    assert try { let _ = microlytics.core.execute_select(data, "t", "SELECT sum(x), avg(x + 1) FROM t")?; false }
+        catch { microlytics.core.Error.Limit => true, _ => ? }
+    assert try { let _ = microlytics.core.execute_select(data, "t", "SELECT sum((x - 1) * 0) FROM t")?; false }
+        catch { microlytics.core.Error.Limit => true, _ => ? }
+    assert try { let _ = microlytics.core.execute_select(data, "t", "SELECT max(-x) FROM t")?; false }
+        catch { microlytics.core.Error.Limit => true, _ => ? }
+    let bad = integers(["9223372036854775807", "bad"])
+    assert try { let _ = microlytics.core.execute_select(bad, "t", "SELECT sum(x + 1), avg(x) FROM t")?; false }
+        catch { microlytics.core.Error.Limit => true, _ => ? }
+    assert try { let _ = microlytics.core.execute_select(bad, "t", "SELECT avg(x), sum(x + 1) FROM t")?; false }
+        catch { microlytics.core.Error.Invalid => true, _ => ? }
+    assert try { let _ = microlytics.core.execute_select(bad, "t", "SELECT sum(x - 1) FROM t")?; false }
+        catch { microlytics.core.Error.Corrupt => true, _ => ? }
+}
