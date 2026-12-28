@@ -1,0 +1,163 @@
+namespace microlytics.remote
+
+priv fn mock_head(text: str, tag: str) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("ETag", tag)?
+    http.ClientStubCtrl.add_route(http.StubRoute {
+        method: .Some(.Get), matcher: .Exact { path: "/tests/heads/ns/events" },
+        reply: .Ok { status: 200, headers, body: std.bytes.of_str(text) },
+    })
+}
+
+test "immutable objects require safe names and matching bytes before upload" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let b = test_bucket()
+        let key = digest("pack")
+        assert try { put_object(b, "ns", key, std.bytes.of_str("wrong"))?; false }
+            catch { Remote.Damaged => true, _ => ? }
+        assert try { put_object(b, "ns", key, Vec.filled<u8>(MAX_SNAPSHOT_OBJECT_BYTES + 1, 0))?; false }
+            catch { Remote.TooLarge => true, _ => ? }
+        assert try { read_object(b, "../", key)?; false } catch { Remote.Config => true, _ => ? }
+        assert try { read_current(b, "ns", "../events")?; false } catch { Remote.Config => true, _ => ? }
+        assert try { publish_current(b, "ns", "events", .After("*"), key)?; false }
+            catch { Remote.Config => true, _ => ? }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "immutable create conflicts verify stored bytes at the same address" {
+    for existing in ["pack", "fake"] {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+            let key = digest("pack")
+            let path = "/tests/objects/ns/$key"
+            http.ClientStubCtrl.on_put(path, 412, "")
+            http.ClientStubCtrl.on_get(path, 200, existing)
+            let ok = try { put_object(test_bucket(), "ns", key, std.bytes.of_str("pack"))?; true }
+                catch { Remote.Damaged => false, _ => ? }
+            assert ok == (existing == "pack")
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 2 && sent[0].headers.get("if-none-match") == .Some("*")
+            assert sent[1].method == .Get && sent[1].max_response_bytes == MAX_SNAPSHOT_OBJECT_BYTES
+        }
+    }
+}
+
+test "snapshot publication stores packs before manifest and swaps last" {
+    for denied in [true, false] {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+            let pack = SnapshotObject { key: digest("pack"), bytes: std.bytes.of_str("pack") }
+            let manifest = SnapshotObject { key: digest("manifest"), bytes: std.bytes.of_str("manifest") }
+            let data = "/tests/objects/ns/${pack.key}"
+            let meta = "/tests/objects/ns/${manifest.key}"
+            http.ClientStubCtrl.on_put(data, if denied { 403 } else { 200 }, "")
+            http.ClientStubCtrl.on_put(meta, 200, "")
+            http.ClientStubCtrl.on_get(meta, 200, "manifest")
+            http.ClientStubCtrl.on_put("/tests/heads/ns/events", 200, "")
+            let ok = try {
+                publish_snapshot(test_bucket(), "ns", "events", .Create, [move pack], move manifest)?
+                true
+            } catch { Remote.Denied => false, _ => ? }
+            assert ok != denied
+            let sent = http.ClientStubCtrl.requests()
+            assert sent[0].url.ends_with(data) && sent[0].method == .Put
+            if denied { assert sent.len() == 1 } else {
+                assert sent[1].url.ends_with(meta) && sent[1].method == .Put
+                assert sent[3].url.ends_with("/heads/ns/events") && sent[3].method == .Put
+            }
+        }
+    }
+}
+
+test "snapshot publish requires a verified stored manifest" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let key = digest("manifest")
+        http.ClientStubCtrl.on_get("/tests/heads/ns/events", 404, "")
+        assert read_current(test_bucket(), "ns", "events")?.is_none()
+        let statuses: Vec<u16> = [404, 200]
+        for status in statuses {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/tests/objects/ns/$key", status, "wrong")
+            assert try { publish_current(test_bucket(), "ns", "events", .Create, key)?; false }
+                catch { Remote.Damaged => true, _ => ? }
+        }
+        for req in http.ClientStubCtrl.requests() { assert req.method == .Get }
+    }
+}
+
+test "snapshot create resolves lost ACK and competing writer by exact readback" {
+    for lost in [true, false] {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+            let key = digest("manifest")
+            let path = "/tests/heads/ns/events"
+            http.ClientStubCtrl.on_get("/tests/objects/ns/$key", 200, "manifest")
+            if lost {
+                http.ClientStubCtrl.on_error(.Put, .Exact { path }, .Transport { detail: "lost ACK" })
+            } else {
+                http.ClientStubCtrl.on_put(path, 412, "")
+            }
+            let winner = if lost { key.clone() } else { digest("other") }
+            let text = "v1 heads/ns/events - $winner"
+            mock_head(text, "\"first\"")?
+            let result: Option<SnapshotHead> = try { .Some(publish_current(test_bucket(), "ns", "events", .Create, key)?) }
+                catch { Remote.Stale => .None, _ => ? }
+            if result is .Some(head) {
+                assert lost && head.version == digest(text) && head.manifest == key
+            } else { assert !lost }
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 3 && sent[1].headers.get("if-none-match") == .Some("*")
+            assert sent[2].method == .Get && sent[2].max_response_bytes == 1024
+        }
+    }
+}
+
+test "snapshot reads reject misdirected heads and unsafe conditional tags" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let key = digest("manifest")
+        for text in ["v2 heads/ns/events - $key", "v1 heads/other/events - $key",
+            "v1 heads/ns/events bad $key", "v1 heads/ns/events - bad"] {
+            http.ClientStubCtrl.clear_routes()
+            mock_head(text, "\"tag\"")?
+            assert try { read_current(test_bucket(), "ns", "events")?; false }
+                catch { Remote.Damaged => true, _ => ? }
+        }
+        for tag in ["*", "W/\"weak\"", "\"one\",\"two\""] {
+            http.ClientStubCtrl.clear_routes()
+            mock_head("v1 heads/ns/events - $key", tag)?
+            assert try { read_current(test_bucket(), "ns", "events")?; false }
+                catch { Remote.Rejected => true, _ => ? }
+        }
+    }
+}
+
+test "snapshot update binds parent even when returning to an earlier manifest" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let b = test_bucket()
+        let key = digest("first")
+        let original = digest("v1 heads/ns/events - $key")
+        let previous = "v1 heads/ns/events $original ${digest("second")}"
+        mock_head(previous, "\"second\"")?
+        let .Some(parent) = read_current(b, "ns", "events")? else { assert false; return }
+        assert parent.version == digest(previous)
+        http.ClientStubCtrl.on_get("/tests/objects/ns/$key", 200, "first")
+        http.ClientStubCtrl.on_put("/tests/heads/ns/events", 200, "")
+        assert try { publish_current(b, "ns", "events", .After(original.clone()), key)?; false }
+            catch { Remote.Stale => true, _ => ? }
+        let next = publish_current(b, "ns", "events", .After(parent.version.clone()), key)?
+        let text = "v1 heads/ns/events ${parent.version} $key"
+        assert next.version != original && next.version == digest(text)
+        let writes: u64 = 0
+        for req in http.ClientStubCtrl.requests() {
+            if req.method == .Put {
+                writes += 1
+                assert req.headers.get("if-match") == .Some("\"second\"")
+                let .Bytes(data) = req.body else { assert false; return }
+                assert data == std.bytes.of_str(text)
+            }
+        }
+        assert writes == 1
+        http.ClientStubCtrl.clear_routes()
+        mock_head(text, "\"third\"")?
+        let .Some(latest) = read_current(b, "ns", "events")? else { assert false; return }
+        assert latest.version == next.version
+    }
+}

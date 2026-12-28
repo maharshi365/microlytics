@@ -1,0 +1,127 @@
+namespace microlytics.remote
+
+pub const MAX_SNAPSHOT_OBJECT_BYTES: u64 = 8388608
+
+/// Read an entire pack or manifest and verify its SHA-256 address.
+pub fn read_object(b: Bucket, space: str, object_digest: str)
+    -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Remote } {
+    let key = object_key(space, object_digest)?
+    let reply = signed_request(b, key, .None, .None, .None, MAX_SNAPSHOT_OBJECT_BYTES)?
+    if reply.status != 200 || reply.body.is_empty() || reply.body.len() > MAX_SNAPSHOT_OBJECT_BYTES ||
+        digest(reply.body) != object_digest { fail .Damaged }
+    move reply.body
+}
+
+/// Store immutable data packs first, then the manifest that references them.
+pub fn put_object(b: Bucket, space: str, object_digest: str, move bytes: Vec<u8>)
+    needs { http.Client, std.sys.Clock } fails { Remote } {
+    let key = object_key(space, object_digest)?
+    if bytes.len() > MAX_SNAPSHOT_OBJECT_BYTES { fail .TooLarge }
+    if bytes.is_empty() || digest(bytes) != object_digest { fail .Damaged }
+    try {
+        let _ = request(b, key, .Some(move bytes), .Some("*"))?
+    } catch {
+        Remote.Stale | Remote.Transport => { let _ = read_object(b, space, object_digest)? },
+        _ => ?,
+    }
+}
+
+pub struct SnapshotHead {
+    pub manifest: str
+    pub version: str
+}
+
+pub enum SnapshotParent { Create, After(str) }
+
+pub struct SnapshotObject {
+    pub key: str
+    pub bytes: Vec<u8>
+}
+
+/// The trusted table writer supplies all new packs referenced by the manifest.
+/// A failed step can leave immutable objects, but never publishes a partial batch.
+pub fn publish_snapshot(b: Bucket, space: str, table: str, parent: SnapshotParent,
+    move packs: Vec<SnapshotObject>, move manifest: SnapshotObject)
+    -> SnapshotHead needs { http.Client, std.sys.Clock } fails { Remote } {
+    let _ = head_key(space, table)?
+    if parent is .After(version) && !checkpoint_digest(version) { fail .Config }
+    while !packs.is_empty() {
+        let .Ok(pack) = try packs.pop() else { fail .Damaged }
+        put_object(b, space, pack.key, move pack.bytes)?
+    }
+    put_object(b, space, manifest.key, move manifest.bytes)?
+    publish_current(b, space, table, parent, manifest.key)?
+}
+
+priv fn head_key(space: str, table: str) -> str fails { Remote } {
+    if !object_space(space) || !object_space(table) { fail .Config }
+    "heads/$space/$table"
+}
+
+priv fn fetch_head(b: Bucket, key: str)
+    -> Option<(SnapshotHead, str)> needs { http.Client, std.sys.Clock } fails { Remote } {
+    let reply = signed_request(b, key, .None, .None, .None, 1024)?
+    if reply.status == 404 { return .None }
+    if reply.status != 200 { fail .Rejected }
+    let .Ok(text) = try std.text.from_utf8_slice(reply.body) else { fail .Damaged }
+    let fields = text.split(" ")
+    if fields.len() != 4 || fields[0] != "v1" || fields[1] != key ||
+        (fields[2] != "-" && !checkpoint_digest(fields[2])) || !checkpoint_digest(fields[3]) { fail .Damaged }
+    let tag = ""
+    for field in reply.headers.entries() {
+        if std.text.eq_ignore_ascii_case(field.name, "etag") {
+            if !tag.is_empty() || field.value.is_empty() { fail .Rejected }
+            let .Ok(value) = try std.text.from_utf8_slice(field.value) else { fail .Rejected }
+            tag = move value
+        }
+    }
+    if tag.len() < 3 || !tag.starts_with("\"") || !tag.ends_with("\"") { fail .Rejected }
+    for c in tag[1..tag.len() - 1].chars() {
+        if c == '"' || c <= ' ' || c > '~' { fail .Rejected }
+    }
+    .Some((SnapshotHead { manifest: fields[3].clone(), version: digest(reply.body) }, move tag))
+}
+
+/// Always fetch the current pointer. Only immutable objects may be cached.
+pub fn read_current(b: Bucket, space: str, table: str)
+    -> Option<SnapshotHead> needs { http.Client, std.sys.Clock } fails { Remote } {
+    let .Some((head, _)) = fetch_head(b, head_key(space, table)?)? else { return .None }
+    .Some(move head)
+}
+
+/// Call after storing all referenced packs and the manifest. The caller owns
+/// manifest semantics. On conflict, refresh and revalidate before retrying.
+pub fn publish_current(b: Bucket, space: str, table: str, parent: SnapshotParent, manifest: str)
+    -> SnapshotHead needs { http.Client, std.sys.Clock } fails { Remote } {
+    let key = head_key(space, table)?
+    let prior = match parent {
+        .Create => "-",
+        .After(version) => {
+            if !checkpoint_digest(version) { fail Remote.Config }
+            version.clone()
+        },
+    }
+    let _ = read_object(b, space, manifest)?
+    let bytes = std.bytes.of_str("v1 $key $prior $manifest")
+    let next = SnapshotHead { manifest: manifest.clone(), version: digest(bytes) }
+    let condition = "*"
+    if prior != "-" {
+        let .Some((head, tag)) = fetch_head(b, key)? else { fail .Stale }
+        if head.version == next.version { return move next }
+        if head.version != prior { fail .Stale }
+        condition = move tag
+    }
+    let confirmed = try {
+        let reply = signed_request(b, key, .Some(move bytes), .Some(move condition), .None, 1024)?
+        if reply.status != 200 && reply.status < 500 { fail Remote.Rejected }
+        reply.status == 200
+    } catch {
+        Remote.Transport | Remote.Stale => false,
+        _ => ?,
+    }
+    if !confirmed {
+        let .Some(current) = read_current(b, space, table)? else { fail .Stale }
+        if current.version != next.version { fail .Stale }
+    }
+    move next
+}
