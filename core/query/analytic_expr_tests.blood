@@ -38,6 +38,35 @@ test "analytic predicates compare typed values and match Unicode LIKE patterns" 
     assert !eval_predicate(data, compile_predicate(data, "source in (-10, 7)")?, 0)?
 }
 
+test "compiled LIKE and NOT LIKE agree with the Unicode matcher" {
+    let data = Relation {
+        names: ["s"], kinds: ["text"],
+        columns: [["", "é", "É", "猫é", "é猫", "xé猫x", "é\n猫", "a%b", "a_b", "axxb",
+            "ab", "aba", "aaaba", "aaaaab", "100%", "a long string with a multibyte 猫 near the end"]]
+    }
+    for pattern in ["", "%", "%%%", "é", "é%", "%é", "%é%", "%%é%%", "%é猫%", "%猫%",
+        "%aba%", "aaa%", "%aaaaab", "%a%b%", "_", "é_", "é%猫", "a_b", r"a\%b", r"a\_b", r"%\%"] {
+        let positive = compile_predicate(data, "s LIKE '$pattern'")?
+        let negative = compile_predicate(data, "s NOT LIKE '$pattern'")?
+        for row in 0..data.columns[0].len() {
+            let expected = expr_like(data.columns[0][row], pattern)
+            assert eval_predicate(data, positive, row)? == expected
+            assert eval_predicate(data, negative, row)? != expected
+        }
+    }
+}
+
+test "analytic text predicates handle escapes, computed strings and missing rows" {
+    let data = Relation { names: ["s"], kinds: ["text"], columns: [["猫_%", "猫xx", ""]] }
+    let escaped = compile_predicate(data, r"s LIKE '_\_\%'")?
+    assert eval_predicate(data, escaped, 0)? && !eval_predicate(data, escaped, 1)?
+    let computed = compile_predicate(data, "CASE WHEN s <> '' THEN s ELSE 'none' END NOT LIKE '猫%'")?
+    assert !eval_predicate(data, computed, 0)? && eval_predicate(data, computed, 2)?
+    let empty = compile_predicate(data, "s LIKE '' AND s LIKE '%'")?
+    assert !eval_predicate(data, empty, 0)? && eval_predicate(data, empty, 2)?
+    assert try { eval_predicate(data, escaped, 3)?; false } catch { Error.Corrupt => true, _ => ? }
+}
+
 test "analytic case and minute functions" {
     let data = expr_fixture()
     let choice = compile_value(data, "Case when (source=-1 AND id<>0) THEN url ELSE '' END")?

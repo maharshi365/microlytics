@@ -1,0 +1,50 @@
+namespace microlytics.core
+
+test "numeric reductions keep wide partial sums and signed offsets exact" {
+    let data = Relation {
+        names: ["n", "m"], kinds: ["int", "int"],
+        columns: [
+            ["-9223372036854775808", "-9223372036854775808", "-2", "-2"],
+            ["9223372036854775807", "9223372036854775807", "-2", "-2"]
+        ]
+    }
+    let sql = "SELECT SUM(n), AVG(n + 2), SUM(m - 1), AVG(-1 + m), SUM(n - -9223372036854775808), SUM(m) FROM t"
+    assert execute_select(data, "t", sql)? == [[
+        "-18446744073709551620", "-4611686018427387903", "18446744073709551606",
+        "4611686018427387901.5", "18446744073709551612", "18446744073709551610"
+    ]]
+}
+
+test "numeric reductions preserve distinct values, extrema spellings and group order" {
+    let data = Relation {
+        names: ["k", "n"], kinds: ["text", "int"],
+        columns: [["a", "b", "a", "b", "a", "b"], ["+03", "-0", "3", "0", "6", "-3"]]
+    }
+    let sql = "SELECT k, MIN(n), MAX(n), SUM(n), AVG(n - 2), SUM(DISTINCT n + 1), AVG(DISTINCT n) FROM t GROUP BY k ORDER BY AVG(n + 3)"
+    assert execute_select(data, "t", sql)? == [
+        ["b", "-3", "-0", "-3", "-3", "-1", "-1.5"],
+        ["a", "+03", "6", "12", "2", "11", "4.5"]
+    ]
+    assert execute_select(data, "t", "SELECT DISTINCT SUM(n + 1) AS s FROM t GROUP BY k ORDER BY s DESC")? == [["15"], ["0"]]
+    assert execute_select(data, "t", "SELECT SUM(n - 2), AVG(n + 1), MIN(n), MAX(n) FROM t WHERE n > 9")? == [["0", "nan", "0", "0"]]
+}
+
+test "numeric offsets reject intermediate overflow even when totals cancel" {
+    let data = Relation {
+        names: ["n"], kinds: ["int"],
+        columns: [["0", "9223372036854775807", "-9223372036854775808", "1"]]
+    }
+    for expr in ["SUM(n + 1)", "AVG(n - 1)", "SUM(n - -1)", "AVG(-1 + n)", "SUM(n + 1 - 1)"] {
+        assert try { execute_select(data, "t", "SELECT SUM(n), $expr FROM t")?; false } catch { Error.Limit => true, _ => ? }
+    }
+    assert execute_select(data, "t", "SELECT SUM(n), AVG(n + 1) FROM t WHERE n BETWEEN 0 AND 1")? == [["1", "1.5"]]
+}
+
+test "numeric reductions preserve malformed input errors and unbounded plain sums" {
+    let data = Relation { names: ["n"], kinds: ["int"], columns: [["1", "bad", "2"]] }
+    assert try { execute_select(data, "t", "SELECT SUM(n) FROM t")?; false } catch { Error.Invalid => true, _ => ? }
+    assert try { execute_select(data, "t", "SELECT AVG(n + 1) FROM t")?; false } catch { Error.Corrupt => true, _ => ? }
+    let wide = Relation { names: ["n"], kinds: ["int"], columns: [["9223372036854775808", "2"]] }
+    assert execute_select(wide, "t", "SELECT SUM(n), AVG(n) FROM t")? == [["9223372036854775810", "4611686018427387905"]]
+    assert try { execute_select(wide, "t", "SELECT SUM(n + 0) FROM t")?; false } catch { Error.Corrupt => true, _ => ? }
+}
