@@ -1,0 +1,40 @@
+{
+  "sourceCommit": "d534465bca251e4f21733e15c34ac7ae4b2de983",
+  "command": "bun lab/clickbench/page-sizes.ts",
+  "runtime": "Bun 1.5.0, Blood 0.0.25, PYTHON selects Python 3.11 with PyArrow 21.0.0",
+  "sourceGitBlobs": {
+    "lab/clickbench/page-sizes.ts": "a1947c58b89d8871f7473c2c29ac70943745d705",
+    "lab/commands/page_sizes.blood": "84304c106d7693ba7fd9b873c7fa65f1d1fdcc37",
+    "core/pages.blood": "297fc5d6bc35937cacfa10557d6c8e9513f35113",
+    "storage/numeric.blood": "6a3b950f0c06aab0b28c294cf09ae8821855603c"
+  },
+  "fixture": {
+    "reference": "manifest.json",
+    "shardSha256": "fa134fe101e68324e0de851146fda69624f5cbb707d387141d1c2a88a219a16d",
+    "inputSha256": "7e94be0cb91e6339fe01cca582828942587be6261b4419a27a7ac550efbff853",
+    "rows": 100000,
+    "columns": 105,
+    "batchRows": 10000,
+    "verifiedPagesPerRun": 1050,
+    "identicalRuns": 2
+  },
+  "file": "page-sizes-d534465.json",
+  "stdoutSha256": "bbf21bcf1c0eb6387304abf17e471fd695712b6c94f8e50d877b8131761f0d3a",
+  "fileSha256": "71207e77a41f9298511da67a0b95cdcf4cdc9ed3325086da3386159de4cfcb0c",
+  "excluded": "Removed baselineDbBytes and baselineMinusPages. The latter subtracts current pages from a historical database total. Current database size and overhead were not measured.",
+  "additionalCodecIds": { "32": "patched-FOR", "33": "patched-delta-FOR", "34": "numeric-runs", "40": "front-text" },
+  "comparisonCommit": "dbb5c77608aab23a1ea1c0cc5ca6383e6a7256ea",
+  "comparisonSha256": {
+    "page-sizes-719c337.json": "abc13880f86bdd09e0042b01e061b59a242e0506a3d25abbc1fbcbb557b5f4bd",
+    "clickhouse-sizes-100k.json": "435647ee6278d3cb32719d194501b1dd791fa6531580e1353fd77b64d722fb06",
+    "clickhouse-sizes-unsorted-100k.json": "27efbc1d86e775c1884d63a9c3ee931bafab86f46ea9d0112810ceac30ad1570"
+  },
+  "basis": "Group columns by fixture kind. Microlytics pages include headers and checksums. ClickHouse compressed streams exclude marks and metadata; both sort keys gave identical column sizes.",
+  "bytes": {
+    "d534465": { "int": 3058150, "text": 2901999, "date": 230, "datetime": 534056, "total": 6494435 },
+    "719c337": { "int": 9377268, "text": 3720239, "date": 230, "datetime": 696395, "total": 13794132 },
+    "clickHouse": { "int": 3562940, "text": 6407789, "date": 929, "datetime": 688788, "total": 10660446 }
+  },
+  "versus719c337": { "ratio": 0.47081143, "bytesSaved": 7299697, "smallerColumns": 80, "unchangedColumns": 25, "largerColumns": 0 },
+  "versusClickHouse": { "ratio": 0.60920856, "bytesSaved": 4166011, "largerColumns": 41 }
+}
