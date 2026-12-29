@@ -1,0 +1,133 @@
+namespace microlytics.custom
+
+test "parallel scans retry verified projected batches and reject incomplete or mixed jobs" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("partitions")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("sales", sales())?
+        let sql = "SELECT COUNT(*), SUM(units) FROM sales"
+        let empty = db.export_table("sales") { _key, _bytes => assert false }?
+        let initial = microlytics.core.ObjectTable.open(pinned(empty), empty)?
+        let zero = initial.plan_parallel(sql, 2)?
+        assert zero.tasks() == 0 && zero.finish([])? == [["0", "0"]]
+        assert initial.plan_parallel("SELECT AVG(units) FROM sales", 2)?.finish([])? == [["nan"]]
+        assert initial.plan_parallel("SELECT city, AVG(units) FROM sales GROUP BY city", 2)?.finish([])? == []
+        let values: Vec<u64> = [1, 2, 4]
+        for n in values {
+            db.append("sales", microlytics.core.RecordBatch { columns: [
+                .Text(Vec.filled<str>(128, "hidden")), .Unsigned(Vec.filled<u64>(128, n)),
+                .Boolean(Vec.filled<bool>(128, true))
+            ] })?
+        }
+        let packs = Map.new<str, Vec<u8>>()
+        let manifest = db.export_table("sales") { key, bytes => packs.insert(key.clone(), bytes.to_vec()) }?
+        let table = microlytics.core.ObjectTable.open(pinned(manifest), manifest)?
+        let plan = table.plan_parallel(sql, 2)?
+        assert plan.tasks() == 2 && table.plan_parallel(sql, std.u64.MAX)?.tasks() == 3
+        let cache = microlytics.core.ImmutableCache.open("partition-cache", 65536)
+        let reads: u64 = 0
+        let failed: Option<str> = try table.run_partition(plan, 0, mut cache) { key, offset, length =>
+            reads += 1
+            let pack = packs.get(key)?
+            assert offset > 0 && offset + length < pack.len()
+            if reads == 2 { fail OriginError.Unavailable }
+            pack.slice(offset, offset + length)
+        }
+        assert failed.is_none() && reads == 2
+        let first = table.run_partition(plan, 0, mut cache) { key, offset, length =>
+            reads += 1
+            packs.get(key)?.slice(offset, offset + length)
+        }?
+        assert reads == 3 && first.len() < 256 && !first.contains("hidden")
+        let corrupt = try table.run_partition(plan, 1, mut cache) { _key, _offset, length =>
+            Vec.filled<u8>(length, 0)
+        }
+        assert corrupt.is_err()
+        let last = table.run_partition(plan, 1, mut cache) { key, offset, length =>
+            reads += 1
+            packs.get(key)?.slice(offset, offset + length)
+        }?
+        assert reads == 4 && plan.finish([last.clone(), first.clone()])? == [["384", "896"]]
+        assert (try plan.finish([first.clone()])).is_err()
+        assert (try plan.finish([last.clone(), last.clone()])).is_err()
+        assert (try plan.finish([first.clone(), "{}"])).is_err()
+        assert (try plan.finish([first.clone(), last.replace("\"count\":128", "\"count\":127")])).is_err()
+        assert (try plan.finish([first.clone(), last.replace("\"512\"", "\"511\"")])).is_err()
+        let different = table.plan_parallel("SELECT AVG(units) FROM sales", 2)?
+        assert (try different.finish([first.clone(), last.clone()])).is_err()
+        let single = table.plan_parallel(sql, 1)?
+        assert (try single.finish([first.clone()])).is_err()
+        let stale = try initial.run_partition(plan, 0, mut cache) { _k, _o, _n => assert false; [] }
+        assert stale.is_err()
+        let invalid = try table.run_partition(plan, 2, mut cache) { _k, _o, _n => assert false; [] }
+        assert invalid.is_err()
+        assert (try table.plan_parallel(sql, 0)).is_err()
+        for unsupported in ["SELECT COUNT(*) FROM sales WHERE units > 1", "SELECT SUM(units+1) FROM sales",
+            "SELECT COUNT(DISTINCT city) FROM sales", "SELECT SUM(units) FROM sales LIMIT 1",
+            "SELECT city FROM sales", "SELECT SUM(units) FROM other"] {
+            assert (try table.plan_parallel(unsupported, 2)).is_err()
+        }
+    }
+}
+
+test "parallel text groups merge widened totals before division and preserve first appearance" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("groups")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("sales", microlytics.core.TableSpec.new().column("city", .Text).column("units", .Int64))?
+        db.append("sales", microlytics.core.RecordBatch { columns: [
+            .Text(["York", "York", "York", "Bath"]), .Signed([std.i64.MAX, std.i64.MAX, 1, -3])
+        ] })?
+        db.append("sales", microlytics.core.RecordBatch { columns: [
+            .Text(["Hull", "York", "Bath"]), .Signed([1, std.i64.MIN, 2])
+        ] })?
+        let packs = Map.new<str, Vec<u8>>()
+        let manifest = db.export_table("sales") { key, bytes => packs.insert(key.clone(), bytes.to_vec()) }?
+        let table = microlytics.core.ObjectTable.open(pinned(manifest), manifest)?
+        let cache = microlytics.core.ImmutableCache.open("", 0)
+        for sql in ["SELECT city, COUNT(*), SUM(units), AVG(units) FROM sales GROUP BY city",
+            "SELECT city, AVG(units) FROM sales GROUP BY city ORDER BY city",
+            "SELECT AVG(units), SUM(units) FROM sales", "SELECT city, COUNT(*) FROM sales GROUP BY city"] {
+            let plan = table.plan_parallel(sql, 8)?
+            let parts: Vec<str> = []
+            for i in 0..2 {
+                parts.push(table.run_partition(plan, 1 - i, mut cache) { key, offset, length =>
+                    packs.get(key)?.slice(offset, offset + length)
+                }?)
+            }
+            assert plan.finish(parts)? == db.sql(sql)?
+        }
+        let count = table.plan_parallel("SELECT COUNT(*) FROM sales", 1)?
+        let part = table.run_partition(count, 0, mut cache) { _k, _o, _n => fail OriginError.Unavailable }?
+        assert count.finish([move part])? == [["7"]]
+    }
+}
+
+test "parallel scans enforce SQL unsigned limits and bind results to the snapshot" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("unsigned")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("sales", microlytics.core.TableSpec.new().column("units", .UInt64))?
+        let sql = "SELECT SUM(units) FROM sales"
+        let packs = Map.new<str, Vec<u8>>()
+        let cache = microlytics.core.ImmutableCache.open("", 0)
+        db.append("sales", microlytics.core.RecordBatch { columns: [.Unsigned([1])] })?
+        let before = db.export_table("sales") { key, bytes => packs.insert(key.clone(), bytes.to_vec()) }?
+        let initial = microlytics.core.ObjectTable.open(pinned(before), before)?
+        let first = initial.plan_parallel(sql, 2)?
+        let old = initial.run_partition(first, 0, mut cache) { key, offset, length =>
+            packs.get(key)?.slice(offset, offset + length)
+        }?
+        db.append("sales", microlytics.core.RecordBatch { columns: [.Unsigned([std.u64.MAX])] })?
+        let after = db.export_table("sales") { key, bytes => packs.insert(key.clone(), bytes.to_vec()) }?
+        let table = microlytics.core.ObjectTable.open(pinned(after), after)?
+        let plan = table.plan_parallel(sql, 1)?
+        assert (try plan.finish([move old])).is_err()
+        assert try {
+            table.run_partition(plan, 0, mut cache) { key, offset, length =>
+                packs.get(key)?.slice(offset, offset + length)
+            }?
+            false
+        } catch { microlytics.core.Error.Limit => true, _ => ? }
+    }
+}

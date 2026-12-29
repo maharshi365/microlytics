@@ -1,0 +1,181 @@
+namespace microlytics.core
+
+@derive(Copy)
+priv struct Partition { start: u64, end: u64, rows: u64 }
+
+pub struct ParallelPlan {
+    priv pin: str
+    priv job: str
+    priv parts: Vec<Partition>
+    priv columns: Vec<str>
+    priv query: TypedSqlPlan
+    priv unsigned: bool
+}
+
+pub fn ParallelPlan.tasks(plan: ParallelPlan) -> u64 { plan.parts.len() }
+
+/// COUNT(*), SUM and AVG of one integer column, optionally grouped by one text column.
+/// Task ids follow batch order. An empty snapshot has zero tasks.
+pub fn ObjectTable.plan_parallel(table: ObjectTable, sql: str, workers: u64) -> ParallelPlan fails { Error } {
+    if workers == 0 { fail .Invalid }
+    let stmt = parse_select(sql)?
+    if !std.text.eq_ignore_ascii_case(stmt.table, table.manifest.table) { fail .Missing }
+    if stmt.distinct || !stmt.predicates.is_empty() || !stmt.having.is_empty() ||
+        stmt.groups.len() > 1 || stmt.limit != std.u64.MAX ||
+        stmt.offset != 0 { fail .Invalid }
+    for text in stmt.ordering {
+        if stmt.groups.is_empty() || !same_expression(stmt.groups[0], text) { fail .Invalid }
+    }
+
+    let schema = table.schema()
+    let rel = sql_schema(schema)?
+    for text in stmt.groups {
+        let key = compile_value(rel, text)?
+        if key.op != "column" || schema.fields[key.column].kind != .Text { fail .Invalid }
+    }
+    let unsigned = false
+    let aggregate = false
+    for text in stmt.fields {
+        let field = projection(rel, text)?
+        if field.distinct { fail .Invalid }
+        match field.op {
+            .Scalar => {
+                if stmt.groups.is_empty() || !same_expression(stmt.groups[0], text) { fail .Invalid }
+            }
+            .Count => {
+                if field.argument.is_some() { fail .Invalid }
+                aggregate = true
+            }
+            .Sum | .Avg => {
+                let .Some(arg) = field.argument else { fail .Invalid }
+                if arg.op != "column" { fail .Invalid }
+                let kind = schema.fields[arg.column].kind
+                if kind != .Int64 && kind != .UInt64 { fail .Invalid }
+                unsigned = kind == .UInt64
+                aggregate = true
+            }
+            _ => fail .Invalid
+        }
+    }
+    if !aggregate { fail .Invalid }
+    let columns = stmt.required_columns(schema)?
+    let projected = Schema { fields: [] }
+    for name in columns {
+        let id = schema.position(name)?
+        projected.fields.push(schema.fields[id].clone())
+    }
+    // COUNT(*) needs a valid binding schema but reads only manifest cardinalities.
+    if columns.is_empty() { projected = schema.clone() }
+    let .Some(query) = typed_sql_compile(stmt, projected)? else { fail .Invalid }
+    if query.aggs.sum_int.len() > 1 { fail .Invalid }
+    if !query.emit_empty_global && !(query.group_mode is .SingleStr { .. }) { fail .Invalid }
+
+    let n = std.num.min(workers, table.batches())
+    let parts: Vec<Partition> = []
+    let start: u64 = 0
+    for id in 0..n {
+        let end = start + table.batches() / n
+        if id < table.batches() % n { end += 1 }
+        let rows: u64 = 0
+        for i in start..end { rows += table.manifest.batches[i].rows }
+        parts.push(Partition { start, end, rows })
+        start = end
+    }
+    let job = object_sha(std.bytes.of_str("parallel-v1:${table.pin}:$n:$sql"))
+    ParallelPlan { pin: table.pin.clone(), job, parts, columns, query: move query, unsigned }
+}
+
+@derive(std.Json)
+priv struct PartialGroup { key: str, count: u64, sum: str }
+
+@derive(std.Json)
+priv struct PartitionResult { digest: str, id: u64, groups: Vec<PartialGroup> }
+
+// Detect accidental changes in transit. The worker is trusted to compute the result.
+priv fn ParallelPlan.digest(plan: ParallelPlan, id: u64, groups: Vec<PartialGroup>) -> str {
+    object_sha(std.bytes.of_str("${plan.job}:$id:${std.json.encode(groups)}"))
+}
+
+pub fn ObjectTable.run_partition(table: ObjectTable, plan: ParallelPlan, id: u64, mut cache: ImmutableCache,
+    fetch: (str, u64, u64) -> Vec<u8> fails E) -> str needs { std.sys.Fs } fails { Error, E } {
+    if table.pin != plan.pin { fail Error.Invalid }
+    let .Some(part) = plan.parts.get_view(id) else { fail Error.Invalid }
+    let runner = typed_sql_runner(plan.query.clone())
+    if plan.columns.is_empty() {
+        runner.state.group_counts[0] = part.rows
+    } else {
+        for batch in part.start..part.end {
+            let data = table.read_batch_cached_with_gap(batch, plan.columns, 0, mut cache, fetch)?
+            typed_sql_push_batch(mut runner, data.batch)?
+        }
+    }
+    let groups: Vec<PartialGroup> = []
+    for i in 0..runner.state.group_counts.len() {
+        let key = if plan.query.emit_empty_global { "" } else { runner.state.str_map.keys_view()[i].clone() }
+        let sum = if runner.state.sum_int_slots.is_empty() { "0" }
+            else {
+                let value = runner.state.sum_int_slots[0][i]
+                ratio_bigint(value.partial, value.wide).to_str()
+            }
+        groups.push(PartialGroup { key, count: runner.state.group_counts[i], sum })
+    }
+    let digest = plan.digest(id, groups)
+    let text = std.json.encode(PartitionResult { digest, id, groups: move groups })
+    if text.len() > OBJECT_TABLE_MAX_BYTES { fail Error.Limit }
+    move text
+}
+
+priv fn ParallelPlan.merge(plan: ParallelPlan, part: PartitionResult, mut state: RunnerState) fails { Error } {
+    let remaining = plan.parts[part.id].rows
+    let keys = Set.new<str>()
+    for group in part.groups {
+        if group.count == 0 || group.count > remaining || !keys.insert(group.key.clone()) { fail .Corrupt }
+        remaining -= group.count
+        let slot: u64 = if plan.query.emit_empty_global {
+            if !group.key.is_empty() { fail .Corrupt }
+            0
+        } else if state.str_map.lookup(group.key) is .Some(index) {
+            index
+        } else {
+            let index = state.group_counts.len()
+            state.str_map.insert(group.key.clone(), index)
+            push_empty_group_slots(mut state)
+            index
+        }
+        state.group_counts[slot] += group.count
+        if state.sum_int_slots.is_empty() {
+            if group.sum != "0" { fail .Corrupt }
+            continue
+        }
+        if group.sum.len() > 40 || !canonical_integer(group.sum) { fail .Corrupt }
+        let sum = execution_integer(group.sum)?
+        let count = std.bigint.BigInt.from_u64(group.count)
+        let low = if plan.unsigned { std.bigint.BigInt.zero() } else { std.bigint.BigInt.from_i64(std.i64.MIN).mul(count) }
+        if sum.cmp(low) == .Less || sum.cmp(std.bigint.BigInt.from_i64(std.i64.MAX).mul(count)) == .Greater {
+            fail .Corrupt
+        }
+        let total = ratio_bigint(0, state.sum_int_slots[0][slot].wide).add(sum)
+        state.sum_int_slots[0][slot].wide = .Some(move total)
+    }
+    if remaining != 0 { fail .Corrupt }
+}
+
+/// Merge in batch order to preserve the first occurrence of each group.
+pub fn ParallelPlan.finish(plan: ParallelPlan, partials: Vec<str>) -> Vec<Vec<str>> fails { Error } {
+    if partials.len() != plan.tasks() { fail .Invalid }
+    let ordered = Vec.filled<Option<PartitionResult>>(plan.tasks(), .None)
+    for text in partials {
+        if text.len() > OBJECT_TABLE_MAX_BYTES { fail .Limit }
+        let .Ok(part) = try std.json.decode<PartitionResult>(text) else { fail .Corrupt }
+        if part.id >= plan.tasks() || ordered[part.id].is_some() ||
+            part.digest != plan.digest(part.id, part.groups) || std.json.encode(part) != text { fail .Corrupt }
+        let id = part.id
+        ordered[id] = .Some(move part)
+    }
+    let runner = typed_sql_runner(plan.query.clone())
+    for item in move ordered {
+        let .Some(part) = move item else { fail .Corrupt }
+        plan.merge(part, mut runner.state)?
+    }
+    typed_sql_finish(move runner)?
+}
