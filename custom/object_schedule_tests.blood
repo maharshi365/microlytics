@@ -1,0 +1,55 @@
+namespace microlytics.custom
+
+test "scheduled SQL groups exact page misses after pruning and preserves scan order" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("scheduled")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("sales", microlytics.core.TableSpec.new().column("shard", .Int64).column("units", .Int64))?
+        for i in 0..32 {
+            db.append("sales", microlytics.core.RecordBatch { columns: [
+                .Signed([i.to_i64()]), .Signed([i.to_i64() + 1])
+            ] })?
+        }
+        let origin = Map.new<str, Vec<u8>>()
+        let manifest = db.export_table("sales") { key, bytes => origin.insert(key.clone(), bytes.to_vec()) }?
+        let table = microlytics.core.ObjectTable.open(pinned(manifest), manifest)?
+        let cache = microlytics.core.ImmutableCache.open("pages", 65536)
+        let sum = "SELECT sum(units) FROM sales"
+        let queries = ["$sum WHERE shard < 8", sum.clone(), "SELECT units FROM sales", "$sum WHERE shard > 40"]
+        let calls: Vec<u64> = [2, 6, 0, 0]
+        let hits: Vec<u64> = [0, 8, 32, 0]
+        for i in 0..queries.len() {
+            let before = cache.stats()
+            let batches: u64 = 0
+            let total: u64 = 0
+            let rows = table.sql_scheduled(queries[i], mut cache) { reads =>
+                assert reads.len() == 4
+                batches += 1
+                let buffers: Vec<Vec<u8>> = []
+                for r in reads {
+                    let bytes = origin.get(r.key)?
+                    assert r.offset > 0 && r.offset + r.length == bytes.len()
+                    total += r.length
+                    buffers.push(bytes.slice(r.offset, bytes.len()))
+                }
+                move buffers
+            }?
+            assert rows == db.sql(queries[i])? && batches == calls[i]
+            assert cache.stats().hits - before.hits == hits[i]
+            assert cache.stats().origin_fetches - before.origin_fetches == 4 * batches
+            assert cache.stats().origin_bytes - before.origin_bytes == total
+        }
+        let off = microlytics.core.ImmutableCache.open("", 0)
+        let gets: u64 = 0
+        let rows = table.sql_scheduled("SELECT units FROM sales LIMIT 1", mut off) { reads =>
+            gets += reads.len()
+            let r = reads[0]
+            [origin.get(r.key)?.slice(r.offset, r.offset + r.length)]
+        }?
+        assert rows == [["1"]] && gets == 1
+        assert try {
+            table.sql_scheduled(sum, mut off) { _reads => [] }?
+            false
+        } catch { microlytics.core.Error.Corrupt => true, _ => ? }
+    }
+}

@@ -1,0 +1,12 @@
+namespace microlytics.core
+
+test "schedule stops at the byte cap or a pending cache identity" {
+    let window = ObjectWindow {
+        reads: [ObjectRead { key: "pack", offset: 0, length: 6291456 }],
+        pages: [ImmutableObject { scope: "pin", sha256: "first", byte_length: 6291456 }],
+        rows: [1], bytes: 6291456
+    }
+    assert object_window_fits(window, ObjectPage { pack: 0, offset: 0, length: 2097152, digest: "second" })
+    assert !object_window_fits(window, ObjectPage { pack: 0, offset: 0, length: 2097153, digest: "second" })
+    assert !object_window_fits(window, ObjectPage { pack: 1, offset: 0, length: 2097152, digest: "first" })
+}

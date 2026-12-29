@@ -1,0 +1,90 @@
+namespace microlytics.remote
+
+// The first GET cannot finish until a second GET enters the client.
+priv shareable service Overlap { fn observed() -> bool }
+
+priv layer ConcurrentClient(width: u64): http.Client, Overlap needs { http.Client } {
+    let gate: std.sync.Latch = std.sync.Latch.new(width)
+    let timed_out: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn observed() -> bool { gate.try_wait() && !timed_out.load(.SeqCst) }
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if !gate.try_wait() {
+            gate.count_down()
+            if !gate.wait_timeout(std.time.seconds(5)) { timed_out.store(true, .SeqCst) }
+        }
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+priv fn scheduled_reply(bytes: Vec<u8>, status: u16) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    let size = bytes.len()
+    headers.set("Content-Range", "bytes 0-${size - 1}/$size")?
+    http.ClientStubCtrl.add_route(http.StubRoute {
+        method: .Some(.Get), matcher: .Exact { path: "/tests/objects/tables/${digest(bytes)}" },
+        reply: .Ok { status, headers, body: if status == 206 { bytes.clone() } else { [] } },
+    })
+}
+
+test "concurrent GETs join before returning the first error and only verified windows become hot" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), std.sys.MemFs, std.tasks.PoolTasks } {
+        let db = microlytics.core.Engine.open("mock")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("sales", microlytics.core.TableSpec.new().column("units", .Int64))?
+        for i in 0..9 {
+            db.append("sales", microlytics.core.RecordBatch { columns: [.Signed([i.to_i64()])] })?
+        }
+        let packs: Vec<Vec<u8>> = []
+        let bytes = db.export_table("sales") { _key, data => packs.push(data.to_vec()) }?
+        let manifest = digest(bytes)
+        let path = "heads/tables/${digest("sales")}"
+        let headers = http.ClientHeaders.new()
+        headers.set("etag", "\"published\"")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get), matcher: .Exact { path: "/tests/$path" },
+            reply: .Ok { status: 200, headers, body: std.bytes.of_str("v1 $path - $manifest") },
+        })
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/tests/objects/tables/$manifest" }, 200, move bytes)
+        let reader = open_table(test_bucket(), "sales", "schedule")?
+        http.ClientStubCtrl.clear_requests()
+        scheduled_reply(packs[0], 206)?
+        scheduled_reply(packs[1], 403)?
+        scheduled_reply(packs[2], 412)?
+        scheduled_reply(packs[3], 206)?
+        let sql = "SELECT sum(units) FROM sales"
+        let width = std.num.min(2, std.tasks.Tasks.width())
+        provide { ConcurrentClient(width) } {
+            assert try {
+                let _ = reader.sql_concurrent(sql)?
+                false
+            } catch { Remote.Denied => true, _ => ? }
+            assert Overlap.observed()
+        }
+        assert http.ClientStubCtrl.request_count() == 4 && http.ClientStubCtrl.open_body_count() == 0
+        assert reader.cache_stats().origin_fetches == 4 && reader.cache_stats().resident_bytes == 0
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let total: u64 = 0
+        for pack in packs {
+            total += pack.len()
+            scheduled_reply(pack, 206)?
+        }
+        let prefix = reader.sql_concurrent("$sql WHERE units < 3")?
+        assert prefix.rows == [["3"]] && prefix.data_gets == 3 && prefix.cache_hits == 0
+        let mixed = reader.sql_concurrent(sql)?
+        assert mixed.rows == [["36"]] && mixed.data_gets == 6 && mixed.cache_hits == 3
+        assert prefix.data_bytes + mixed.data_bytes == total
+        let hot = reader.sql_concurrent(sql)?
+        assert hot.rows == mixed.rows && hot.data_gets == 0 && hot.data_bytes == 0 && hot.cache_hits == 9
+        assert http.ClientStubCtrl.request_count() == 9 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}

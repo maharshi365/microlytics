@@ -1,0 +1,28 @@
+namespace microlytics.remote
+
+priv fn scheduled_ranges(table: microlytics.core.ObjectTable, b: Bucket, reads: [microlytics.core.ObjectRead])
+    -> Vec<Vec<u8>> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { microlytics.core.Error, Remote } {
+    if reads.len() == 1 {
+        let r = reads[0]
+        return [read_range(b, "tables", r.key, r.offset, r.length, table.object_length(r.key)?)?]
+    }
+    let totals: Vec<u64> = []
+    let slots: Vec<u64> = []
+    for i in 0..reads.len() {
+        totals.push(table.object_length(reads[i].key)?)
+        slots.push(i)
+    }
+    // Join every GET before inspecting results in manifest order.
+    let results = std.tasks.par_map(slots.view_of()) { i =>
+        let r = reads[i]
+        try read_range(b, "tables", r.key, r.offset, r.length, totals[i])
+    }
+    let buffers: Vec<Vec<u8>> = []
+    for i in 0..results.len() {
+        match std.mem.replace(mut results[i], .Err(Remote.Transport)) {
+            .Ok(bytes) => buffers.push(move bytes)
+            .Err(error) => fail error
+        }
+    }
+    move buffers
+}

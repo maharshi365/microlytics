@@ -1,0 +1,117 @@
+namespace microlytics.core
+
+pub struct ObjectRead {
+    pub key: str
+    pub offset: u64
+    pub length: u64
+}
+
+/// Attempt every range and return one buffer per request in order. Each call
+/// covers at most four reads and 8 MiB. Dependent reads use single-request calls.
+pub fn ObjectTable.sql_scheduled(table: ObjectTable, sql: str, mut cache: ImmutableCache,
+    fetch: ([ObjectRead]) -> Vec<Vec<u8>> fails E)
+    -> Vec<Vec<str>> needs { std.sys.Fs } fails { Error, E } {
+    object_sql_with_ranges(table, sql, mut cache, true, fetch)?
+}
+
+priv fn fetch_single(key: str, offset: u64, length: u64,
+    fetch: ([ObjectRead]) -> Vec<Vec<u8>> fails E) -> Vec<u8> fails { Error, E } {
+    let buffers = fetch([ObjectRead { key: key.clone(), offset, length }])?
+    if buffers.len() != 1 { fail Error.Corrupt }
+    std.mem.take(mut buffers[0])
+}
+
+priv fn object_filters_decided(table: ObjectTable, schema: Schema,
+    filters: [Condition], filter_cols: [u64]) -> bool {
+    if filters.is_empty() { return true }
+    for part in table.manifest.batches {
+        if object_prune_batch_filters(part, schema, filters, filter_cols) is .Evaluate { active } &&
+            !active.is_empty() { return false }
+    }
+    true
+}
+
+priv struct ObjectWindow {
+    reads: Vec<ObjectRead>
+    pages: Vec<ImmutableObject>
+    rows: Vec<u64>
+    bytes: u64
+}
+
+priv fn object_window_fits(window: ObjectWindow, page: ObjectPage) -> bool {
+    if page.length > OBJECT_TABLE_MAX_BYTES - window.bytes { return false }
+    // A previous miss may become a hit as soon as the window is admitted.
+    for pending in window.pages {
+        if pending.sha256 == page.digest { return false }
+    }
+    true
+}
+
+priv fn ObjectWindow.flush(mut window: ObjectWindow, table: ObjectTable, kind: DataType, mut cache: ImmutableCache,
+    fetch: ([ObjectRead]) -> Vec<Vec<u8>> fails E, each: (move Column, u64) -> () fails E)
+    needs { std.sys.Fs } fails { Error, E } {
+    if window.reads.is_empty() { return }
+    // A failed submission still counts the entire window of attempted reads.
+    cache.inner.stats.origin_fetches += window.reads.len()
+    let buffers = fetch(window.reads)?
+    if buffers.len() != window.reads.len() { fail Error.Corrupt }
+    for i in 0..window.reads.len() {
+        let read = window.reads[i]
+        // Transfer this attempt to read_page, which counts its origin call.
+        cache.inner.stats.origin_fetches -= 1
+        let column = cache.read_page(window.pages[i], false) {
+            if buffers[i].len() != read.length ||
+                (read.length == table.object_length(read.key)? && object_sha(buffers[i]) != read.key) {
+                fail Error.Corrupt
+            }
+            std.mem.take(mut buffers[i])
+        }?
+        if column.kind() != kind || column.len() != window.rows[i] { fail Error.Corrupt }
+        each(move column, window.rows[i])?
+    }
+    window.reads.clear()
+    window.pages.clear()
+    window.rows.clear()
+    window.bytes = 0
+}
+
+@derive(Copy)
+priv enum PageProbe { Miss }
+
+priv fn object_schedule(table: ObjectTable, schema: Schema, id: u64, filters: [Condition],
+    filter_cols: [u64], mut cache: ImmutableCache, fetch: ([ObjectRead]) -> Vec<Vec<u8>> fails E,
+    each: (move Column, u64) -> () fails E) needs { std.sys.Fs } fails { Error, E } {
+    let window = ObjectWindow { reads: [], pages: [], rows: [], bytes: 0 }
+    let kind = schema.fields[id].kind
+    for part in table.manifest.batches {
+        if object_prune_batch_filters(part, schema, filters, filter_cols) is .Skip { continue }
+        let page = part.pages[id]
+        let pack = part.packs[page.pack]
+        let object = ImmutableObject { scope: table.pin.clone(), sha256: page.digest.clone(), byte_length: page.length }
+        if !object_window_fits(window, page) {
+            window.flush(table, kind, mut cache, fetch, each)?
+        }
+        let hit: Option<Column> = try {
+            .Some(cache.read_page(object, false) { fail PageProbe.Miss }?)
+        } catch {
+            PageProbe.Miss => {
+                // The probe issued no request. Count the actual fill in flush.
+                cache.inner.stats.origin_fetches -= 1
+                .None
+            }
+            _ => ?
+        }
+        if hit is .Some(column) {
+            window.flush(table, kind, mut cache, fetch, each)?
+            if column.kind() != kind || column.len() != part.rows { fail Error.Corrupt }
+            each(move column, part.rows)?
+            continue
+        }
+        window.reads.push(ObjectRead { key: pack.digest.clone(), offset: page.offset, length: page.length })
+        window.pages.push(move object)
+        window.rows.push(part.rows)
+        window.bytes += page.length
+        if window.reads.len() == 4 { window.flush(table, kind, mut cache, fetch, each)? }
+    }
+    window.flush(table, kind, mut cache, fetch, each)?
+}

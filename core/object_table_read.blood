@@ -319,6 +319,14 @@ pub fn ObjectTable.sql(table: ObjectTable, sql: str, fetch: (str, u64, u64) -> V
 
 pub fn ObjectTable.sql_cached(table: ObjectTable, sql: str, mut cache: ImmutableCache,
     fetch: (str, u64, u64) -> Vec<u8> fails E) -> Vec<Vec<str>> needs { std.sys.Fs } fails { Error, E } {
+    object_sql_with_ranges(table, sql, mut cache, false) { reads =>
+        [fetch(reads[0].key, reads[0].offset, reads[0].length)?]
+    }?
+}
+
+priv fn object_sql_with_ranges(table: ObjectTable, sql: str, mut cache: ImmutableCache,
+    scheduled: bool, fetch_many: ([ObjectRead]) -> Vec<Vec<u8>> fails E)
+    -> Vec<Vec<str>> needs { std.sys.Fs } fails { Error, E } {
     let stmt = parse_select(sql)?
     if !std.text.eq_ignore_ascii_case(stmt.table, table.manifest.table) { fail Error.Missing }
     let schema = table.schema()
@@ -382,7 +390,9 @@ pub fn ObjectTable.sql_cached(table: ObjectTable, sql: str, mut cache: Immutable
                         let loaded_cols: Vec<Column> = []
                         let selected = object_eval_active_filters(
                             table, b, filters, filter_cols, active,
-                            mut loaded_ids, mut loaded_cols, mut cache, fetch
+                            mut loaded_ids, mut loaded_cols, mut cache, { key, offset, length =>
+                                fetch_single(key, offset, length, fetch_many)?
+                            }
                         )?
                         if selected is .Some(set) {
                             total += std.num.min(set.len(), limit_cap - total)
@@ -405,7 +415,17 @@ pub fn ObjectTable.sql_cached(table: ObjectTable, sql: str, mut cache: Immutable
         let runner = typed_sql_runner(move typed_plan)
         let empty_cache: Vec<EnginePageEntry> = []
         let col_refs = local_col_refs(proj_ids.len())
-        object_visit_batches(table, schema, proj_ids, filters, filter_cols, mut cache, fetch) { move cols, row_count, sel =>
+        if inputs.safe && typed_sql_is_done(runner) { return typed_sql_finish(move runner)? }
+        if scheduled && inputs.safe && stmt.limit == std.u64.MAX && stmt.predicates.is_empty() &&
+            proj_ids.len() == 1 && object_filters_decided(table, schema, filters, filter_cols) {
+            object_schedule(table, schema, proj_ids[0], filters, filter_cols, mut cache, fetch_many) { move col, rows =>
+                typed_sql_push_selected(mut runner, empty_cache, [move col], col_refs, rows, .None)?
+            }?
+            return typed_sql_finish(move runner)?
+        }
+        object_visit_batches(table, schema, proj_ids, filters, filter_cols, mut cache, { key, offset, length =>
+            fetch_single(key, offset, length, fetch_many)?
+        }) { move cols, row_count, sel =>
             typed_sql_push_selected(mut runner, empty_cache, cols, col_refs, row_count, sel)?
             !(inputs.safe && typed_sql_is_done(runner))
         }?
@@ -414,7 +434,9 @@ pub fn ObjectTable.sql_cached(table: ObjectTable, sql: str, mut cache: Immutable
 
     let data = DataSet { schema: move proj_schema, batch: RecordBatch { columns: [] } }
     for field in data.schema.fields { data.batch.columns.push(empty_vector(field.kind)) }
-    object_visit_batches(table, schema, proj_ids, filters, filter_cols, mut cache, fetch) { move cols, _row_count, sel =>
+    object_visit_batches(table, schema, proj_ids, filters, filter_cols, mut cache, { key, offset, length =>
+        fetch_single(key, offset, length, fetch_many)?
+    }) { move cols, _row_count, sel =>
         if sel is .Some(rows) {
             for j in 0..cols.len() {
                 append_matching(mut data.batch.columns[j], cols[j].take(rows)?)?

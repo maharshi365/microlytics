@@ -90,3 +90,25 @@ priv fn query_table(table: microlytics.core.ObjectTable, b: Bucket, sql: str, mu
     }?
     RemoteQuery { rows, data_gets, data_bytes, cache_hits: cache.stats().hits - before }
 }
+
+/// Provide std.tasks.PoolTasks at the entry point to overlap independent GETs.
+pub fn RemoteTable.sql_concurrent(mut reader: RemoteTable, sql: str)
+    -> RemoteQuery needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { microlytics.core.Error, Remote } {
+    query_concurrent(reader.table, reader.bucket, sql, mut reader.cache)?
+}
+
+priv fn query_concurrent(table: microlytics.core.ObjectTable, b: Bucket, sql: str, mut cache: microlytics.core.ImmutableCache)
+    -> RemoteQuery needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { microlytics.core.Error, Remote } {
+    let before = cache.stats().hits
+    let data_gets: u64 = 0
+    let data_bytes: u64 = 0
+    let rows = table.sql_scheduled(sql, mut cache) { reads =>
+        let buffers = scheduled_ranges(table, b, reads)?
+        data_gets += buffers.len()
+        for bytes in buffers { data_bytes += bytes.len() }
+        move buffers
+    }?
+    RemoteQuery { rows, data_gets, data_bytes, cache_hits: cache.stats().hits - before }
+}
