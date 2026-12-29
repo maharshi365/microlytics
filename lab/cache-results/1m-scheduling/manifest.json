@@ -1,0 +1,38 @@
+{
+  "format_version": 1,
+  "environment": "Local Docker on Windows, Linux x86-64 containers, rustfs/rustfs:1.0.0, Bun 1.5.0, Blood 0.0.25. Store and compute each had a two-CPU quota.",
+  "source": "Both runs used the same isolated git archive of ca3f601, including scheduler 719c337 and the opt-in lab flag. No working directory edits were included.",
+  "source_commit": "ca3f601316f30f7f7418f2d55dc828accc4bcd39",
+  "source_tree": "d3bc230b9293a37522925f5a5b6c0cbb2a542a1a",
+  "source_commands": [
+    "git archive --format=tar -o source.tar ca3f601316f30f7f7418f2d55dc828accc4bcd39",
+    "mkdir src",
+    "tar -xf source.tar -C src",
+    "cd src",
+    "bun lab/object_cache.ts > ../serial.jsonl 2> ../serial.log",
+    "bun lab/object_cache.ts --concurrent > ../concurrent.jsonl 2> ../concurrent.log"
+  ],
+  "repetitions": 3,
+  "workload": "SELECT sum(units) FROM sales over 32 shards of 32768 rows. For zero-based global row i, units = (i*i*48271 + 12345) % 2147483647. The projected pages total 4106429 encoded bytes and 8388608 decoded bytes.",
+  "sum_by_prefix_shards": { "8": 281644645409197, "16": 563059760182110, "24": 843601350883256, "32": 1125221731806375 },
+  "snapshot_version": "608f35ce027e8294428d11c681e68ee2405a9a8e2b3fdcdcf0d70862a22e709b",
+  "scenarios": "Cache off; 256 MiB disk and 64 MiB decoded memory cold then three memory repeats; 16 MiB disk with 0/25/50/75/100% of shards primed; 1 MiB disk with either zero or 1 MiB decoded memory, each with a fill and three pressure repeats.",
+  "layout": "Serial ran first, then concurrent. Each command used a separate disposable RustFS deployment and one writer. Each JSON line records one fresh reader repetition with 21 samples. Only concurrent lines include concurrent: true.",
+  "serial.jsonl": {
+    "command": "bun lab/object_cache.ts",
+    "reader": "RemoteTable.sql remains the default.",
+    "capture_mtime_utc": "2026-12-29T00:27:46.0881812Z",
+    "sha256": "ae0d4e336c6465644cffccfc5e0569eaa9a18308e1a4cd1920250b115eae79ee",
+    "samples": 63
+  },
+  "concurrent.jsonl": {
+    "command": "bun lab/object_cache.ts --concurrent",
+    "reader": "RemoteTable.sql_concurrent with PoolTasks. Eligible scans group up to four independent GETs and 8388608 requested bytes per window. Pool width can further limit overlap.",
+    "capture_mtime_utc": "2026-12-29T00:28:08.3323641Z",
+    "sha256": "6a8a70f6776e713e497f2794cf0a9d7c35b046bd467eb32b3ca66eb38e3c5da1",
+    "samples": 63
+  },
+  "validation": "The serial build passed blood --frozen check and all 421 tests. The concurrent build reused the cached binary. All 126 samples passed lab/object_cache.ts validation. All 63 pairs matched exactly by repetition and sample position after excluding only elapsed_ns and open_ns. Each repetition had 400 data GETs, 51329770 data bytes, 108 memory hits and 116 disk hits. Each full cold scan had 32 GETs; fully hot scans had zero.",
+  "timing": "elapsed_ns measures SQL after a metadata-only count. open_ns measures reader open separately and is zero on reuse. Neither includes container startup. Data counters exclude metadata requests. Median sums of elapsed_ns across the 21 phases per repetition were 515559933 ns serial and 465049208 ns concurrent.",
+  "caveats": "Cold refers to worker caches. RustFS and OS caches can stay warm across scans. Three fixed-order repetitions on one host cannot isolate scheduling effects from host load or predict cloud latency. Some cold medians improved while memory-hot and disk-hot medians regressed. The native mock in remote/schedule_tests.blood checks overlapping client calls on multi-worker pools. These raw samples contain no per-request overlap trace. Keep serial as the default."
+}
