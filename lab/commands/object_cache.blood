@@ -1,0 +1,130 @@
+namespace microlytics.lab.object_cache
+
+priv const MIB: u64 = 1048576
+priv const SQL: str = "SELECT sum(units) FROM sales"
+
+priv fn populate(mut engine: microlytics.core.Engine)
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    engine.create("sales", microlytics.core.TableSpec.new().column("shard", .Int64).column("units", .Int64))?
+    for shard in 0..32 {
+        let units = Vec.with_capacity<i64>(32768)
+        for row in 0..32768 {
+            let i = shard * 32768 + row
+            units.push(((i * i * 48271 + 12345) % 2147483647).to_i64())
+        }
+        engine.append("sales", microlytics.core.RecordBatch { columns: [
+            .Signed(Vec.filled<i64>(32768, shard.to_i64())), .Signed(move units)
+        ] })?
+    }
+}
+
+@derive(std.Json)
+priv struct Sample {
+    phase: str
+    version: str
+    sql: str
+    answer: Vec<Vec<str>>
+    open_ns: u64
+    elapsed_ns: u64
+    disk_budget: u64
+    memory_budget: u64
+    data_gets: u64
+    data_bytes: u64
+    origin_fetches: u64
+    origin_bytes: u64
+    cache_hits: u64
+    disk_hits: u64
+    memory_hits: u64
+    disk_read: u64
+    disk_written: u64
+    disk_evictions: u64
+    memory_evictions: u64
+    disk_before: u64
+    disk_after: u64
+    memory_before: u64
+    memory_after: u64
+}
+
+priv fn scan(bucket: microlytics.remote.Bucket, path: str, options: microlytics.remote.RemoteTableOptions,
+    phase: str, sql: str, repeat: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client }
+    fails { std.sys.IoError, microlytics.core.Error, microlytics.remote.Remote } {
+    let start = std.perf.now_ns()
+    let reader = microlytics.remote.open_table_with(bucket, "sales", path, options)?
+    let open_ns = std.perf.now_ns() - start
+    let count = reader.sql("SELECT count(*) FROM sales")?
+    if count.rows != [["1048576"]] || count.data_gets != 0 || count.data_bytes != 0 || count.cache_hits != 0 {
+        fail std.sys.io(.Invalid, "expected metadata-only count of 1048576")
+    }
+    let passes: u64 = if repeat.is_empty() { 1 } else { 4 }
+    for pass in 0..passes {
+        let before = reader.cache_stats()
+        let begin = std.perf.now_ns()
+        let result = reader.sql(sql)?
+        let elapsed_ns = std.perf.now_ns() - begin
+        let after = reader.cache_stats()
+        let memory_hits = after.memory_hits - before.memory_hits
+        let sample = Sample {
+            phase: if pass == 0 { phase.clone() } else { repeat.clone() },
+            version: reader.head.version.clone(), sql: sql.clone(), answer: move result.rows,
+            open_ns: if pass == 0 { open_ns } else { 0 }, elapsed_ns,
+            disk_budget: options.disk_cache_bytes, memory_budget: options.memory_cache_bytes,
+            data_gets: result.data_gets, data_bytes: result.data_bytes,
+            origin_fetches: after.origin_fetches - before.origin_fetches,
+            origin_bytes: after.origin_bytes - before.origin_bytes,
+            cache_hits: result.cache_hits, disk_hits: after.hits - before.hits - memory_hits, memory_hits,
+            disk_read: after.bytes_read - before.bytes_read, disk_written: after.bytes_written - before.bytes_written,
+            disk_evictions: after.evictions - before.evictions,
+            memory_evictions: after.memory_evictions - before.memory_evictions,
+            disk_before: before.resident_bytes, disk_after: after.resident_bytes,
+            memory_before: before.memory_resident_bytes, memory_after: after.memory_resident_bytes,
+        }
+        std.sys.Stdio.write_out("${std.json.encode(sample)}\n")?
+    }
+}
+
+priv fn read(root: str, bucket: microlytics.remote.Bucket)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client }
+    fails { std.sys.IoError, microlytics.core.Error, microlytics.remote.Remote } {
+    let disabled = microlytics.remote.RemoteTableOptions { disk_cache_bytes: 0, memory_cache_bytes: 0 }
+    let disk = microlytics.remote.RemoteTableOptions { disk_cache_bytes: 16 * MIB, memory_cache_bytes: 0 }
+    scan(bucket, "$root/off", disabled, "disabled", SQL, "")?
+    scan(bucket, "$root/full", microlytics.remote.RemoteTableOptions {}, "empty", SQL, "memory_hot")?
+    // Each scan owns its reader. Reopen the same directory to retain only disk pages.
+    scan(bucket, "$root/disk-full", disk, "disk_empty", SQL, "")?
+    scan(bucket, "$root/disk-full", disk, "disk_hot", SQL, "")?
+    let prefixes: Vec<u64> = [8, 16, 24]
+    for shards in prefixes {
+        let percent = shards * 100 / 32
+        let path = "$root/prefix-$shards"
+        scan(bucket, path, disk, "prime_$percent", "$SQL WHERE shard < $shards", "")?
+        scan(bucket, path, disk, "mixed_$percent", SQL, "")?
+    }
+    let budgets: Vec<u64> = [0, MIB]
+    for ram in budgets {
+        let limited = microlytics.remote.RemoteTableOptions { disk_cache_bytes: MIB, memory_cache_bytes: ram }
+        let mode = if ram == 0 { "disk" } else { "both" }
+        scan(bucket, "$root/$mode", limited, "fill_$mode", SQL, "pressure_$mode")?
+    }
+}
+
+pub fn main() needs { std.sys.Host }
+    fails { std.sys.IoError, kv.Error, microlytics.core.Error, microlytics.remote.Remote } {
+    let args = std.os.args()
+    if args.len() != 1 || (args[0] != "publish" && args[0] != "read") {
+        fail std.sys.io(.Invalid, "object-cache publish|read")
+    }
+    if std.sys.Env.var("MICROLYTICS_RUSTFS_LAB") != .Some("1") { fail microlytics.remote.Remote.Config }
+    let bucket = microlytics.remote.bucket_config()?
+    let dir = std.r#test.TempDir.with_prefix("object-cache")?
+    defer std.r#test.TempDir.close(move dir)?
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if args[0] == "publish" {
+            let engine = microlytics.core.Engine.open("${dir.path()}/writer")?
+            defer microlytics.core.Engine.close(move engine)?
+            populate(mut engine)?
+            let head = microlytics.remote.publish_table(mut engine, bucket, "sales", .Create)?
+            std.sys.Stdio.write_out("${head.version}\n")?
+        } else { read(dir.path(), bucket)? }
+    }
+}

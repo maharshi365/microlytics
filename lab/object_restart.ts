@@ -4,11 +4,9 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-const project = `object-restart-${randomUUID()}`;
-const image = `${project}:compiler`;
 const root = dirname(import.meta.dir);
 
-function prepare(context: string) {
+function prepare(context: string, command: string) {
     // Send only compiler inputs. Keep Compose configuration outside the build context.
     mkdirSync(context);
     function copy(path: string) {
@@ -26,10 +24,10 @@ function prepare(context: string) {
     const end = source.indexOf("\nFROM ");
     assert(end > 0 && /^FROM .* AS compiler\r?$/m.test(source.slice(0, end)), "Missing lab compiler stage");
     writeFileSync(join(context, "Dockerfile"), source.slice(0, end) +
-        "\nRUN blood --frozen build microlytics.lab.object_restart.main -o /usr/local/bin/object-restart\n");
+        `\nRUN blood --frozen build microlytics.lab.${command.replace("-", "_")}.main -o /usr/local/bin/${command}\n`);
 }
 
-function configure(file: string) {
+function configure(file: string, image: string, command: string) {
     // bucket_config accepts only the fixed disposable RustFS settings from compose.yaml.
     const client = { AWS_ACCESS_KEY_ID: "lab-local", AWS_SECRET_ACCESS_KEY: "lab-disposable-only",
         AWS_REGION: "us-east-1", AWS_EC2_METADATA_DISABLED: "true", TZ: "UTC" };
@@ -38,7 +36,7 @@ function configure(file: string) {
         store: { ...limits, environment: { TZ: "UTC" } },
         init: { ...limits, environment: { TZ: "UTC", AWS_EC2_METADATA_DISABLED: "true" } },
         compute: {
-            ...limits, image, entrypoint: ["/usr/local/bin/object-restart"],
+            ...limits, image, entrypoint: [`/usr/local/bin/${command}`],
             environment: { ...client, MICROLYTICS_RUSTFS_LAB: "1", MICROLYTICS_BUCKET: "microlytics-lab" },
         },
     }, networks: { default: { internal: true } } }), { mode: 0o600 });
@@ -68,7 +66,10 @@ export function validate(mode: "publish" | "read", output: string) {
     return samples;
 }
 
-async function main() {
+export async function withRustFS(command: "object-restart" | "object-cache",
+    benchmark: (compute: (name: string, mode: "publish" | "read") => Promise<string>) => Promise<void>) {
+    const project = `${command}-${randomUUID()}`;
+    const image = `${project}:compiler`;
     const dir = mkdtempSync(join(tmpdir(), `${project}-`));
     const context = join(dir, "build");
     const override = join(dir, "override.json");
@@ -95,8 +96,8 @@ async function main() {
     let built = false;
     let pending = "";
     try {
-        prepare(context);
-        configure(override);
+        prepare(context, command);
+        configure(override, image, command);
         writeFileSync(join(dir, "empty.env"), "");
         await docker(["build", "--pull=false", "--target", "compiler", "-t", image, context]);
         built = true;
@@ -109,13 +110,7 @@ async function main() {
             return output;
         }
         await run("init", "init");
-        let published: string | undefined;
-        for (const [name, mode] of [["writer", "publish"], ["reader-1", "read"], ["reader-2", "read"]] as const) {
-            const samples = validate(mode, await run(name, "compute", mode));
-            if (mode === "publish") published = samples[0].version;
-            for (const sample of samples) assert.equal(sample.version, published, `${name}: unexpected table version`);
-            console.log(JSON.stringify({ name, samples }));
-        }
+        await benchmark((name, mode) => run(name, "compute", mode));
     } finally {
         const cleanup = async (args: string[]) => {
             try { await docker(args, true); }
@@ -133,4 +128,12 @@ async function main() {
     }
 }
 
-if (import.meta.main) await main();
+if (import.meta.main) await withRustFS("object-restart", async compute => {
+    let published: string | undefined;
+    for (const [name, mode] of [["writer", "publish"], ["reader-1", "read"], ["reader-2", "read"]] as const) {
+        const samples = validate(mode, await compute(name, mode));
+        if (mode === "publish") published = samples[0].version;
+        for (const sample of samples) assert.equal(sample.version, published, `${name}: unexpected table version`);
+        console.log(JSON.stringify({ name, samples }));
+    }
+});
