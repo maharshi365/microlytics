@@ -1,0 +1,65 @@
+{
+  "fixture": {
+    "clickBenchRevision": "cb4612030073ce5afb3f2ca6ec1cc58d45230260",
+    "source": "First 100000 rows of hits_0.parquet in file order, 105 columns, UTC",
+    "shardSha256": "fa134fe101e68324e0de851146fda69624f5cbb707d387141d1c2a88a219a16d",
+    "baseline": "engine-100k-692c4f4",
+    "baselineRevision": "692c4f4bc59d79023329b54b6bac1e6f722c6c72",
+    "verification": "Both JSON layouts reconstructed from the same rows matched the archived SHA-256 hashes and baseline input lengths."
+  },
+  "microlytics": {
+    "role": "Engine.sql baseline",
+    "file": "page-sizes-719c337.json",
+    "revision": "719c33725febbb0c4f6d6bd0413070c6f9f35446",
+    "labFilesFrom": "77afbfd985f3b172ab29a568d611202aa8ed1f88",
+    "commands": [
+      "bun lab/clickbench/page-sizes.ts > page-sizes-719c337.json",
+      "blood --frozen build microlytics.lab.analytics.main -o analytics",
+      "analytics --engine import db hits input.json"
+    ],
+    "input": "PYTHON selects Python 3.11 with PyArrow 21.0.0. Use the same temporary input.json for the separate import check before cleanup.",
+    "verifiedPages": 1050,
+    "encodedPageBytes": 13794132,
+    "directoryBytes": 13970135,
+    "pageShareOfDirectory": 0.98740148
+  },
+  "clickhouse": {
+    "harnessRevision": "c10090ed6398f3e9d5b30d9841d52f99f9be0f08",
+    "version": "25.8.33.6",
+    "baseline": {
+      "file": "clickhouse-sizes-100k.json",
+      "ddl": "Pinned clickhouse/create.sql with PRIMARY KEY (CounterID, EventDate, UserID, EventTime, WatchID)",
+      "compressedBytes": 10660446,
+      "directoryBytes": 10702925,
+      "compressedShareOfDirectory": 0.99603108
+    },
+    "supplemental": {
+      "file": "clickhouse-sizes-unsorted-100k.json",
+      "ddl": "Remove the PRIMARY KEY clause and preceding comma. Add ORDER BY tuple() immediately after ENGINE = MergeTree. Keep input order unchanged.",
+      "compressedBytes": 10660446,
+      "directoryBytes": 10702522,
+      "compressedShareOfDirectory": 0.99606859
+    },
+    "referenceSql": "capability.ts relation(schema, 100000).statements followed by SELECT * FROM hits INTO OUTFILE '/data/rows.jsonl' FORMAT JSONCompactStringsEachRow",
+    "commands": [
+      "clickhouse-local --max_threads=1 --input_format_parallel_parsing=0 --input_format_parquet_preserve_order=1 --queries-file /data/reference.sql",
+      "export ENGINE=clickhouse",
+      "bash /src/full/start",
+      "bash /src/full/load",
+      "bash /src/common/data-size"
+    ],
+    "client": "clickhouse-client --max_threads=2 --use_query_cache=0 --output_format_json_quote_64bit_integers=0 --query \"$sql\"",
+    "queries": [
+      "CHECK TABLE hits",
+      "SELECT version() AS version, (SELECT count() FROM hits) AS rows, engine, sorting_key, primary_key, total_bytes, total_rows FROM system.tables WHERE database='default' AND name='hits' FORMAT JSONEachRow",
+      "SELECT name, part_type, rows, bytes_on_disk, data_compressed_bytes, data_uncompressed_bytes, marks_bytes FROM system.parts WHERE database='default' AND table='hits' AND active ORDER BY name FORMAT JSONEachRow",
+      "SELECT name, column, type, column_data_compressed_bytes AS compressed, column_data_uncompressed_bytes AS uncompressed, column_marks_bytes AS marks FROM system.parts_columns WHERE database='default' AND table='hits' AND active ORDER BY name, column FORMAT JSONEachRow"
+    ]
+  },
+  "ratios": {
+    "basis": "Directory totals sum all regular files. Microlytics pages include framing and checksums. ClickHouse compressed streams exclude marks and metadata.",
+    "microlyticsPagesOverClickHouseCompressedBoth": 1.29395449,
+    "microlyticsDirectoryOverClickHouseBaseline": 1.30526328,
+    "microlyticsDirectoryOverClickHouseSupplemental": 1.30531243
+  }
+}
