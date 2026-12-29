@@ -1,4 +1,4 @@
-// bun lab/object_cache.ts. Cold refers to worker caches; RustFS and OS caches persist.
+// bun lab/object_cache.ts [--concurrent]. Cold refers to worker caches; RustFS and OS caches persist.
 import assert from "node:assert/strict";
 import { withRustFS } from "./object_restart";
 
@@ -115,11 +115,19 @@ export function validate(output: string, version: string) {
     return samples;
 }
 
-if (import.meta.main) await withRustFS("object-cache", async compute => {
-    const version = (await compute("writer", "publish")).trim();
-    assert.match(version, /^[a-f0-9]{64}$/);
-    for (let rep = 1; rep <= 3; rep++) {
-        const samples = validate(await compute(`reader-${rep}`, "read"), version);
-        console.log(JSON.stringify({ rep, decoded, samples }));
-    }
-});
+if (import.meta.main) {
+    const args = Bun.argv.slice(2);
+    assert(!args.length || (args.length === 1 && args[0] === "--concurrent"),
+        "usage: bun lab/object_cache.ts [--concurrent]");
+    const concurrent = args.length === 1;
+    await withRustFS("object-cache", async compute => {
+        const version = (await compute("writer", "publish")).trim();
+        assert.match(version, /^[a-f0-9]{64}$/);
+        // The shared launcher forwards one argument verbatim; this binary also accepts --concurrent.
+        const run = compute as (name: string, mode: "read" | "--concurrent") => Promise<string>;
+        for (let rep = 1; rep <= 3; rep++) {
+            const samples = validate(await run(`reader-${rep}`, concurrent ? "--concurrent" : "read"), version);
+            console.log(JSON.stringify({ rep, decoded, concurrent: concurrent || undefined, samples }));
+        }
+    });
+}

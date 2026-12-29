@@ -45,14 +45,20 @@ priv struct Sample {
     memory_after: u64
 }
 
+priv fn query(mut reader: microlytics.remote.RemoteTable, sql: str, concurrent: bool)
+    -> microlytics.remote.RemoteQuery needs { std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks }
+    fails { microlytics.core.Error, microlytics.remote.Remote } {
+    if concurrent { reader.sql_concurrent(sql)? } else { reader.sql(sql)? }
+}
+
 priv fn scan(bucket: microlytics.remote.Bucket, path: str, options: microlytics.remote.RemoteTableOptions,
-    phase: str, sql: str, repeat: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client }
+    phase: str, sql: str, repeat: str, concurrent: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks }
     fails { std.sys.IoError, microlytics.core.Error, microlytics.remote.Remote } {
     let start = std.perf.now_ns()
     let reader = microlytics.remote.open_table_with(bucket, "sales", path, options)?
     let open_ns = std.perf.now_ns() - start
-    let count = reader.sql("SELECT count(*) FROM sales")?
+    let count = query(mut reader, "SELECT count(*) FROM sales", concurrent)?
     if count.rows != [["1048576"]] || count.data_gets != 0 || count.data_bytes != 0 || count.cache_hits != 0 {
         fail std.sys.io(.Invalid, "expected metadata-only count of 1048576")
     }
@@ -60,7 +66,7 @@ priv fn scan(bucket: microlytics.remote.Bucket, path: str, options: microlytics.
     for pass in 0..passes {
         let before = reader.cache_stats()
         let begin = std.perf.now_ns()
-        let result = reader.sql(sql)?
+        let result = query(mut reader, sql, concurrent)?
         let elapsed_ns = std.perf.now_ns() - begin
         let after = reader.cache_stats()
         let memory_hits = after.memory_hits - before.memory_hits
@@ -83,36 +89,36 @@ priv fn scan(bucket: microlytics.remote.Bucket, path: str, options: microlytics.
     }
 }
 
-priv fn read(root: str, bucket: microlytics.remote.Bucket)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client }
+priv fn read(root: str, bucket: microlytics.remote.Bucket, concurrent: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks }
     fails { std.sys.IoError, microlytics.core.Error, microlytics.remote.Remote } {
     let disabled = microlytics.remote.RemoteTableOptions { disk_cache_bytes: 0, memory_cache_bytes: 0 }
     let disk = microlytics.remote.RemoteTableOptions { disk_cache_bytes: 16 * MIB, memory_cache_bytes: 0 }
-    scan(bucket, "$root/off", disabled, "disabled", SQL, "")?
-    scan(bucket, "$root/full", microlytics.remote.RemoteTableOptions {}, "empty", SQL, "memory_hot")?
+    scan(bucket, "$root/off", disabled, "disabled", SQL, "", concurrent)?
+    scan(bucket, "$root/full", microlytics.remote.RemoteTableOptions {}, "empty", SQL, "memory_hot", concurrent)?
     // Each scan owns its reader. Reopen the same directory to retain only disk pages.
-    scan(bucket, "$root/disk-full", disk, "disk_empty", SQL, "")?
-    scan(bucket, "$root/disk-full", disk, "disk_hot", SQL, "")?
+    scan(bucket, "$root/disk-full", disk, "disk_empty", SQL, "", concurrent)?
+    scan(bucket, "$root/disk-full", disk, "disk_hot", SQL, "", concurrent)?
     let prefixes: Vec<u64> = [8, 16, 24]
     for shards in prefixes {
         let percent = shards * 100 / 32
         let path = "$root/prefix-$shards"
-        scan(bucket, path, disk, "prime_$percent", "$SQL WHERE shard < $shards", "")?
-        scan(bucket, path, disk, "mixed_$percent", SQL, "")?
+        scan(bucket, path, disk, "prime_$percent", "$SQL WHERE shard < $shards", "", concurrent)?
+        scan(bucket, path, disk, "mixed_$percent", SQL, "", concurrent)?
     }
     let budgets: Vec<u64> = [0, MIB]
     for ram in budgets {
         let limited = microlytics.remote.RemoteTableOptions { disk_cache_bytes: MIB, memory_cache_bytes: ram }
         let mode = if ram == 0 { "disk" } else { "both" }
-        scan(bucket, "$root/$mode", limited, "fill_$mode", SQL, "pressure_$mode")?
+        scan(bucket, "$root/$mode", limited, "fill_$mode", SQL, "pressure_$mode", concurrent)?
     }
 }
 
 pub fn main() needs { std.sys.Host }
     fails { std.sys.IoError, kv.Error, microlytics.core.Error, microlytics.remote.Remote } {
     let args = std.os.args()
-    if args.len() != 1 || (args[0] != "publish" && args[0] != "read") {
-        fail std.sys.io(.Invalid, "object-cache publish|read")
+    if args.len() != 1 || (args[0] != "publish" && args[0] != "read" && args[0] != "--concurrent") {
+        fail std.sys.io(.Invalid, "object-cache publish|read|--concurrent")
     }
     if std.sys.Env.var("MICROLYTICS_RUSTFS_LAB") != .Some("1") { fail microlytics.remote.Remote.Config }
     let bucket = microlytics.remote.bucket_config()?
@@ -125,6 +131,8 @@ pub fn main() needs { std.sys.Host }
             populate(mut engine)?
             let head = microlytics.remote.publish_table(mut engine, bucket, "sales", .Create)?
             std.sys.Stdio.write_out("${head.version}\n")?
-        } else { read(dir.path(), bucket)? }
+        } else {
+            provide { std.tasks.PoolTasks } { read(dir.path(), bucket, args[0] == "--concurrent")? }
+        }
     }
 }
