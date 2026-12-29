@@ -48,7 +48,6 @@ priv fn measure(path: str, batches: u64, expected: Vec<Vec<str>>, trial: u64, bu
     defer microlytics.core.Engine.close(move db)?
     let first: Vec<Vec<str>> = []
     let capacity = budget / PAGE_BYTES
-    let resident: u64 = 0
     for scan in 0..3 {
         let begin = std.perf.now_ns()
         let result = db.sql(sql)?
@@ -60,18 +59,14 @@ priv fn measure(path: str, batches: u64, expected: Vec<Vec<str>>, trial: u64, bu
         let pages = stats.pages_read
         if pages != WIDTH * batches || stats.batches_visited != batches || stats.batches_skipped != 0 ||
             ((scan == 0 || budget == 0) && hits != 0) ||
-            hits > capacity ||
+            pages == 0 || hits > pages || hits > capacity ||
             (scan > 0 && capacity >= pages && hits != pages) ||
             (hits == pages) != (stats.bytes_read == 0) { fail microlytics.core.Error.Invalid }
-        // QueryStats includes hits in pages_read. Every nonzero budget fits a pinned
-        // batch, so each equal-sized miss after the cache fills replaces one page.
+        // pages_read includes hits. A miss can bypass admission under pressure.
         let misses = pages - hits
-        let admissions = if budget == 0 { 0 } else { misses }
-        let next = std.num.min(capacity, resident + admissions)
-        let evictions = resident + admissions - next
-        resident = next
+        let hit_fraction = hits.to_f64() / pages.to_f64()
         let opening = if scan == 0 { open_ns } else { 0 }
-        std.sys.Stdio.write_out("$trial $budget $scan $opening $elapsed $pages $hits $misses ${stats.bytes_read} $evictions\n")?
+        std.sys.Stdio.write_out("$trial $budget $scan $opening $elapsed $pages $hits $misses ${stats.bytes_read} $hit_fraction\n")?
     }
 }
 
@@ -85,7 +80,7 @@ pub fn main() needs { std.sys.Host } fails { kv.Error, microlytics.core.Error, s
     let useful = WIDTH * batches * PAGE_BYTES
     let budgets = [defaults.page_cache_bytes, 0, useful]
     std.sys.Stdio.write_out("rows=${ROWS * batches} useful_bytes=$useful expected=${std.text.join(expected[0], ",")}\n")?
-    std.sys.Stdio.write_out("trial budget scan open_ns sql_ns pages hits misses kv_bytes inferred_evictions\n")?
+    std.sys.Stdio.write_out("trial budget scan open_ns sql_ns pages hits misses kv_bytes hit_fraction\n")?
     // Rotate the first case. Scan zero starts with an empty Engine cache; OS caches stay live.
     for trial in 0..6 {
         for offset in 0..budgets.len() {
