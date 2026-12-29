@@ -14,6 +14,7 @@ priv const CODEC_FOR: u8 = 2
 priv const CODEC_DELTA_FOR: u8 = 3
 priv const CODEC_PATCHED_FOR: u8 = 32
 priv const CODEC_PATCHED_DELTA_FOR: u8 = 33
+priv const CODEC_NUMERIC_RUNS: u8 = 34
 priv const CODEC_BOOL_BITPACK: u8 = 4
 priv const CODEC_DICT_RAW: u8 = 5
 priv const CODEC_DICT_ZSTD: u8 = 6
@@ -169,6 +170,29 @@ priv fn all_binary_equal(values: [Vec<u8>]) -> bool {
     true
 }
 
+priv fn page_try_numeric_runs(mut out: std.bytes.Bytes, values: [u64], budget: u64) -> bool fails { Error } {
+    if values.len() > MAX_MATERIALIZED_BYTES / 24 { return false }
+    let .Some((lengths, heads)) = microlytics.storage.numeric_runs(values, budget) else { return false }
+    let blocks = std.bytes.Bytes.new()
+    let _ = page_write_blocks(mut blocks, heads, true)?
+    if 4 + lengths.len() + blocks.len() >= budget { return false }
+    out.push_byte(CODEC_NUMERIC_RUNS)
+    out.push_u32_le(lengths.len().to_u32())
+    out.push_bytes(lengths)
+    out.push_bytes(blocks.view_of())
+    true
+}
+
+priv fn page_read_numeric_runs(data: [u8], rows: u64) -> Vec<u64> fails { Error } {
+    if rows == 0 || rows > MAX_MATERIALIZED_BYTES / 24 || data.len() < 4 { fail .Corrupt }
+    let count = std.bytes.load_u32_le(data, 0).to_u64()
+    if count < (rows + 255) / 256 || count > rows || count > data.len() - 4 { fail .Corrupt }
+    let heads = page_read_blocks(data[4 + count..data.len()], count, true)?
+    let .Ok(values) = try microlytics.storage.expand_numeric_runs(data[4..4 + count], heads, rows)
+        else { fail .Corrupt }
+    values
+}
+
 priv fn page_encode_u64_series(mut out: std.bytes.Bytes, values: [u64]) fails { Error } {
     if values.is_empty() {
         out.push_byte(CODEC_EMPTY)
@@ -183,6 +207,7 @@ priv fn page_encode_u64_series(mut out: std.bytes.Bytes, values: [u64]) fails { 
     let patched = page_write_blocks(mut for_buf, values, true)?
     let delta_buf = std.bytes.Bytes.new()
     let delta_patched = page_write_delta_numbers(mut delta_buf, values)?
+    if page_try_numeric_runs(mut out, values, std.num.min(for_buf.len(), delta_buf.len()))? { return }
     if delta_buf.len() < for_buf.len() {
         out.push_byte(if delta_patched { CODEC_PATCHED_DELTA_FOR } else { CODEC_DELTA_FOR })
         out.push_bytes(delta_buf.view_of())
@@ -198,6 +223,7 @@ priv fn page_decode_u64_series(codec: u8, payload: [u8], rows: u64) -> Vec<u64> 
             if !within_constant_limit(rows, 8) || payload.len() != 8 { fail .Corrupt }
             Vec.filled<u64>(rows, std.bytes.load_u64_le(payload, 0))
         }
+        CODEC_NUMERIC_RUNS => page_read_numeric_runs(payload, rows)?
         CODEC_FOR | CODEC_PATCHED_FOR => {
             if rows == 0 { fail .Corrupt }
             page_read_blocks(payload, rows, codec == CODEC_PATCHED_FOR)?
@@ -233,6 +259,7 @@ priv fn page_encode_i64_series(mut out: std.bytes.Bytes, values: [i64]) fails { 
         prev = cur
     }
     let delta_patched = page_write_blocks(mut delta_buf, deltas, true)?
+    if page_try_numeric_runs(mut out, words, std.num.min(for_buf.len(), delta_buf.len()))? { return }
 
     if delta_buf.len() < for_buf.len() {
         out.push_byte(if delta_patched { CODEC_PATCHED_DELTA_FOR } else { CODEC_DELTA_FOR })
@@ -249,9 +276,9 @@ priv fn page_decode_i64_series(codec: u8, payload: [u8], rows: u64) -> Vec<i64> 
             if !within_constant_limit(rows, 8) || payload.len() != 8 { fail .Corrupt }
             Vec.filled<i64>(rows, zigzag_decode(std.bytes.load_u64_le(payload, 0)))
         }
-        CODEC_FOR | CODEC_PATCHED_FOR => {
+        CODEC_FOR | CODEC_PATCHED_FOR | CODEC_NUMERIC_RUNS => {
             if rows == 0 { fail .Corrupt }
-            let words = page_read_blocks(payload, rows, codec == CODEC_PATCHED_FOR)?
+            let words = page_decode_u64_series(codec, payload, rows)?
             let values = Vec.with_capacity<i64>(words.len())
             for word in words { values.push(zigzag_decode(word)) }
             values

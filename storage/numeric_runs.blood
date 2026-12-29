@@ -1,0 +1,44 @@
+namespace microlytics.storage
+
+// Store length minus one so that one byte covers 1..256 rows.
+pub fn numeric_runs(values: [u64], budget: u64) -> Option<(Vec<u8>, Vec<u64>)> {
+    if values.len() < 2 || budget <= 16 { return .None }
+    let count: u64 = 1
+    let start: u64 = 0
+    for i in 1..values.len() {
+        if values[i] != values[start] || i - start == 256 {
+            count += 1
+            start = i
+        }
+    }
+    // Skip dense inputs and cases where the lengths and block headers alone lose.
+    if count > values.len() * 3 / 4 || 4 + count + 11 * ((count + 499) / 500) >= budget {
+        return .None
+    }
+    let lengths = Vec.with_capacity<u8>(count)
+    let heads = Vec.with_capacity<u64>(count)
+    start = 0
+    for i in 1..=values.len() {
+        if i == values.len() || values[i] != values[start] || i - start == 256 {
+            heads.push(values[start])
+            lengths.push((i - start - 1).to_u8())
+            start = i
+        }
+    }
+    .Some((move lengths, move heads))
+}
+
+pub fn expand_numeric_runs(lengths: [u8], heads: [u64], rows: u64) -> Vec<u64> fails { Error } {
+    if lengths.len() != heads.len() || rows == 0 || rows > 256 * 1024 * 1024 / 8 { fail .Corrupt }
+    let total: u64 = 0
+    for length in lengths {
+        total += length.to_u64() + 1
+        if total > rows { fail .Corrupt }
+    }
+    if total != rows { fail .Corrupt }
+    let values = Vec.with_capacity<u64>(rows)
+    for i in 0..heads.len() {
+        for j in 0..=lengths[i].to_u64() { values.push(heads[i]) }
+    }
+    values
+}

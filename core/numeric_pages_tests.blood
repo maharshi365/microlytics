@@ -43,7 +43,7 @@ test "numeric pages patch delta jumps and preserve date conversions" {
 
 test "numeric pages reject damaged patches with a valid checksum" {
     let words = Vec.filled<u64>(500, 7)
-    words[3] = 256
+    words[3] = std.u64.MAX
     words[499] = 300
     let page = Column.Unsigned(move words).encode_page()?
     let payload = page.slice(10, page.len() - 4)
