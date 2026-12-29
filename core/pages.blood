@@ -12,6 +12,8 @@ priv const CODEC_EMPTY: u8 = 0
 priv const CODEC_CONSTANT: u8 = 1
 priv const CODEC_FOR: u8 = 2
 priv const CODEC_DELTA_FOR: u8 = 3
+priv const CODEC_PATCHED_FOR: u8 = 32
+priv const CODEC_PATCHED_DELTA_FOR: u8 = 33
 priv const CODEC_BOOL_BITPACK: u8 = 4
 priv const CODEC_DICT_RAW: u8 = 5
 priv const CODEC_DICT_ZSTD: u8 = 6
@@ -37,6 +39,12 @@ priv fn within_constant_limit(rows: u64, elem_bytes: u64) -> bool {
 }
 
 priv fn page_write_numbers(mut out: std.bytes.Bytes, values: [u64]) fails { Error } {
+    let _ = page_write_blocks(mut out, values, false)?
+}
+
+priv fn page_write_blocks(mut out: std.bytes.Bytes, values: [u64], adaptive: bool) -> bool fails { Error } {
+    let allow_patches = adaptive && values.len() < MAX_MATERIALIZED_BYTES / 24
+    let patched = false
     let pos: u64 = 0
     while pos < values.len() {
         let end = pos + std.num.min(PAGE_BLOCK_ROWS, values.len() - pos)
@@ -46,15 +54,25 @@ priv fn page_write_numbers(mut out: std.bytes.Bytes, values: [u64]) fails { Erro
             if value < low { low = value }
             if value > high { high = value }
         }
-        let block = microlytics.storage.encode_numbers(values[pos..end], low, high)
+        let (block, changed) = if allow_patches {
+            microlytics.storage.encode_adaptive_numbers(values[pos..end], low, high)
+        } else { (microlytics.storage.encode_numbers(values[pos..end], low, high), false) }
+        if changed { patched = true }
         if block.is_empty() || block.len() > std.u16.MAX.to_u64() { fail .Limit }
         out.push_u16_le(block.len().to_u16())
         out.push_bytes(block)
         pos = end
     }
+    patched
 }
 
 priv fn page_read_numbers(data: [u8], rows: u64) -> Vec<u64> fails { Error } {
+    page_read_blocks(data, rows, false)?
+}
+
+priv fn page_read_blocks(data: [u8], rows: u64, adaptive: bool) -> Vec<u64> fails { Error } {
+    // Date and datetime pages materialize 24-byte strings. Reserve one row for a delta seed.
+    if adaptive && rows >= MAX_MATERIALIZED_BYTES / 24 { fail .Corrupt }
     // Every encoded block is at least 2 (length) + 9 (storage header) bytes and holds at most
     // PAGE_BLOCK_ROWS values, so rows exceeding that upper bound cannot decode cleanly.
     if rows > (data.len() / 11) * PAGE_BLOCK_ROWS { fail .Corrupt }
@@ -66,8 +84,10 @@ priv fn page_read_numbers(data: [u8], rows: u64) -> Vec<u64> fails { Error } {
         pos += 2
         if size > data.len() - pos { fail .Corrupt }
         let count = std.num.min(PAGE_BLOCK_ROWS, rows - values.len())
-        let .Ok(block) = try microlytics.storage.decode_numbers(data[pos..pos + size], count)
-            else { fail .Corrupt }
+        let result = if adaptive {
+            try microlytics.storage.decode_adaptive_numbers(data[pos..pos + size], count)
+        } else { try microlytics.storage.decode_numbers(data[pos..pos + size], count) }
+        let .Ok(block) = result else { fail .Corrupt }
         values.append_copy(block)
         pos += size
     }
@@ -75,10 +95,10 @@ priv fn page_read_numbers(data: [u8], rows: u64) -> Vec<u64> fails { Error } {
     values
 }
 
-priv fn page_write_delta_numbers(mut out: std.bytes.Bytes, values: [u64]) fails { Error } {
-    if values.is_empty() { return }
+priv fn page_write_delta_numbers(mut out: std.bytes.Bytes, values: [u64]) -> bool fails { Error } {
+    if values.is_empty() { return false }
     out.push_u64_le(values[0])
-    if values.len() == 1 { return }
+    if values.len() == 1 { return false }
     let deltas = Vec.with_capacity<u64>(values.len() - 1)
     let prev = values[0]
     for i in 1..values.len() {
@@ -87,13 +107,13 @@ priv fn page_write_delta_numbers(mut out: std.bytes.Bytes, values: [u64]) fails 
         deltas.push(zigzag_encode(diff))
         prev = cur
     }
-    page_write_numbers(mut out, deltas)?
+    page_write_blocks(mut out, deltas, true)?
 }
 
-priv fn page_read_delta_numbers(data: [u8], rows: u64) -> Vec<u64> fails { Error } {
+priv fn page_read_delta_numbers(data: [u8], rows: u64, adaptive: bool) -> Vec<u64> fails { Error } {
     if rows == 0 || data.len() < 8 { fail .Corrupt }
     let first = std.bytes.load_u64_le(data, 0)
-    let deltas = page_read_numbers(data[8..data.len()], rows - 1)?
+    let deltas = page_read_blocks(data[8..data.len()], rows - 1, adaptive)?
     let values = Vec.with_capacity<u64>(rows)
     values.push(first)
     let acc = first
@@ -160,14 +180,14 @@ priv fn page_encode_u64_series(mut out: std.bytes.Bytes, values: [u64]) fails { 
         return
     }
     let for_buf = std.bytes.Bytes.new()
-    page_write_numbers(mut for_buf, values)?
+    let patched = page_write_blocks(mut for_buf, values, true)?
     let delta_buf = std.bytes.Bytes.new()
-    page_write_delta_numbers(mut delta_buf, values)?
+    let delta_patched = page_write_delta_numbers(mut delta_buf, values)?
     if delta_buf.len() < for_buf.len() {
-        out.push_byte(CODEC_DELTA_FOR)
+        out.push_byte(if delta_patched { CODEC_PATCHED_DELTA_FOR } else { CODEC_DELTA_FOR })
         out.push_bytes(delta_buf.view_of())
     } else {
-        out.push_byte(CODEC_FOR)
+        out.push_byte(if patched { CODEC_PATCHED_FOR } else { CODEC_FOR })
         out.push_bytes(for_buf.view_of())
     }
 }
@@ -178,11 +198,11 @@ priv fn page_decode_u64_series(codec: u8, payload: [u8], rows: u64) -> Vec<u64> 
             if !within_constant_limit(rows, 8) || payload.len() != 8 { fail .Corrupt }
             Vec.filled<u64>(rows, std.bytes.load_u64_le(payload, 0))
         }
-        CODEC_FOR => {
+        CODEC_FOR | CODEC_PATCHED_FOR => {
             if rows == 0 { fail .Corrupt }
-            page_read_numbers(payload, rows)?
+            page_read_blocks(payload, rows, codec == CODEC_PATCHED_FOR)?
         }
-        CODEC_DELTA_FOR => page_read_delta_numbers(payload, rows)?
+        CODEC_DELTA_FOR | CODEC_PATCHED_DELTA_FOR => page_read_delta_numbers(payload, rows, codec == CODEC_PATCHED_DELTA_FOR)?
         _ => fail .Corrupt
     }
 }
@@ -200,7 +220,7 @@ priv fn page_encode_i64_series(mut out: std.bytes.Bytes, values: [i64]) fails { 
     let words = Vec.with_capacity<u64>(values.len())
     for value in values { words.push(zigzag_encode(value)) }
     let for_buf = std.bytes.Bytes.new()
-    page_write_numbers(mut for_buf, words)?
+    let patched = page_write_blocks(mut for_buf, words, true)?
 
     let delta_buf = std.bytes.Bytes.new()
     let prev = values[0].cast_unsigned()
@@ -212,13 +232,13 @@ priv fn page_encode_i64_series(mut out: std.bytes.Bytes, values: [i64]) fails { 
         deltas.push(zigzag_encode(diff))
         prev = cur
     }
-    page_write_numbers(mut delta_buf, deltas)?
+    let delta_patched = page_write_blocks(mut delta_buf, deltas, true)?
 
     if delta_buf.len() < for_buf.len() {
-        out.push_byte(CODEC_DELTA_FOR)
+        out.push_byte(if delta_patched { CODEC_PATCHED_DELTA_FOR } else { CODEC_DELTA_FOR })
         out.push_bytes(delta_buf.view_of())
     } else {
-        out.push_byte(CODEC_FOR)
+        out.push_byte(if patched { CODEC_PATCHED_FOR } else { CODEC_FOR })
         out.push_bytes(for_buf.view_of())
     }
 }
@@ -229,15 +249,15 @@ priv fn page_decode_i64_series(codec: u8, payload: [u8], rows: u64) -> Vec<i64> 
             if !within_constant_limit(rows, 8) || payload.len() != 8 { fail .Corrupt }
             Vec.filled<i64>(rows, zigzag_decode(std.bytes.load_u64_le(payload, 0)))
         }
-        CODEC_FOR => {
+        CODEC_FOR | CODEC_PATCHED_FOR => {
             if rows == 0 { fail .Corrupt }
-            let words = page_read_numbers(payload, rows)?
+            let words = page_read_blocks(payload, rows, codec == CODEC_PATCHED_FOR)?
             let values = Vec.with_capacity<i64>(words.len())
             for word in words { values.push(zigzag_decode(word)) }
             values
         }
-        CODEC_DELTA_FOR => {
-            let raw = page_read_delta_numbers(payload, rows)?
+        CODEC_DELTA_FOR | CODEC_PATCHED_DELTA_FOR => {
+            let raw = page_read_delta_numbers(payload, rows, codec == CODEC_PATCHED_DELTA_FOR)?
             let values = Vec.with_capacity<i64>(raw.len())
             for word in raw { values.push(word.cast_signed()) }
             values

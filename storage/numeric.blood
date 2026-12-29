@@ -1,0 +1,77 @@
+namespace microlytics.storage
+
+// A patched block uses width | 128, a base, packed offsets and a sorted
+// tail of (u16 row, u64 value) pairs. The block length bounds the tail.
+priv const PATCH_FLAG: u8 = 128
+priv const PATCH_BYTES: u64 = 10
+
+pub fn encode_adaptive_numbers(values: [u64], low: u64, high: u64) -> (Vec<u8>, bool) {
+    let rows = values.len()
+    if rows < 2 || rows > 500 || high <= low { return (encode_numbers(values, low, high), false) }
+    let full = 64 - (high - low).leading_zeros()
+    let best = 1 + rows * 8
+    if full <= 56 { best = std.num.min(best, 9 + (rows * full + 7) / 8) }
+    if best <= 9 + PATCH_BYTES { return (encode_numbers(values, low, high), false) }
+
+    let counts: [u64; 65] = [0; 65]
+    for value in values {
+        if value < low || value > high { return (encode_numbers(values, low, high), false) }
+        counts[64 - (value - low).leading_zeros()] += 1
+    }
+    let width = full
+    let remaining = rows
+    for bits in 0..std.num.min(full, 57) {
+        remaining -= counts[bits]
+        let size = 9 + (rows * bits + 7) / 8 + PATCH_BYTES * remaining
+        if remaining > 0 && size < best {
+            width = bits
+            best = size
+        }
+    }
+    if width == full || counts[0] == 0 { return (encode_numbers(values, low, high), false) }
+
+    let out = std.bytes.Bytes.with_capacity(best)
+    out.push_byte(PATCH_FLAG | width.to_u8())
+    out.push_u64_le(low)
+    let limit: u64 = 1 << width
+    if width != 0 {
+        let packed: [u64; 500] = [0; 500]
+        for i in 0..rows {
+            let offset = values[i] - low
+            if offset < limit { packed[i] = offset }
+        }
+        append_bits(mut out, packed[0..rows], 0, width)
+    }
+    for i in 0..rows {
+        if values[i] - low >= limit {
+            out.push_u16_le(i.to_u16())
+            out.push_u64_le(values[i])
+        }
+    }
+    (std.bytes.Bytes.into_vec(move out), true)
+}
+
+pub fn decode_adaptive_numbers(data: [u8], rows: u64) -> Vec<u64> fails { Error } {
+    if rows == 0 || rows > 500 || data.len() < 9 { fail .Corrupt }
+    if data[0] < PATCH_FLAG { return decode_numbers(data, rows)? }
+    let width = (data[0] - PATCH_FLAG).to_u64()
+    if width > 56 { fail .Corrupt }
+    let start = 9 + (rows * width + 7) / 8
+    if start >= data.len() || (data.len() - start) % PATCH_BYTES != 0 { fail .Corrupt }
+    let base = std.bytes.load_u64_le(data, 1)
+    let values = if width == 0 { Vec.filled<u64>(rows, base) }
+        else { unpack_bits(data[9..start], rows, base, width)? }
+    let pos = start
+    let next: u64 = 0
+    while pos < data.len() {
+        let row = std.bytes.load_u16_le(data, pos).to_u64()
+        let value = std.bytes.load_u64_le(data, pos + 2)
+        if row < next || row >= rows || values[row] != base { fail .Corrupt }
+        if value < base || value - base < (1 << width) { fail .Corrupt }
+        values[row] = value
+        next = row + 1
+        pos += PATCH_BYTES
+    }
+    if !values.contains(base) { fail .Corrupt }
+    values
+}

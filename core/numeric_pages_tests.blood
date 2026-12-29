@@ -1,0 +1,74 @@
+namespace microlytics.core
+
+test "numeric pages patch sparse extremes and retain dense blocks" {
+    let words = Vec.filled<u64>(1001, 7)
+    words[31] = std.u64.MAX
+    for i in 500..1000 { words[i] = i % 4 }
+    let column = Column.Unsigned(move words)
+    let page = column.encode_page()?
+    assert page[10] == 32
+    assert page.len() == 15 + 21 + 136 + 11
+    assert Column.decode_page(page)? == column
+
+    let signed = Vec.filled<i64>(500, -2)
+    signed[0] = std.i64.MIN
+    signed[499] = std.i64.MAX
+    for i in 1..499 { signed[i] = i.to_i64() % 4 - 2 }
+    let mixed = Column.Signed(move signed)
+    let encoded = mixed.encode_page()?
+    assert encoded.len() == 15 + 11 + 125 + 20
+    assert Column.decode_page(encoded)? == mixed
+}
+
+test "numeric pages patch delta jumps and preserve date conversions" {
+    let values = Vec.with_capacity<u64>(501)
+    for i in 0..501 {
+        values.push(if i < 250 { i } else { std.u64.MAX - 500 + i })
+    }
+    let column = Column.Timestamp(move values)
+    let page = column.encode_page()?
+    assert page[10] == 33 && page.len() == 15 + 8 + 21
+    assert Column.decode_page(page)? == column
+
+    let days = Vec.filled<str>(500, "0001-01-01")
+    days[250] = "9999-12-31"
+    let times = Vec.filled<str>(500, "0001-01-01 00:00:00")
+    times[250] = "9999-12-31 23:59:59"
+    for date in [Column.Date(move days), Column.DateTime(move times)] {
+        let data = date.encode_page()?
+        assert data[10] == 32
+        assert Column.decode_page(data)? == date
+    }
+}
+
+test "numeric pages reject damaged patches with a valid checksum" {
+    let words = Vec.filled<u64>(500, 7)
+    words[3] = 256
+    words[499] = 300
+    let page = Column.Unsigned(move words).encode_page()?
+    let payload = page.slice(10, page.len() - 4)
+    assert payload[0] == CODEC_PATCHED_FOR && payload[3] == 128
+    assert page_test_invalid(1, 1, std.u64.MAX, payload)
+    // A plain FOR page cannot contain patched blocks.
+    payload[0] = CODEC_FOR
+    assert page_test_invalid(1, 1, 500, payload)
+    payload[0] = CODEC_PATCHED_FOR
+    payload[3] = 185
+    assert page_test_invalid(1, 1, 500, payload)
+    payload[3] = 128
+    // Exception positions must increase and stay within the block.
+    let last = payload.len() - 10
+    payload[last] = 244
+    assert page_test_invalid(1, 1, 500, payload)
+    payload[last] = 3
+    payload[last + 1] = 0
+    assert page_test_invalid(1, 1, 500, payload)
+    payload[last] = 4
+    payload[last + 2] = 7
+    payload[last + 3] = 0
+    assert page_test_invalid(1, 1, 500, payload)
+    // Truncate the tail and adjust the block size to match.
+    payload[last + 3] = 1
+    payload[1] -= 1
+    assert page_test_invalid(1, 1, 500, payload[0..payload.len() - 1])
+}
