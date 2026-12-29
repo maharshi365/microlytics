@@ -1,0 +1,27 @@
+{
+  "format_version": 1,
+  "environment": "Local Docker, rustfs/rustfs:1.0.0, two CPUs per service. Cold refers to worker caches. RustFS and OS caches persist.",
+  "repetitions": 3,
+  "workload": "SUM(units) over 32 shards of 32768 rows. For zero-based global row i, units = (i*i*48271 + 12345) % 2147483647.",
+  "sum_by_prefix_shards": { "8": 281644645409197, "16": 563059760182110, "24": 843601350883256, "32": 1125221731806375 },
+  "scenarios": "Cache off; 16 MiB disk with 0/25/50/75/100% of shards primed; repeated scans with a 1 MiB disk budget. Both engines refill on misses. Encodings and timing boundaries differ.",
+  "clickhouse.jsonl": {
+    "version": "25.8.33.6",
+    "command": "bun lab/clickhouse_cache.ts",
+    "source_commit": "c00c680",
+    "source_tree": "e02669432616bf2379e58cc778e11894a44395ce",
+    "sha256": "ddfdce6722f37d21bdcda62ee6d47751894431441023c93f8d1f3546ea2c4493",
+    "samples": 27,
+    "layout": "One scan per line. Uncompressed Native Int64, one object per shard, 8389120 bytes. Filesystem LRU. Pressure includes fill and two repeats.",
+    "timing": "query_duration_ms includes S3 discovery (two LIST requests even at 100% hits). client_wall_ms includes localhost transport and result handling. Both have millisecond resolution. Cache-off reads bypass cache byte counters; use ReadBufferFromS3Bytes."
+  },
+  "microlytics.jsonl": {
+    "command": "bun lab/object_cache.ts",
+    "source": "c00c680 plus the three lab changes in 6fd87e4",
+    "source_tree": "a4793ad2a4124c4c627b0142793b07a9da722fc4",
+    "sha256": "d996c72d316995612c208a3d8f6b12f43393f8d56e813268f6489ca6a616aa25",
+    "samples": 63,
+    "layout": "One repetition per line with 21 nested samples, including three prefix primes and decoded memory trials. Encoded units pages total 4106429 bytes, decoded 8388608. Pressure includes fill and three repeats for disk alone and disk plus 1 MiB memory.",
+    "timing": "elapsed_ns measures in-process SQL. Manifest open is timed separately in open_ns (zero on reuse). data_gets and data_bytes cover page reads only."
+  }
+}
