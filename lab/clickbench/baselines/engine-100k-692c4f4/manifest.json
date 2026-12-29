@@ -1,0 +1,70 @@
+{
+  "revision": "692c4f4bc59d79023329b54b6bac1e6f722c6c72",
+  "dirty": false,
+  "microlyticsPath": "Engine.sql",
+  "clickbench": "cb4612030073ce5afb3f2ca6ec1cc58d45230260",
+  "started": "2026-12-29T00:03:21.431Z",
+  "finished": "2026-12-29T00:06:19.033Z",
+  "verified": true,
+  "versions": {
+    "bun": "1.5.0",
+    "docker": "20.10.17"
+  },
+  "cpu": "12th Gen Intel(R) Core(TM) i7-12700KF",
+  "cpuQuota": 2,
+  "memoryGiB": 3,
+  "memoryMode": "sampled RSS watchdog only",
+  "dataset": "hits_0.parquet, first rows in file order",
+  "rows": 100000,
+  "columns": 105,
+  "queries": 43,
+  "tries": 3,
+  "startupTries": 3,
+  "concurrent": false,
+  "timezone": "UTC",
+  "clickhouse": {
+    "max_threads": 2,
+    "use_query_cache": 0,
+    "format": "JSONCompactStringsEachRow",
+    "engine": "MergeTree"
+  },
+  "caveats": [
+    "Engine.sql on every request; typed 10,000-row imports. Try 1 after restart, tries 2 and 3 warm.",
+    "Scaled local run, no ranking. Sequential isolated containers, ClickHouse first.",
+    "Restart before each query; OS cache retained. No cache drops or global sync.",
+    "Startup is the driver median of three readiness measurements after import.",
+    "HTTP seconds include fetch through response.text(), excluding parsing, result capture and verification.",
+    "ClickHouse Q4 uses AVG(toInt128(UserID)) to prevent Int64 overflow.",
+    "Load includes schema and import from different JSON layouts. Microlytics imports offline before server start.",
+    "Storage sums regular file lengths in the table or database directory, including WAL and inactive parts.",
+    "250 ms RSS samples can miss peaks and count shared pages twice. Total includes client processes."
+  ],
+  "engines": {
+    "clickhouse": {
+      "image": "sha256:c13a80b8e69c05783d664cf2ecf44d90ee185b6f3b1c6f4a81b2b9f984d908c8",
+      "exitCode": 0,
+      "verified": true,
+      "inputBytes": 117065888,
+      "bun": "1.5.0",
+      "clickhouseVersion": "25.8.33.6",
+      "loadSeconds": 2.153,
+      "startupSeconds": 0.359,
+      "storageBytes": 10702925,
+      "peakRssKiB": 1081060,
+      "peakServerRssKiB": 889508
+    },
+    "microlytics": {
+      "image": "sha256:5b1af22e82930344bb3caada5dd4bb04966b1eb6d6fe8c987648258f39e336c5",
+      "exitCode": 0,
+      "verified": true,
+      "inputBytes": 105539831,
+      "bun": "1.5.0",
+      "analyticsSha256": "2cd1a43e7e9e5ebc8e7bcc2357ccf633f5da49e9af50453c5a1d0e315d521e00",
+      "loadSeconds": 0.831,
+      "startupSeconds": 0.036,
+      "storageBytes": 13970135,
+      "peakRssKiB": 352344,
+      "peakServerRssKiB": 52680
+    }
+  }
+}
