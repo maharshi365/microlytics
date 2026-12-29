@@ -1,0 +1,179 @@
+namespace microlytics.lab.parallel_scan
+
+priv const SQL: str = "SELECT COUNT(*), SUM(units) FROM sales"
+
+priv fn publish(bucket: microlytics.remote.Bucket, root: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client }
+    fails { std.sys.IoError, kv.Error, microlytics.core.Error, microlytics.remote.Remote } {
+    let engine = microlytics.core.Engine.open("$root/writer")?
+    defer microlytics.core.Engine.close(move engine)?
+    populate(mut engine, 32, 32768)?
+    let head = microlytics.remote.publish_table(mut engine, bucket, "sales", .Create)?
+    std.sys.Stdio.write_out("${std.json.encode(head.manifest)}\n")?
+}
+
+priv fn populate(mut engine: microlytics.core.Engine, batches: u64, rows: u64)
+    needs { std.sys.Fs } fails { kv.Error, microlytics.core.Error } {
+    engine.create("sales", microlytics.core.TableSpec.new().column("shard", .Int64).column("units", .Int64))?
+    for shard in 0..batches {
+        let units = Vec.with_capacity<i64>(rows)
+        for row in 0..rows {
+            let i = shard * rows + row
+            units.push(((i * i * 48271 + 12345) % 2147483647).to_i64())
+        }
+        engine.append("sales", microlytics.core.RecordBatch { columns: [
+            .Signed(Vec.filled<i64>(rows, shard.to_i64())), .Signed(move units)
+        ] })?
+    }
+}
+
+// The host waits for a reply before sending another newline-delimited command.
+priv fn receive() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 65536 {
+        if std.sys.Stdio.read_in(mut bytes)? == 0 { break }
+        if bytes.view_of()[bytes.len() - 1] == 10 {
+            let .Ok(line) = try bytes.to_str() else { break }
+            return line.trim()
+        }
+    }
+    fail std.sys.io(.Invalid, "missing or invalid scan command")
+}
+
+@derive(std.Json)
+priv struct Open {
+    manifest: str
+    open_ns: u64
+    plan_ns: u64
+    tasks: u64
+}
+
+@derive(std.Json)
+priv struct Answer {
+    answer: Vec<Vec<str>>
+    elapsed_ns: u64
+    data_gets: u64 = 0
+    data_bytes: u64 = 0
+    cache_hits: u64 = 0
+}
+
+priv fn coordinate(bucket: microlytics.remote.Bucket, root: str, workers: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client }
+    fails { std.sys.IoError, microlytics.core.Error, microlytics.remote.Remote } {
+    let start = std.perf.now_ns()
+    let reader = microlytics.remote.open_table(bucket, "sales", root)?
+    let open_ns = std.perf.now_ns() - start
+    if workers == 0 {
+        let info = Open { manifest: reader.head.manifest.clone(), open_ns, plan_ns: 0, tasks: 0 }
+        std.sys.Stdio.write_out("${std.json.encode(info)}\n")?
+        for pass in 0..2 {
+            if pass == 1 && receive()? != "1" { fail std.sys.io(.Invalid, "expected warm repeat") }
+            let begin = std.perf.now_ns()
+            let result = reader.sql(SQL)?
+            let elapsed_ns = std.perf.now_ns() - begin
+            let sample = Answer { answer: move result.rows, elapsed_ns,
+                data_gets: result.data_gets, data_bytes: result.data_bytes, cache_hits: result.cache_hits }
+            std.sys.Stdio.write_out("${std.json.encode(sample)}\n")?
+        }
+        return
+    }
+    let planning = std.perf.now_ns()
+    let plan = reader.parallel_plan(SQL, workers)?
+    let info = Open { manifest: reader.head.manifest.clone(), open_ns,
+        plan_ns: std.perf.now_ns() - planning, tasks: plan.tasks() }
+    std.sys.Stdio.write_out("${std.json.encode(info)}\n")?
+    for _ in 0..2 { merge(plan)? }
+}
+
+priv fn merge(plan: microlytics.core.ParallelPlan)
+    needs { std.sys.Stdio } fails { std.sys.IoError, microlytics.core.Error } {
+    let .Ok(partials) = try std.json.decode<Vec<str>>(receive()?) else {
+        fail std.sys.io(.Invalid, "invalid partials")
+    }
+    let begin = std.perf.now_ns()
+    let answer = plan.finish(partials)?
+    let sample = Answer { answer, elapsed_ns: std.perf.now_ns() - begin }
+    std.sys.Stdio.write_out("${std.json.encode(sample)}\n")?
+}
+
+@derive(std.Json)
+priv struct Task {
+    id: u64
+    start_ns: str
+    elapsed_ns: u64
+    partial: str
+    data_gets: u64
+    data_bytes: u64
+    cache_hits: u64
+}
+
+priv fn worker(bucket: microlytics.remote.Bucket, root: str, manifest: str, workers: u64, id: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client }
+    fails { std.sys.IoError, microlytics.core.Error, microlytics.remote.Remote } {
+    std.sys.Stdio.write_out("$id\n")?
+    let start = std.perf.now_ns()
+    let reader = microlytics.remote.open_pinned_table(bucket, "sales", manifest, root)?
+    let info = Open { manifest: manifest.clone(), open_ns: std.perf.now_ns() - start, plan_ns: 0, tasks: 1 }
+    std.sys.Stdio.write_out("${std.json.encode(info)}\n")?
+    for pass in 0..2 {
+        if receive()? != "$pass" { fail std.sys.io(.Invalid, "unexpected scan pass") }
+        let begin = std.perf.now_ns()
+        let result = reader.partition(SQL, workers, id)?
+        let elapsed_ns = std.perf.now_ns() - begin
+        let task = Task { id, start_ns: "$begin", elapsed_ns, partial: move result.partial,
+            data_gets: result.data_gets, data_bytes: result.data_bytes, cache_hits: result.cache_hits }
+        std.sys.Stdio.write_out("${std.json.encode(task)}\n")?
+    }
+}
+
+pub fn main() needs { std.sys.Host }
+    fails { std.sys.IoError, kv.Error, microlytics.core.Error, microlytics.remote.Remote } {
+    if std.sys.Env.var("MICROLYTICS_RUSTFS_LAB") != .Some("1") { fail microlytics.remote.Remote.Config }
+    let bucket = microlytics.remote.bucket_config()?
+    let dir = std.r#test.TempDir.with_prefix("parallel-scan")?
+    defer std.r#test.TempDir.close(move dir)?
+    let args = std.os.args()
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if args == ["publish"] { return publish(bucket, dir.path())? }
+        if args == ["single"] { return coordinate(bucket, dir.path(), 0)? }
+        if args.len() < 2 { fail microlytics.remote.Remote.Config }
+        let workers = std.num.parse_u64(args[1]) ?? 0
+        if workers != 1 && workers != 2 && workers != 4 { fail microlytics.remote.Remote.Config }
+        if args.len() == 2 && args[0] == "coordinate" {
+            coordinate(bucket, dir.path(), workers)?
+        } else if args.len() == 4 && args[0] == "worker" {
+            let id = std.num.parse_u64(args[2]) ?? workers
+            if id >= workers { fail microlytics.remote.Remote.Config }
+            worker(bucket, dir.path(), args[3], workers, id)?
+        } else { fail microlytics.remote.Remote.Config }
+    }
+}
+
+test "scan coordinator merges signed fixture partials from stdin and rejects missing tasks" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let engine = microlytics.core.Engine.open("writer")?
+        defer microlytics.core.Engine.close(move engine)?
+        populate(mut engine, 4, 2)?
+        let packs = Map.new<str, Vec<u8>>()
+        let bytes = engine.export_table("sales") { key, data => packs.insert(key.clone(), data.to_vec()) }?
+        let table = microlytics.core.ObjectTable.open(std.enc.hex_str(std.crypto.sha256(bytes)), bytes)?
+        let single = table.sql(SQL) { key, offset, length => packs.get(key)?.slice(offset, offset + length) }?
+        assert single == [["8", "6856700"]]
+        let plan = table.plan_parallel(SQL, 2)?
+        let partials: Vec<str> = []
+        for id in 0..2 {
+            let cache = microlytics.core.ImmutableCache.open("worker-$id", 65536)
+            let part = table.run_partition(plan, id, mut cache) { key, offset, length =>
+                packs.get(key)?.slice(offset, offset + length)
+            }?
+            partials.push(move part)
+        }
+        std.sys.Stdio.Capture.feed_text("${std.json.encode(partials)}\n")
+        merge(plan)?
+        assert std.json.decode<Answer>(std.sys.Stdio.Capture.stdout_text()?)?.answer == single
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("[]\n")
+        let accepted: Option<()> = try merge(plan)
+        assert accepted.is_none() && std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
