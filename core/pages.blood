@@ -578,6 +578,8 @@ priv fn page_encode_packed_or_zstd(mut out: std.bytes.Bytes, packed: [u8]) {
     out.push_bytes(packed)
 }
 
+priv const CODEC_FRONT_TEXT: u8 = 40
+
 priv fn try_encode_text_dict(values: [str]) -> Option<(u8, Vec<u8>)> fails { Error } {
     if values.len() < 4 || values.len() > MAX_CONSTANT_ROWS { return .None }
     let max_dict = std.num.min(values.len() / 2, MAX_DICT_ENTRIES)
@@ -605,15 +607,36 @@ priv fn try_encode_text_dict(values: [str]) -> Option<(u8, Vec<u8>)> fails { Err
     let dict_count = dict.len()
     let dict_blob_len = 4 + dict_count * 4 + total_dict_bytes
     if dict_blob_len > std.u32.MAX.to_u64() { return .None }
+    let raw_packed_len = values.len() * 4 + total_text_bytes
+    let .Some((codec, payload)) = encode_text_dictionary(
+        dict.keys_view(), codes, dict_blob_len, raw_packed_len
+    )? else { return .None }
+    // Runs give Zstd a chance to beat bit-packed IDs. Bound the second
+    // compression pass and avoid sorting unclustered dictionaries.
+    if values.len() >= 256 && values.len() <= 65536 && dict_blob_len <= 4 * 1024 * 1024 {
+        let repeats: u64 = 0
+        for i in 1..codes.len() {
+            if codes[i] == codes[i - 1] { repeats += 1 }
+        }
+        if repeats * 4 >= codes.len() {
+            if microlytics.storage.front_text(dict.keys_view(), codes, payload.len()) is .Some(front) {
+                return .Some((CODEC_FRONT_TEXT, move front))
+            }
+        }
+    }
+    .Some((codec, move payload))
+}
+
+priv fn encode_text_dictionary(keys: [str], codes: [u64], dict_blob_len: u64, raw_packed_len: u64)
+    -> Option<(u8, Vec<u8>)> fails { Error } {
     let dict_blob = std.bytes.Bytes.with_capacity(dict_blob_len)
-    dict_blob.push_u32_le(dict_count.to_u32())
-    for key in dict.keys_view() { dict_blob.push_u32_le(key.len().to_u32()) }
-    for key in dict.keys_view() { dict_blob.push_str(key) }
+    dict_blob.push_u32_le(keys.len().to_u32())
+    for key in keys { dict_blob.push_u32_le(key.len().to_u32()) }
+    for key in keys { dict_blob.push_str(key) }
 
     let codes_buf = std.bytes.Bytes.new()
     page_write_numbers(mut codes_buf, codes)?
 
-    let raw_packed_len = values.len() * 4 + total_text_bytes
     if dict_blob.len() > 256 && dict_blob.len() <= MAX_ZSTD_RAW_BYTES {
         let comp = std.compress.zstd.compress(dict_blob.view_of())
         if comp.len() + 4 < dict_blob.len() {
@@ -677,6 +700,7 @@ priv fn page_encode_text(mut out: std.bytes.Bytes, values: [str]) fails { Error 
 
 priv fn page_decode_text(codec: u8, payload: [u8], rows: u64) -> Vec<str> fails { Error } {
     match codec {
+        CODEC_FRONT_TEXT => microlytics.storage.decode_front_text(payload, rows) catch { _ => fail .Corrupt }
         CODEC_CONSTANT => {
             if payload.len() < 4 { fail .Corrupt }
             let len = std.bytes.load_u32_le(payload, 0).to_u64()

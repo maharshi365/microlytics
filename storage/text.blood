@@ -1,0 +1,109 @@
+namespace microlytics.storage
+
+priv const FRONT_ROWS: u64 = 65536
+priv const FRONT_KEYS: u64 = 4096
+priv const FRONT_BYTES: u64 = 4 * 1024 * 1024
+
+// Sort dictionary indices only. Separate prefix and suffix lengths so Zstd
+// sees homogeneous streams, including the original row order as u16 IDs.
+pub fn front_text(keys: [str], codes: [u64], budget: u64) -> Option<Vec<u8>> {
+    if keys.is_empty() || keys.len() > FRONT_KEYS || codes.len() > FRONT_ROWS ||
+        keys.len() > codes.len() { return .None }
+    let size = 2 + 4 * keys.len() + 2 * codes.len()
+    let order = Vec.with_capacity<u64>(keys.len())
+    for i in 0..keys.len() {
+        if keys[i].len() > 65535 { return .None }
+        size += keys[i].len()
+        if size > FRONT_BYTES { return .None }
+        order.push(i)
+    }
+    order.sort_by { a, b => keys[a].cmp(keys[b]) }
+    let rank = Vec.filled<u16>(keys.len(), 0)
+    let prefixes = Vec.with_capacity<u64>(keys.len())
+    let raw = std.bytes.Bytes.with_capacity(size)
+    raw.push_u16_le(keys.len().to_u16())
+    for i in 0..order.len() {
+        let key = order[i]
+        rank[key] = i.to_u16()
+        let prefix: u64 = 0
+        if i > 0 {
+            let prev = order[i - 1]
+            let end = std.num.min(keys[key].len(), keys[prev].len())
+            while prefix < end && keys[key].byte(prefix) == keys[prev].byte(prefix) {
+                prefix += 1
+            }
+            if prefix == keys[key].len() { return .None }
+            prefix = keys[key].floor_char_boundary(prefix)
+        }
+        prefixes.push(prefix)
+        raw.push_u16_le(prefix.to_u16())
+    }
+    for i in 0..order.len() {
+        raw.push_u16_le((keys[order[i]].len() - prefixes[i]).to_u16())
+    }
+    for i in 0..order.len() {
+        let key = order[i]
+        raw.push_str(keys[key][prefixes[i]..keys[key].len()])
+    }
+    for code in codes {
+        if code >= rank.len() { return .None }
+        raw.push_u16_le(rank[code])
+    }
+    let compressed = std.compress.zstd.compress(raw.view_of())
+    if compressed.len() + 4 >= budget || compressed.len() + 4 > FRONT_BYTES { return .None }
+    let out = std.bytes.Bytes.with_capacity(compressed.len() + 4)
+    out.push_u32_le(raw.len().to_u32())
+    out.push_bytes(compressed)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn decode_front_text(data: [u8], rows: u64) -> Vec<str> fails { Error } {
+    if rows == 0 || rows > FRONT_ROWS || data.len() < 4 || data.len() > FRONT_BYTES {
+        fail .Corrupt
+    }
+    let size = std.bytes.load_u32_le(data, 0).to_u64()
+    if size > FRONT_BYTES || size < 6 + 2 * rows { fail .Corrupt }
+    let .Ok(raw) = try std.compress.zstd.decompress(data[4..data.len()], size)
+        else { fail .Corrupt }
+    if raw.len() != size { fail .Corrupt }
+    let count = std.bytes.load_u16_le(raw, 0).to_u64()
+    let pos = 2 + 4 * count
+    let ids = size - 2 * rows
+    if count == 0 || count > rows || count > FRONT_KEYS || pos > ids { fail .Corrupt }
+    let keys = Vec.with_capacity<str>(count)
+    let remaining = FRONT_BYTES - pos - 2 * rows
+    for i in 0..count {
+        let prefix = std.bytes.load_u16_le(raw, 2 + 2 * i).to_u64()
+        let suffix = std.bytes.load_u16_le(raw, 2 + 2 * (count + i)).to_u64()
+        let len = prefix + suffix
+        if suffix > ids - pos || len > 65535 || len > remaining { fail .Corrupt }
+        remaining -= len
+        let key = std.bytes.Bytes.with_capacity(len)
+        if prefix > 0 {
+            if i == 0 || prefix > keys[i - 1].len() || !keys[i - 1].is_char_boundary(prefix) {
+                fail .Corrupt
+            }
+            key.push_str(keys[i - 1][0..prefix])
+        }
+        key.push_bytes(raw[pos..pos + suffix])
+        pos += suffix
+        let .Ok(value) = try std.bytes.Bytes.into_str(move key) else { fail .Corrupt }
+        if i > 0 && value <= keys[i - 1] { fail .Corrupt }
+        keys.push(move value)
+    }
+    if pos != ids { fail .Corrupt }
+    let budget: u64 = 256 * 1024 * 1024
+    for i in 0..rows {
+        let code = std.bytes.load_u16_le(raw, ids + 2 * i).to_u64()
+        if code >= count { fail .Corrupt }
+        let step = std.num.max(keys[code].len(), 16)
+        if step > budget { fail .Corrupt }
+        budget -= step
+    }
+    let out = Vec.with_capacity<str>(rows)
+    for i in 0..rows {
+        let code = std.bytes.load_u16_le(raw, ids + 2 * i).to_u64()
+        out.push(keys[code].clone())
+    }
+    out
+}

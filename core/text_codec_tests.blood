@@ -1,0 +1,81 @@
+namespace microlytics.core
+
+test "clustered text compresses runs of dictionary IDs and preserves row order" {
+    let values: Vec<str> = []
+    for i in 0..10000 {
+        let id = (i / 4 * 997) % 2500
+        values.push("https://test.example/東京/δ/${id}/item")
+    }
+    let column = Column.Text(move values)
+    let page = column.encode_page()?
+    assert page.len() < 10000
+    assert Column.decode_page(page)? == column
+}
+
+priv fn invalid_front(raw: [u8], rows: u64) -> bool {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(40)
+    payload.push_u32_le(raw.len().to_u32())
+    payload.push_bytes(std.compress.zstd.compress(raw))
+    page_test_invalid(1, 3, rows, payload.view_of())
+}
+
+test "front dictionary rejects broken lengths, UTF-8, ordering and references" {
+    // u16 count, prefix lengths, suffix lengths, suffix bytes, row IDs.
+    assert !invalid_front([1,0, 0,0, 1,0, 97, 0,0], 1)
+    assert invalid_front([1,0, 1,0, 1,0, 97, 0,0], 1)
+    assert invalid_front([1,0, 0,0, 2,0, 97, 0,0], 1)
+    assert invalid_front([1,0, 0,0, 1,0, 255, 0,0], 1)
+    assert invalid_front([1,0, 0,0, 1,0, 97, 1,0], 1)
+    assert invalid_front([1,0, 0,0, 1,0, 97, 0,0,0], 1)
+    assert invalid_front([2,0, 0,0,1,0, 2,0,1,0, 195,164,165, 0,0,1,0], 2)
+    assert invalid_front([2,0, 0,0,0,0, 1,0,1,0, 98,97, 0,0,1,0], 2)
+    assert invalid_front([1,0], std.u64.MAX)
+    assert page_test_invalid(1, 3, 1, [40,255,255,255,255])
+}
+
+test "sparse text avoids fixed width dictionary IDs" {
+    let values = Vec.filled<str>(10000, "")
+    values[118] = "ä"
+    values[7190] = "å"
+    let column = Column.Text(move values)
+    let page = column.encode_page()?
+    assert page.len() < 150
+    assert Column.decode_page(page)? == column
+}
+
+test "front dictionary requires a strict size win and representable keys" {
+    let keys: Vec<str> = ["δ", "", "å", "ä"]
+    let codes = Vec.filled<u64>(512, 0)
+    codes[1] = 1
+    codes[2] = 2
+    codes[3] = 3
+    let .Some(payload) = microlytics.storage.front_text(keys, codes, 1024)
+        else { fail Error.Corrupt }
+    let decoded = microlytics.storage.decode_front_text(payload, codes.len())?
+    for i in 0..codes.len() { assert decoded[i] == keys[codes[i]] }
+    assert microlytics.storage.front_text(keys, codes, payload.len()).is_none()
+    let long = std.text.from_utf8(Vec.filled<u8>(65536, 97))?
+    assert microlytics.storage.front_text([move long], [0], 1024).is_none()
+}
+
+test "front dictionary limits expansion of prefixes and repeated IDs" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_u16_le(1)
+    raw.push_u16_le(0)
+    raw.push_u16_le(65535)
+    raw.push_bytes(Vec.filled<u8>(65535, 97))
+    raw.push_bytes(Vec.filled<u8>(8194, 0))
+    assert invalid_front(raw.view_of(), 4097)
+
+    let chain = std.bytes.Bytes.new()
+    chain.push_u16_le(66)
+    chain.push_u16_le(0)
+    for i in 1..66 { chain.push_u16_le(65534) }
+    chain.push_u16_le(65535)
+    for i in 1..66 { chain.push_u16_le(1) }
+    chain.push_bytes(Vec.filled<u8>(65534, 97))
+    for i in 0..66 { chain.push_byte(i.to_u8()) }
+    for i in 0..66 { chain.push_u16_le(i.to_u16()) }
+    assert invalid_front(chain.view_of(), 66)
+}
