@@ -14,6 +14,7 @@ export function validate(output: string, version: string) {
     let index = 0;
     function next(phase: string, disk: number, ram: number, shards = 32, reopen = true) {
         const s = samples[index++];
+        assert(s, `missing ${phase}`);
         assert.equal(s.phase, phase);
         assert.equal(s.version, version);
         assert.equal(s.sql, shards === 32 ? sql : `${sql} WHERE shard < ${shards}`);
@@ -32,7 +33,7 @@ export function validate(output: string, version: string) {
         assert.equal(s.memory_before, reopen ? 0 : samples[index - 2].memory_after);
         assert.equal(s.disk_before, !reopen || phase.startsWith("mixed_") || phase === "disk_hot"
             ? samples[index - 2].disk_after : 0);
-        // One projected page per batch. A miss must issue one range GET, even on refill.
+        // Scheduling groups range GETs, but each missing projected page still counts once.
         assert.equal(s.origin_fetches, s.data_gets);
         assert.equal(s.origin_bytes, s.data_bytes);
         assert.equal(s.cache_hits, s.disk_hits + s.memory_hits);
@@ -41,12 +42,40 @@ export function validate(output: string, version: string) {
         if (!s.disk_before) assert.equal(s.disk_hits, 0);
         assert.equal(s.data_bytes > 0, s.data_gets > 0);
         assert.equal(s.disk_read > 0, s.disk_hits > 0);
-        assert.equal(s.disk_written, disk ? s.data_bytes : 0);
-        if (disk <= mib && disk > 0) {
-            assert(s.disk_evictions > 0 && s.disk_after > disk / 2 && s.data_gets > 0);
-            assert.equal(s.memory_evictions > 0, ram > 0);
+        if (disk === mib) {
+            // Like the prefix trials, allow one percentage point of encoded size variation.
+            // The counters report decoded hits in pages, not their encoded byte lengths.
+            function pages(bytes: number) {
+                const count = Math.round(bytes * 32 / projected);
+                assert(bytes >= 0 && Math.abs(bytes / projected - count / 32) < 0.01, phase);
+                assert.equal(bytes === 0, count === 0);
+                return count;
+            }
+            assert(s.data_gets > 0 && s.disk_after > disk / 2);
+            assert.equal(pages(s.data_bytes), s.data_gets);
+            assert.equal(pages(s.disk_read), s.disk_hits);
+            const skipped = projected - s.disk_read - s.data_bytes;
+            if (s.memory_hits) assert.equal(pages(skipped), s.memory_hits);
+            else assert.equal(skipped, 0);
+            assert(s.disk_read <= s.disk_before && s.disk_written <= s.data_bytes);
+            const admitted = pages(s.disk_written);
+            assert.equal(pages(s.data_bytes - s.disk_written), s.data_gets - admitted);
+            assert.equal(pages(s.disk_before + s.disk_written - s.disk_after), s.disk_evictions);
+            assert.equal(pages(s.disk_before) + admitted, pages(s.disk_after) + s.disk_evictions);
+            if (s.disk_evictions) assert(admitted > 0);
+            else assert(s.disk_before - s.disk_read <= skipped);
+
             assert.equal(s.memory_after, ram);
+            const resident = s.memory_before / (decoded / 32);
+            assert(s.memory_hits <= resident && s.memory_hits + s.memory_evictions >= resident);
+            const inserted = s.memory_after / (decoded / 32) - resident + s.memory_evictions;
+            assert(inserted <= (ram ? shards - s.memory_hits : 0));
+            if (reopen) {
+                assert(s.disk_evictions > 0);
+                assert.equal(s.memory_evictions > 0, ram > 0);
+            }
         } else {
+            assert.equal(s.disk_written, disk ? s.data_bytes : 0);
             assert.equal(s.disk_evictions + s.memory_evictions, 0);
             assert.equal(s.disk_after, s.disk_before + s.disk_written);
             assert.equal(s.memory_after, ram ? decoded : 0);
@@ -79,8 +108,7 @@ export function validate(output: string, version: string) {
         const mode = ram ? "both" : "disk";
         assert.equal(next(`fill_${mode}`, mib, ram).data_bytes, projected);
         for (let pass = 0; pass < 3; pass++) {
-            const s = next(`pressure_${mode}`, mib, ram, 32, false);
-            if (!s.memory_hits) assert.equal(s.disk_read + s.data_bytes, projected);
+            next(`pressure_${mode}`, mib, ram, 32, false);
         }
     }
     assert.equal(index, samples.length);
