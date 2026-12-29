@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { verificationRecord } from "./full-verification";
 
 const queries = Array.from({ length: 43 }, (_, i) => `Q${i + 1}`);
 const engines = ["microlytics", "clickhouse"] as const;
@@ -38,17 +39,6 @@ function verification(dir: string) {
     return JSON.parse(readFileSync(join(dir, "verification.json"), "utf8"));
 }
 
-function verifyEmpty(dir: string, empty: string[]) {
-    for (const engine of engines) {
-        const file = `${engine}.verify.log`;
-        const log = readFileSync(join(dir, file), "utf8").trim();
-        const match = /^(?:.*[\\/])?(\w+): verified all 129 trials; empty matches: (.+)$/.exec(log);
-        assert(match && match[1] === engine && match[2] === empty.join(", "),
-            `${file}: expected 129 verified trials and empty matches: ${empty.join(", ")}`);
-    }
-    return empty;
-}
-
 function checkSettings(before: ReturnType<typeof readRun>, after: ReturnType<typeof readRun>) {
     for (const key of ["clickbench", "dataset", "rows", "columns", "cpu", "cpuQuota", "memoryGiB", "memoryMode",
         "queries", "tries", "startupTries", "concurrent", "timezone", "versions", "clickhouse", "caveats"]) {
@@ -68,7 +58,11 @@ function checkSettings(before: ReturnType<typeof readRun>, after: ReturnType<typ
 function compare(dir: string, engineMode: boolean, baseline?: string) {
     const pinned = join(import.meta.dir, "baselines", engineMode ? "engine-100k-4e0c905" : "100k-2e0dd72");
     const before = readRun(baseline ?? pinned, "baseline", engineMode);
-    if (baseline !== undefined) {
+    const custom = baseline !== undefined && engineMode && before.manifest.runtime;
+    if (custom) {
+        assert.equal(readFileSync(join(baseline, "VERIFIED"), "utf8").trim(), before.manifest.revision, "Invalid baseline VERIFIED");
+        assert.deepEqual(verification(baseline), verificationRecord(baseline, "Engine.sql"), "Invalid baseline verification.json");
+    } else if (baseline !== undefined) {
         checkSettings(readRun(pinned, "reference", engineMode), before);
         assert.deepEqual(verification(baseline), verification(pinned), "Incompatible baseline verification.json");
     }
@@ -76,10 +70,17 @@ function compare(dir: string, engineMode: boolean, baseline?: string) {
     const marker = readFileSync(join(dir, "VERIFIED"), "utf8").trim();
     assert(marker === after.manifest.revision, "VERIFIED does not match the current manifest revision");
     checkSettings(before, after);
-    const empty = engineMode ? verifyEmpty(dir, verification(pinned).emptyResultQueriesOnBothEngines) : undefined;
-    console.log(`Verified 100k local comparison: ${before.manifest.revision} -> ${after.manifest.revision}`);
+    if (custom) {
+        for (const key of ["runtime", "cpuList", "timeoutSeconds", "queryTimeoutSeconds"]) {
+            assert.deepEqual(after.manifest[key], before.manifest[key], `Incompatible manifest: ${key}`);
+        }
+        assert.deepEqual(verification(dir), verification(baseline), "Incompatible verification.json");
+    }
+    const empty = engineMode ? verificationRecord(dir, "Engine.sql").emptyResultQueriesOnBothEngines : undefined;
+    if (empty) assert.deepEqual(empty, verification(baseline ?? pinned).emptyResultQueriesOnBothEngines, "Different empty matches");
+    console.log(`Verified ${before.manifest.rows} row comparison: ${before.manifest.revision} -> ${after.manifest.revision}`);
     if (empty) {
-        console.log(`Engine.sql; matched empty queries: ${empty.join(", ")}`);
+        console.log(`Engine.sql; matched empty queries: ${empty.join(", ") || "none"}`);
         console.log("Times in ms. Ratios = current Microlytics / reference; >1 is slower. Geomeans add 10 ms to each time.");
         console.log("First after restart (try 1)");
         report(before.first, after.first, empty);

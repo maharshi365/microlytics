@@ -1,11 +1,21 @@
 #!/bin/bash
 set -eu
-# Foreground monitor in Docker's private PID namespace. Exiting on monitor
-# failure also ends the container, including all descendants of the workload.
+# Monitor the private Docker PID namespace or the dedicated systemd unit.
+limit=${BENCH_MEMORY_GIB:-3}
+[[ $limit =~ ^[1-9][0-9]*$ ]]
+pidfile=${BENCH_DATA:-/data}/adapter/server.pid
 peak=0
 server_peak=0
 sample() {
-    local rss server_rss sample pidfile=/data/adapter/server.pid server=""
+    local rss server_rss sample server=""
+    local -a files
+    if [[ -n ${BENCH_CGROUP:-} ]]; then
+        mapfile -t files < "$BENCH_CGROUP/cgroup.procs"
+        files=("${files[@]/#//proc/}")
+        files=("${files[@]/%//status}")
+    else
+        files=(/proc/[0-9]*/status)
+    fi
     if [[ -r $pidfile ]]; then read -r server 2>/dev/null < "$pidfile" || server=""; fi
     sample=$(awk -v server="/proc/$server/status" '
         BEGIN {
@@ -26,17 +36,21 @@ sample() {
             if (!total) exit 1
             printf "%.0f %.0f\n", total, server_rss
             exit
-        }' /proc/[0-9]*/status)
+        }' "${files[@]}")
     read -r rss server_rss <<< "$sample"
     [[ $rss =~ ^[0-9]+$ && $server_rss =~ ^[0-9]+$ ]]
     if (( server_rss > server_peak )); then server_peak=$server_rss; fi
     if (( rss > peak )); then peak=$rss; fi
-    if (( rss >= 3*1024*1024 )); then
-        echo "RSS watchdog reached 3 GiB ($rss KiB), stopping container" >&2
+    if (( rss >= limit*1024*1024 )); then
+        echo "RSS watchdog reached $limit GiB ($rss KiB), stopping workload" >&2
         exit 125
     fi
 }
 sample
+if [[ -n ${BENCH_CGROUP:-} ]]; then
+    # GNU timeout puts the monitored command in a dedicated process group.
+    trap 'trap - EXIT; trap "" TERM; kill -TERM 0' EXIT
+fi
 "$@" &
 pid=$!
 while kill -0 "$pid" 2>/dev/null; do
@@ -45,4 +59,5 @@ while kill -0 "$pid" 2>/dev/null; do
 done
 echo "Peak sampled RSS: $peak KiB" >&2
 if (( server_peak )); then echo "Peak sampled server RSS: $server_peak KiB" >&2; fi
+trap - EXIT
 wait "$pid"

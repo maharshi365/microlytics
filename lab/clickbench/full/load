@@ -1,11 +1,15 @@
 #!/bin/bash
 set -eu
 if [[ $ENGINE == clickhouse ]]; then
-    clickhouse-client --max_threads=2 < /input/create.sql
-    clickhouse-client --max_threads=2 --async_insert=0 \
-        --query "INSERT INTO hits FORMAT JSONCompactStringsEachRow" < /input/rows.jsonl
+    client=(clickhouse-client --host=127.0.0.1 --max_threads="${BENCH_CPUS:-2}")
+    "${client[@]}" < "$BENCH_INPUT/create.sql"
+    "${client[@]}" --async_insert=0 --receive_timeout="${BENCH_TIMEOUT:-1200}" \
+        --query "INSERT INTO hits FORMAT JSONCompactStringsEachRow" < "$BENCH_INPUT/rows.jsonl"
+elif [[ -d $BENCH_INPUT/shards ]]; then
+    [[ ${ANALYTICS_ENGINE:-0} == 1 ]]
+    analytics --engine import-shards "$BENCH_DATA/db" hits "$BENCH_INPUT/shards"
 else
     args=()
     if [[ ${ANALYTICS_ENGINE:-0} == 1 ]]; then args+=(--engine); fi
-    analytics "${args[@]}" import /data/db hits /input/input.json
+    analytics "${args[@]}" import "$BENCH_DATA/db" hits "$BENCH_INPUT/input.json"
 fi

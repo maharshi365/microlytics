@@ -157,3 +157,45 @@ test("custom archive requires a complete verification record", () => {
         expect(result.out).toBe("");
     }
 });
+
+test("native summaries and comparisons use the verified empty queries for the sample", () => {
+    const before = fixture(), after = fixture();
+    function summarize(sample: typeof before, empty: string[]) {
+        const { dir, manifest, save, timings } = sample;
+        manifest.rows = 99_997_497;
+        manifest.runtime = "native";
+        save();
+        for (const engine of ["clickhouse", "microlytics"]) {
+            writeFileSync(join(dir, `${engine}.verify.log`),
+                `${engine}: verified all 129 trials; empty matches: ${empty.join(", ") || "none"}\n`);
+            const lines = Object.entries(timings.seconds[engine] as Record<string, number[]>).flatMap(([q, times]) =>
+                times.map((seconds, i) => `${q},${i + 1},${seconds}`));
+            writeFileSync(join(dir, `${engine}.log`), lines.join("\n"));
+        }
+        writeFileSync(join(dir, "verification.json"), JSON.stringify({
+            verifiedTrials: 258, verifiedTrialsByEngine: { clickhouse: 129, microlytics: 129 },
+            emptyResultQueriesOnBothEngines: empty, microlyticsPath: "Engine.sql", fallback: false,
+        }));
+        return Bun.spawnSync([process.execPath, join(import.meta.dir, "full-summary.ts"), dir]);
+    }
+    const args = ["--engine", "--baseline", before.dir, after.dir];
+    expect(summarize(before, []).exitCode).toBe(0);
+    expect(summarize(after, []).stdout.toString()).toContain("Matched empty queries: none");
+    expect(run(...args).out).toContain("Nonempty (43)");
+    expect(summarize(after, ["Q20"]).stdout.toString()).toContain("hot nonempty (42)");
+    expect(run(...args).err).toContain("Incompatible verification.json");
+    expect(summarize(before, ["Q20"]).exitCode).toBe(0);
+    expect(run(...args).out).toContain("Nonempty (42)");
+    expect(summarize(after, ["Q20", "Q20"]).exitCode).toBe(1);
+});
+
+test("reject invalid full run limits and archive metadata before preparing data", () => {
+    for (const [key, value] of [["rows", "99997498"], ["cpus", "0"], ["memory-gib", "1.5"], ["timeout-seconds", "-1"]]) {
+        const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "full.ts"), "--native", `--${key}=${value}`]);
+        expect(result.stderr.toString()).toContain(`--${key} must be an integer`);
+    }
+    const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "full.ts"), "--native",
+        "--rows", "99997497", "--cpus", "16", "--memory-gib", "96", "--timeout-seconds", "5400"],
+        { env: { ...process.env, MICROLYTICS_REVISION: "invalid" } });
+    expect(result.stderr.toString()).toContain("MICROLYTICS_REVISION must be");
+});

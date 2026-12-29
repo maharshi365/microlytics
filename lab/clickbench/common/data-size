@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
-path=/data/db
+path=${BENCH_DATA:-/data}/db
 if [[ $ENGINE == clickhouse ]]; then
-    path=$(clickhouse-client --query "SELECT data_paths[1] FROM system.tables WHERE database='default' AND name='hits'")
+    path=$(clickhouse-client --host=127.0.0.1 --query "SELECT data_paths[1] FROM system.tables WHERE database='default' AND name='hits'")
     test -n "$path"
 fi
 # All regular files in the table/database, including WAL and inactive parts.

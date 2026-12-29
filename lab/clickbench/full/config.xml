@@ -1,0 +1,18 @@
+<clickhouse>
+    <logger><level>warning</level><console>1</console></logger>
+    <listen_host>127.0.0.1</listen_host>
+    <http_port>8123</http_port>
+    <tcp_port>9000</tcp_port>
+    <path from_env="CLICKHOUSE_DATA"/>
+    <users_config>config.xml</users_config>
+    <profiles><default/></profiles>
+    <users>
+        <default>
+            <password/>
+            <networks><ip>127.0.0.1</ip></networks>
+            <profile>default</profile>
+            <quota>default</quota>
+        </default>
+    </users>
+    <quotas><default/></quotas>
+</clickhouse>

@@ -1,10 +1,12 @@
 #!/bin/bash
 set -eu
 if [[ $ENGINE == clickhouse ]]; then
-    CLICKHOUSE_WATCHDOG_ENABLE=0 clickhouse-server --config-file=/etc/clickhouse-server/config.xml >>server.log 2>&1 </dev/null &
+    config=/etc/clickhouse-server/config.xml
+    if [[ ${MICROLYTICS_NATIVE:-0} == 1 ]]; then config="$PWD/config.xml"; fi
+    CLICKHOUSE_WATCHDOG_ENABLE=0 clickhouse-server --config-file="$config" >>server.log 2>&1 </dev/null &
 else
     args=()
     if [[ ${ANALYTICS_ENGINE:-0} == 1 ]]; then args+=(--engine); fi
-    analytics "${args[@]}" serve /data/db hits >>server.log 2>&1 </dev/null &
+    analytics "${args[@]}" serve "$BENCH_DATA/db" hits >>server.log 2>&1 </dev/null &
 fi
 echo "$!" > server.pid

@@ -1,10 +1,16 @@
 #!/bin/bash
 set -euo pipefail
 export ENGINE=$1
-mkdir -p /data/adapter
-cd /data/adapter
-cp /src/full/{install,start,check,load,query} /src/common/{stop,data-size} .
-cp /input/queries.sql .
+export BENCH_DATA=${BENCH_DATA:-/data} BENCH_INPUT=${BENCH_INPUT:-/input}
+src=$(cd "$(dirname "$0")/.." && pwd)
+mkdir "$BENCH_DATA/adapter"
+cd "$BENCH_DATA/adapter"
+cp "$src"/full/{install,start,check,load,query} "$src"/common/{stop,data-size} .
+cp "$BENCH_INPUT/queries.sql" .
+if [[ ${MICROLYTICS_NATIVE:-0} == 1 && $ENGINE == clickhouse ]]; then
+    cp "$src/full/config.xml" .
+    export CLICKHOUSE_DATA="$BENCH_DATA/db/"
+fi
 chmod +x install start check load query stop data-size
 trap 'if [[ $? != 0 ]]; then tail -40 server.log >&2 || true; ./stop || true; fi' EXIT
 
@@ -18,9 +24,9 @@ sed -e 's/^    *sync$/:/' \
     -e 's/^    bench_start$/    if [[ $ENGINE == clickhouse ]]; then bench_start; fi/' \
     -e '/^    end_t=/a\    if [[ $ENGINE == microlytics ]]; then bench_start; fi' \
     -e '/^ *\.\/stop /s/ || true$//' -e 's/^    bench_stop || true$/    bench_stop/' \
-    /input/benchmark-common.sh > driver.sh
+    "$BENCH_INPUT/benchmark-common.sh" > driver.sh
 export BENCH_DOWNLOAD_SCRIPT='' BENCH_TRIES=3 BENCH_CONCURRENT_DURATION=0
-export BENCH_STARTUP_TRIES=3 BENCH_CHECK_TIMEOUT=60 BENCH_QUERY_TIMEOUT=120
+export BENCH_STARTUP_TRIES=3 BENCH_CHECK_TIMEOUT=${BENCH_CHECK_TIMEOUT:-60} BENCH_QUERY_TIMEOUT=${BENCH_QUERY_TIMEOUT:-120}
 bash driver.sh
 test ! -e server.pid
 awk -F, '{

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { verificationRecord } from "./full-verification";
 
 const queries = Array.from({ length: 43 }, (_, i) => `Q${i + 1}`);
 const offsetMs = 10;
@@ -41,16 +42,24 @@ function summarize(dir: string) {
         first: { clickhouse: 0, microlytics: 0, ties: 0 },
         hot: { clickhouse: 0, microlytics: 0, ties: 0 },
     };
-    const manifest = join(dir, "manifest.json");
-    const engine = statSync(manifest, { throwIfNoEntry: false }) &&
-        JSON.parse(readFileSync(manifest, "utf8")).microlyticsPath === "Engine.sql";
-    const baseline = engine ? "Scaled local Engine.sql run (43 queries); no true cold caches; no ranking."
-        : "Scaled local full-query baseline (43 queries); no true cold caches; no ranking.";
+    const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
+    assert(manifest.verified && readFileSync(marker, "utf8").trim() === manifest.revision, "Invalid VERIFIED marker");
+    for (const name of Object.keys(seconds)) {
+        const info = manifest.engines?.[name];
+        assert(info?.verified === true && info.exitCode === 0, `${name}: unverified run`);
+    }
+    const record = verificationRecord(dir, manifest.microlyticsPath);
+    if (manifest.runtime) {
+        assert.deepEqual(JSON.parse(readFileSync(join(dir, "verification.json"), "utf8")), record, "Invalid verification.json");
+    }
+    const empty = record.emptyResultQueriesOnBothEngines;
+    const baseline = `${manifest.runtime ?? "docker"} ${manifest.microlyticsPath ?? "preloaded Relation"} ` +
+        `(${manifest.rows} rows, 43 queries); no true cold caches; no ranking.`;
     const method = "First = try 1 after process restart; hot = min(tries 2, 3). Lower time wins.";
     const ratio = `ClickBench official pairwise hot ratio: geometric mean of (Microlytics ms + ${offsetMs}) / (ClickHouse ms + ${offsetMs})`;
     const row = (id: string, cells: string[]) => [id.padEnd(5), ...cells.map(cell => cell.padStart(12))].join(" ");
     const lines = [
-        baseline, method,
+        baseline, method, `Matched empty queries: ${empty.join(", ") || "none"}`,
         "                ClickHouse (ms)          Microlytics (ms)",
         row("ID", ["first", "hot", "first", "hot"]),
     ];
@@ -73,7 +82,19 @@ function summarize(dir: string) {
         lines.push(`${phase} wins: ClickHouse ${counts.clickhouse}, Microlytics ${counts.microlytics}, ties ${counts.ties}`);
     }
     lines.push(`${ratio} = ${hotRatio.toFixed(6)} (<1 favors Microlytics).`);
-    const summary = { baseline, method, queries: queries.length, ratio, offsetMs, hotRatio };
+    const summary = { baseline, method, queries: queries.length, ratio, offsetMs, hotRatio, empty };
+    for (const phase of ["first", "hot"] as const) {
+        for (const ids of [queries, queries.filter(q => !empty.includes(q))]) {
+            if (!ids.length) continue;
+            const times = (engine: keyof typeof seconds) => ids.map(q => timings(seconds[engine][q])[phase]);
+            const ch = times("clickhouse"), ml = times("microlytics");
+            const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
+            const mean = Math.exp(sum(ml.map((ms, i) => Math.log(ms + offsetMs) - Math.log(ch[i] + offsetMs))) / ids.length);
+            lines.push(`${phase} ${ids === queries ? "all" : "nonempty"} (${ids.length}): ClickHouse ${sum(ch).toFixed(3)} ms, ` +
+                `Microlytics ${sum(ml).toFixed(3)} ms, geomean ${mean.toFixed(6)}`);
+            if (!empty.length) break;
+        }
+    }
     writeFileSync(join(dir, "timings.json"), JSON.stringify({ summary, wins, seconds }, null, 2) + "\n");
     console.log(lines.join("\n"));
 }
