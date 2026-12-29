@@ -1,0 +1,43 @@
+namespace microlytics.lab.page_sizes
+
+// Match analytics.import_engine's four types and 10,000-row append boundaries.
+priv fn typed(kind: str, values: Vec<str>, start: u64, end: u64) -> microlytics.core.Column
+    fails { microlytics.core.Error } {
+    match kind {
+        "int" => {
+            let numbers: Vec<i64> = Vec.with_capacity(end - start)
+            for i in start..end {
+                let n = std.num.parse_i64(values[i]) catch { _ => fail microlytics.core.Error.Invalid }
+                numbers.push(n)
+            }
+            .Signed(move numbers)
+        }
+        "text" => .Text(values.slice(start, end))
+        "date" => .Date(values.slice(start, end))
+        "datetime" => .DateTime(values.slice(start, end))
+        _ => fail microlytics.core.Error.Invalid
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, microlytics.core.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { fail microlytics.core.Error.Invalid }
+        let data = std.json.decode<microlytics.core.Relation>(std.sys.Fs.read_text(args[0])?)?
+        if data.names.len() != 105 || data.kinds.len() != 105 || data.columns.len() != 105 {
+            fail microlytics.core.Error.Invalid
+        }
+        for batch in 0..10 {
+            let start = batch * 10000
+            for i in 0..data.names.len() {
+                if data.columns[i].len() != 100000 { fail microlytics.core.Error.Invalid }
+                let column = typed(data.kinds[i], data.columns[i], start, start + 10000)?
+                let page = column.encode_page()?
+                if microlytics.core.Column.decode_page(page)? != column { fail microlytics.core.Error.Corrupt }
+                // Version 1 stores the codec after version, type and u64 row count.
+                if page[0] != 1 { fail microlytics.core.Error.Invalid }
+                std.sys.Stdio.write_out("$batch\t${data.names[i]}\t${data.kinds[i]}\t${page[10]}\t${page.len()}\n")?
+            }
+        }
+    }
+}
