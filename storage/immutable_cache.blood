@@ -1,5 +1,70 @@
 namespace microlytics.storage
 
+// Shared by the encoded and decoded tiers. Remember only rejected fingerprints.
+// Count all accesses in bytes so hits between misses also age the history.
+pub struct CacheAdmission {
+    probes: u64 = 3,
+    probe_bytes: u64 = 0,
+    protected_bytes: u64 = 0,
+    clock: u64 = 0,
+    recent: Map<u64, u64>,
+    ring: Vec<u64>,
+    cursor: u64 = 0
+}
+
+pub fn CacheAdmission.new() -> CacheAdmission {
+    CacheAdmission { recent: Map.new(), ring: [] }
+}
+
+priv fn CacheAdmission.advance(mut policy: CacheAdmission, size: u64) {
+    if policy.clock > std.u64.MAX - size {
+        policy.recent = Map.new()
+        policy.ring.clear()
+        policy.cursor = 0
+        policy.clock = 0
+    }
+    policy.clock += size
+}
+
+pub fn CacheAdmission.hit(mut policy: CacheAdmission, size: u64, visited: bool) {
+    policy.advance(size)
+    if policy.probes > 0 && !visited { policy.protected_bytes += size }
+}
+
+pub fn CacheAdmission.probing(policy: CacheAdmission) -> bool {
+    policy.probes > 0
+}
+
+pub fn CacheAdmission.allow(mut policy: CacheAdmission, key: str, size: u64, resident: u64,
+    budget: u64) -> bool {
+    if size == 0 || size > budget { return false }
+    policy.advance(size)
+    if resident <= budget - size { return true }
+    // Let short bursts use SIEVE's cold slots before requiring a second touch.
+    if policy.probes > 0 {
+        if policy.protected_bytes <= budget - size && policy.probe_bytes <= budget - size {
+            policy.probes -= 1
+            policy.probe_bytes += size
+            return true
+        }
+        policy.probes = 0
+    }
+    let fingerprint = std.bytes.load_u64_le(std.crypto.sha256(key), 0)
+    if policy.recent.lookup(fingerprint) is .Some(last) {
+        policy.recent.insert(fingerprint, policy.clock)
+        return policy.clock - last <= budget
+    }
+    if policy.ring.len() < 16384 {
+        policy.ring.push(fingerprint)
+    } else {
+        let _ = policy.recent.remove(policy.ring[policy.cursor])
+        policy.ring[policy.cursor] = fingerprint
+        policy.cursor = (policy.cursor + 1) % policy.ring.len()
+    }
+    policy.recent.insert(fingerprint, policy.clock)
+    false
+}
+
 @derive(Copy)
 pub struct ImmutableCacheStats {
     pub hits: u64 = 0,
@@ -20,6 +85,7 @@ priv struct CacheEntry {
 }
 
 pub struct ImmutableCache {
+    admission: CacheAdmission,
     directory: str,
     budget: u64,
     index: Map<str, u64>,
@@ -90,7 +156,7 @@ priv fn ImmutableCache.sieve_victim(mut cache: ImmutableCache) -> Option<str> {
         }
     }
     while cache.nodes[current].visited {
-        cache.nodes[current].visited = false
+        if !cache.admission.probing() { cache.nodes[current].visited = false }
         current = match cache.nodes[current].prev {
             .Some(prev) => prev
             .None => {
@@ -132,6 +198,7 @@ priv fn ImmutableCache.restore(mut cache: ImmutableCache) -> bool
 
 pub fn ImmutableCache.open(directory: str, max_bytes: u64) -> ImmutableCache needs { std.sys.Fs } {
     let cache = ImmutableCache {
+        admission: CacheAdmission.new(),
         directory: directory.clone(), budget: max_bytes,
         index: Map.new(), nodes: [], free: [],
         head: .None, tail: .None, hand: .None,
@@ -147,7 +214,11 @@ priv fn ImmutableCache.store(mut cache: ImmutableCache, name: str, data: Vec<u8>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(cache.directory)?
     if std.sys.Fs.stat(cache.directory)?.kind != .Dir { return }
-    if cache.index.contains(name) && !cache.discard(name)? { return }
+    if cache.index.contains(name) {
+        // A repaired file can grow beyond its restored size. Allow normal eviction.
+        cache.admission.probes = 0
+        if !cache.discard(name)? { return }
+    }
     let path = std.path.join(cache.directory, name)
     if std.sys.Fs.exists(path)? || !cache.reserve(data.len())? { return }
     std.sys.Fs.write_atomic(path, data)?
@@ -170,7 +241,8 @@ pub fn ImmutableCache.read(mut cache: ImmutableCache, scope: str, sha256: str, s
             if (try std.sys.Fs.read(path)) is .Ok(data) {
                 cache.stats.bytes_read += data.len()
                 if data.len() == size && std.enc.hex_32(std.crypto.sha256(data)) == sha256 {
-                    if !cache.nodes[slot].visited { cache.nodes[slot].visited = true }
+                    cache.admission.hit(size, cache.nodes[slot].visited)
+                    cache.nodes[slot].visited = true
                     cache.stats.hits += 1
                     return move data
                 }
@@ -181,6 +253,9 @@ pub fn ImmutableCache.read(mut cache: ImmutableCache, scope: str, sha256: str, s
     let data = origin()?
     cache.stats.origin_bytes += data.len()
     if data.len() != size || std.enc.hex_32(std.crypto.sha256(data)) != sha256 { fail Error.Corrupt }
-    if enabled { cache.store(name, data) ?? () }
+    if enabled && (cache.index.contains(name) ||
+        cache.admission.allow(name, size, cache.stats.resident_bytes, cache.budget)) {
+        cache.store(name, data) ?? ()
+    }
     move data
 }

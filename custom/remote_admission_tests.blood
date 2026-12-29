@@ -1,0 +1,106 @@
+namespace microlytics.custom
+
+test "oversized scans retain verified pages and stop rewriting the disk" {
+    provide { std.sys.MemFs } {
+        let cache = microlytics.core.ImmutableCache.open("scan", 12)
+        for pass in 0..4 {
+            let before = cache.stats()
+            for i in 0..32 {
+                let data = std.bytes.of_str("${100 + i}")
+                assert cache.read(immutable("sales", data), false) { data.clone() }? == data
+                assert cache.stats().resident_bytes <= 12
+            }
+            let after = cache.stats()
+            if pass == 0 {
+                assert after.origin_fetches == 32 && after.resident_bytes == 12
+                assert after.bytes_written <= 24
+            } else {
+                assert after.hits - before.hits == 4 && after.origin_fetches - before.origin_fetches == 28
+                assert after.bytes_written == before.bytes_written && after.evictions == before.evictions
+            }
+        }
+    }
+}
+
+test "pressure bypass and corrupt origins do not train admission, and resident damage is repaired" {
+    provide { std.sys.MemFs } {
+        let cache = microlytics.core.ImmutableCache.open("disk", 3)
+        let data = std.bytes.of_str("abc")
+        let hot = immutable("hot", data)
+        let next = immutable("next", data)
+        assert cache.read(hot, false) { data.clone() }? == data
+        assert cache.read(hot, false) { fail microlytics.core.Error.Missing }? == data
+        assert cache.read(next, true) { data.clone() }? == data
+        assert (try cache.read(next, false) { std.bytes.of_str("bad") }) is .Err(.Corrupt)
+        assert cache.read(next, false) { data.clone() }? == data
+        assert cache.stats().bytes_written == 3 && cache.stats().evictions == 0
+        assert cache.read(next, false) { data.clone() }? == data
+        assert cache.stats().bytes_written == 6 && cache.stats().evictions == 1
+        let path = std.path.join("disk", std.sys.Fs.list("disk")?[0].name)
+        std.sys.write_text(path, "bad")?
+        assert cache.read(next, false) { data.clone() }? == data
+        assert std.sys.Fs.read(path)? == data
+        std.sys.Fs.remove(path)?
+        assert cache.read(next, false) { data.clone() }? == data
+        assert cache.read(next, false) { fail microlytics.core.Error.Missing }? == data
+        assert cache.stats().bytes_written == 12 && cache.stats().resident_bytes == 3
+    }
+}
+
+test "a scan just over capacity counts intervening hits in its reuse distance" {
+    provide { std.sys.MemFs } {
+        let cache = microlytics.core.ImmutableCache.open("disk", 6)
+        let disabled = microlytics.core.ImmutableCache.open_with("off", 0, 0)
+        for pass in 0..6 {
+            let before = cache.stats()
+            for value in ["ab", "cdef", "g"] {
+                let object = immutable("mixed", value)
+                let expected = disabled.read(object, false) { std.bytes.of_str(value) }?
+                assert cache.read(object, false) { std.bytes.of_str(value) }? == expected
+                assert cache.stats().resident_bytes <= 6
+            }
+            if pass >= 3 {
+                assert cache.stats().hits > before.hits && cache.stats().bytes_written == before.bytes_written
+            }
+        }
+        assert disabled.stats().origin_fetches == 18 && !std.sys.Fs.exists("off")?
+    }
+}
+
+test "decoded pages survive scans and follow a new working set through both access paths" {
+    provide { std.sys.MemFs } {
+        let cache = microlytics.core.ImmutableCache.open_with("off", 0, 32)
+        for pass in 0..2 {
+            for i in 0..4 {
+                let column = microlytics.core.Column.Unsigned([i])
+                let page = column.encode_page()?
+                assert cache.read_page(immutable("hot", page), false) { page.clone() }? == column
+            }
+        }
+        assert cache.stats().memory_hits == 4
+        for i in 0..40 {
+            let page = microlytics.core.Column.Unsigned([i]).encode_page()?
+            let value: u64 = cache.with_page(immutable("scan", page), false, { => page.clone() }) { col =>
+                let .Unsigned(values) = col else { fail microlytics.core.Error.Invalid }
+                values[0]
+            }?
+            assert value == i && cache.stats().memory_resident_bytes <= 32
+        }
+        for i in 0..4 {
+            let column = microlytics.core.Column.Unsigned([i])
+            let page = column.encode_page()?
+            assert cache.read_page(immutable("hot", page), false) { fail microlytics.core.Error.Missing }? == column
+        }
+        for pass in 0..3 {
+            let before = cache.stats()
+            for i in 0..4 {
+                let column = microlytics.core.Column.Unsigned([i])
+                let page = column.encode_page()?
+                assert cache.read_page(immutable("next", page), false) { page.clone() }? == column
+            }
+            if pass == 2 { assert cache.stats().memory_hits - before.memory_hits == 4 }
+        }
+        assert cache.stats().memory_evictions == 4 && cache.stats().memory_resident_bytes == 32
+        assert !std.sys.Fs.exists("off")?
+    }
+}

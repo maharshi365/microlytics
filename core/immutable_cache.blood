@@ -14,6 +14,7 @@ priv struct MemoryPageEntry {
 
 pub struct ImmutableCache {
     inner: microlytics.storage.ImmutableCache,
+    memory_admission: microlytics.storage.CacheAdmission,
     memory_budget: u64,
     memory_index: Map<str, u64>,
     memory_nodes: Vec<MemoryPageEntry>,
@@ -37,6 +38,7 @@ pub fn ImmutableCache.open_with(directory: str, disk_bytes: u64, memory_bytes: u
     -> ImmutableCache needs { std.sys.Fs } {
     ImmutableCache {
         inner: microlytics.storage.ImmutableCache.open(directory, disk_bytes),
+        memory_admission: microlytics.storage.CacheAdmission.new(),
         memory_budget: memory_bytes,
         memory_index: Map.new(),
         memory_nodes: [],
@@ -120,7 +122,7 @@ priv fn ImmutableCache.memory_sieve_victim(mut cache: ImmutableCache) -> Option<
         }
     }
     while cache.memory_nodes[current].visited {
-        cache.memory_nodes[current].visited = false
+        if !cache.memory_admission.probing() { cache.memory_nodes[current].visited = false }
         current = match cache.memory_nodes[current].prev {
             .Some(prev) => prev
             .None => {
@@ -201,7 +203,8 @@ pub fn ImmutableCache.read_page(mut cache: ImmutableCache, object: ImmutableObje
     let key = if use_memory { memory_key(object) } else { "" }
     if use_memory {
         if cache.memory_index.lookup(key) is .Some(slot) {
-            if !cache.memory_nodes[slot].visited { cache.memory_nodes[slot].visited = true }
+            cache.memory_admission.hit(cache.memory_nodes[slot].size, cache.memory_nodes[slot].visited)
+            cache.memory_nodes[slot].visited = true
             cache.memory_hits += 1
             return cache.memory_nodes[slot].column.clone()
         }
@@ -210,7 +213,8 @@ pub fn ImmutableCache.read_page(mut cache: ImmutableCache, object: ImmutableObje
     let column = Column.decode_page(data)?
     if use_memory {
         let size = column_memory_bytes(column)
-        if size <= cache.memory_budget {
+        if size <= cache.memory_budget && cache.memory_admission.allow(key, size,
+            cache.memory_resident_bytes, cache.memory_budget) {
             let _ = cache.admit_memory_slot(move key, column.clone(), size)
         }
     }
@@ -226,7 +230,8 @@ pub fn ImmutableCache.with_page<T>(mut cache: ImmutableCache, object: ImmutableO
     let key = if use_memory { memory_key(object) } else { "" }
     if use_memory {
         if cache.memory_index.lookup(key) is .Some(slot) {
-            if !cache.memory_nodes[slot].visited { cache.memory_nodes[slot].visited = true }
+            cache.memory_admission.hit(cache.memory_nodes[slot].size, cache.memory_nodes[slot].visited)
+            cache.memory_nodes[slot].visited = true
             cache.memory_hits += 1
             return visit(cache.memory_nodes[slot].column)?
         }
@@ -235,7 +240,8 @@ pub fn ImmutableCache.with_page<T>(mut cache: ImmutableCache, object: ImmutableO
     let column = Column.decode_page(data)?
     if use_memory {
         let size = column_memory_bytes(column)
-        if size <= cache.memory_budget {
+        if size <= cache.memory_budget && cache.memory_admission.allow(key, size,
+            cache.memory_resident_bytes, cache.memory_budget) {
             if cache.admit_memory_slot(move key, move column, size) is .Some(slot) {
                 return visit(cache.memory_nodes[slot].column)?
             }
