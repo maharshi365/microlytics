@@ -1,0 +1,82 @@
+namespace microlytics.remote
+
+priv fn mock_sales_head(manifest: str, parent: str) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let path = "heads/tables/${digest("sales")}"
+    let headers = http.ClientHeaders.new()
+    headers.set("etag", "\"$manifest\"")?
+    http.ClientStubCtrl.add_route(http.StubRoute {
+        method: .Some(.Get), matcher: .Exact { path: "/tests/$path" },
+        reply: .Ok { status: 200, headers, body: std.bytes.of_str("v1 $path $parent $manifest") },
+    })
+}
+
+test "workers keep the coordinator pin after publication and fetch disjoint ranges once" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), std.sys.MemFs } {
+        let b = test_bucket()
+        let engine = microlytics.core.Engine.open("writer")?
+        defer microlytics.core.Engine.close(move engine)?
+        engine.create("sales", microlytics.core.TableSpec.new().column("units", .UInt64))?
+        let batches: Vec<Vec<u64>> = [[4, 7], [10, 15]]
+        for values in batches {
+            engine.append("sales", microlytics.core.RecordBatch { columns: [.Unsigned(values.clone())] })?
+        }
+        let packs: Vec<Vec<u8>> = []
+        let bytes = engine.export_table("sales") { _key, data => packs.push(data.to_vec()) }?
+        let manifest = digest(bytes)
+        let path = "/tests/objects/tables/$manifest"
+        mock_sales_head(manifest, "-")?
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path.clone() }, 200, bytes.clone())
+        let coordinator = open_table(b, "sales", "coordinator")?
+        let sql = "SELECT sum(units) FROM sales"
+        let plan = coordinator.parallel_plan(sql, 2)?
+        assert plan.tasks() == 2
+
+        engine.append("sales", microlytics.core.RecordBatch { columns: [.Unsigned([100])] })?
+        let latest = engine.export_table("sales") { _key, _data => () }?
+        http.ClientStubCtrl.clear_routes()
+        mock_sales_head(digest(latest), coordinator.head.version)?
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/tests/objects/tables/${digest(latest)}" }, 200, move latest)
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path.clone() }, 200, move bytes)
+        assert open_table(b, "sales", "current")?.head.manifest != coordinator.head.manifest
+        for data in packs {
+            let headers = http.ClientHeaders.new()
+            headers.set("Content-Range", "bytes 0-${data.len() - 1}/${data.len()}")?
+            http.ClientStubCtrl.add_route(http.StubRoute {
+                method: .Some(.Get), matcher: .Exact { path: "/tests/objects/tables/${digest(data)}" },
+                reply: .Ok { status: 206, headers, body: data.clone() },
+            })
+        }
+        let partials: Vec<str> = []
+        let fetched = Set.new<str>()
+        for id in 0..plan.tasks() {
+            http.ClientStubCtrl.clear_requests()
+            let worker = open_pinned_table(b, "SALES", coordinator.head.manifest, "worker-$id")?
+            let cold = worker.partition(sql, 2, id)?
+            let warm = worker.partition(sql, 2, id)?
+            assert warm.partial == cold.partial
+            assert warm.data_gets == 0 && warm.data_bytes == 0 && warm.cache_hits == 1
+            assert cold.data_gets == 1 && cold.cache_hits == 0 && cold.data_bytes > 0
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 2 && sent[0].url.ends_with(path)
+            assert sent[1].headers.get("range") == .Some("bytes=0-${cold.data_bytes - 1}")
+            assert fetched.insert(sent[1].url.clone())
+            partials.push(move cold.partial)
+        }
+        assert plan.finish(partials)? == [["36"]]
+    }
+}
+
+test "pinned reader rejects invalid worker settings and a manifest for another table" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), std.sys.MemFs } {
+        let b = test_bucket()
+        let (_, manifest, _, _) = publish_sales(b)?
+        http.ClientStubCtrl.clear_requests()
+        assert try { open_pinned_table(b, "daily_sales", manifest, " ")?; false }
+            catch { Remote.Config => true, _ => ? }
+        assert try { open_pinned_table(b, "daily_sales", "../bad", "worker")?; false }
+            catch { Remote.Config => true, _ => ? }
+        assert http.ClientStubCtrl.request_count() == 0
+        assert try { open_pinned_table(b, "other", manifest, "worker")?; false }
+            catch { Remote.Damaged => true, _ => ? }
+    }
+}
