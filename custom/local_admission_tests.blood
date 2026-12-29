@@ -1,0 +1,111 @@
+namespace microlytics.custom
+
+test "local scans retain decoded pages across passes larger than the budget" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open_with("passes", microlytics.core.EngineOptions {
+            page_cache_bytes: 32
+        })?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("samples", microlytics.core.TableSpec.new().column("v", .Int64))?
+        for i in 1..=8 {
+            db.append("samples", microlytics.core.RecordBatch { columns: [.Signed([i.to_i64()])] })?
+        }
+        for pass in 0..5 {
+            assert db.sql("SELECT SUM(v) FROM samples")? == [["36"]]
+            let stats = db.stats()
+            assert stats.pages_read == 8 && stats.bytes_read > 0
+            if pass == 0 { assert stats.page_cache_hits == 0 }
+            else { assert stats.page_cache_hits >= 2 && stats.page_cache_hits <= 4 }
+        }
+    }
+}
+
+test "local hot pages survive a one-pass scan and yield to a new working set" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open_with("shift", microlytics.core.EngineOptions {
+            page_cache_bytes: 32
+        })?
+        defer microlytics.core.Engine.close(move db)?
+        let spec = microlytics.core.TableSpec.new().column("v", .Int64)
+        for table in ["hot", "stream", "replacement"] { db.create(table, spec)? }
+        for i in 1..=4 {
+            db.append("hot", microlytics.core.RecordBatch { columns: [.Signed([i.to_i64()])] })?
+            db.append("replacement", microlytics.core.RecordBatch { columns: [.Signed([-i.to_i64()])] })?
+        }
+        for _ in 0..32 {
+            db.append("stream", microlytics.core.RecordBatch { columns: [.Signed([9])] })?
+        }
+        let hot = "SELECT SUM(v) FROM hot"
+        assert db.sql(hot)? == [["10"]]
+        assert db.sql(hot)? == [["10"]]
+        assert db.stats().page_cache_hits == 4 && db.stats().bytes_read == 0
+        assert db.sql("SELECT SUM(v) FROM stream")? == [["288"]]
+        assert db.stats().page_cache_hits == 0
+        assert db.sql(hot)? == [["10"]]
+        assert db.stats().page_cache_hits == 4 && db.stats().bytes_read == 0
+        for _ in 0..3 { assert db.sql("SELECT SUM(v) FROM replacement")? == [["-10"]] }
+        assert db.stats().page_cache_hits == 4 && db.stats().bytes_read == 0
+        assert db.sql(hot)? == [["10"]]
+        assert db.stats().page_cache_hits == 0 && db.stats().bytes_read > 0
+    }
+}
+
+test "local admission can leave a hot cache for a larger scan with no short reuse" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open_with("pressure", microlytics.core.EngineOptions {
+            page_cache_bytes: 32
+        })?
+        defer microlytics.core.Engine.close(move db)?
+        let spec = microlytics.core.TableSpec.new().column("v", .Int64)
+        db.create("old", spec)?
+        db.create("recent", spec)?
+        db.append("old", microlytics.core.RecordBatch { columns: [.Signed([1, 2, 3, 4])] })?
+        for _ in 0..8 {
+            db.append("recent", microlytics.core.RecordBatch { columns: [.Signed([5])] })?
+        }
+        for _ in 0..2 { assert db.sql("SELECT SUM(v) FROM old")? == [["10"]] }
+        assert db.stats().page_cache_hits == 1
+        let hits: u64 = 0
+        for _ in 0..10 {
+            assert db.sql("SELECT SUM(v) FROM recent")? == [["40"]]
+            hits += db.stats().page_cache_hits
+        }
+        assert hits > 0
+    }
+}
+
+test "local pressure respects pins, oversized pages, zero budget and table recreation" {
+    provide { std.sys.MemFs } {
+        let budgets: Vec<u64> = [0, 16]
+        for budget in budgets {
+            let db = microlytics.core.Engine.open_with("pins$budget", microlytics.core.EngineOptions {
+                page_cache_bytes: budget
+            })?
+            defer microlytics.core.Engine.close(move db)?
+            let spec = microlytics.core.TableSpec.new().column("a", .Int64)
+                .column("b", .Int64).column("c", .Int64)
+            db.create("wide", spec)?
+            db.append("wide", microlytics.core.RecordBatch { columns: [
+                .Signed([1]), .Signed([2]), .Signed([3])
+            ] })?
+            db.create("large", microlytics.core.TableSpec.new().column("v", .Int64))?
+            db.append("large", microlytics.core.RecordBatch { columns: [.Signed([4, 5, 6])] })?
+            for pass in 0..3 {
+                assert db.sql("SELECT SUM(a), SUM(b), SUM(c) FROM wide")? == [["1", "2", "3"]]
+                let expected = if pass == 0 { 0 } else { budget / 8 }
+                assert db.stats().page_cache_hits == expected && db.stats().bytes_read > 0
+                assert db.sql("SELECT SUM(v) FROM large")? == [["15"]]
+                assert db.stats().page_cache_hits == 0 && db.stats().bytes_read > 0
+            }
+            db.drop_table("wide")?
+            db.create("wide", spec)?
+            db.append("wide", microlytics.core.RecordBatch { columns: [
+                .Signed([7]), .Signed([8]), .Signed([9])
+            ] })?
+            assert db.sql("SELECT SUM(a), SUM(b) FROM wide")? == [["7", "8"]]
+            assert db.stats().page_cache_hits == 0
+            assert db.sql("SELECT SUM(a), SUM(b) FROM wide")? == [["7", "8"]]
+            assert db.stats().page_cache_hits == budget / 8
+        }
+    }
+}

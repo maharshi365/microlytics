@@ -72,6 +72,8 @@ priv struct EnginePageCache {
     nodes: Vec<EnginePageEntry>
     free: Vec<u64>
     pinned_slots: Vec<u64>
+    pinned_bytes: u64 = 0
+    admission: LocalAdmission
     head: Option<u64>
     tail: Option<u64>
     hand: Option<u64>
@@ -85,6 +87,7 @@ priv fn page_cache_new(budget: u64) -> EnginePageCache {
         nodes: [],
         free: [],
         pinned_slots: [],
+        admission: local_admission_new(),
         head: .None,
         tail: .None,
         hand: .None,
@@ -97,6 +100,8 @@ priv fn page_cache_clear(mut cache: EnginePageCache) {
     cache.nodes = []
     cache.free = []
     cache.pinned_slots = []
+    cache.pinned_bytes = 0
+    cache.admission = local_admission_new()
     cache.head = .None
     cache.tail = .None
     cache.hand = .None
@@ -105,10 +110,16 @@ priv fn page_cache_clear(mut cache: EnginePageCache) {
 
 priv fn page_cache_lookup_and_pin(mut cache: EnginePageCache, key: str) -> Option<u64> {
     if cache.budget == 0 { return .None }
-    let .Some(slot) = cache.index.lookup(key) else { return .None }
+    let .Some(slot) = cache.index.lookup(key) else {
+        cache.admission.pending = key.clone()
+        return .None
+    }
+    advance_history(mut cache.admission, cache.nodes[slot].size, cache.budget)
+    cache.admission.miss_windows = 0
     if !cache.nodes[slot].visited { cache.nodes[slot].visited = true }
     if !cache.nodes[slot].pinned {
         cache.nodes[slot].pinned = true
+        cache.pinned_bytes += cache.nodes[slot].size
         cache.pinned_slots.push(slot)
     }
     .Some(slot)
@@ -164,7 +175,8 @@ priv fn page_cache_unlink_slot(mut cache: EnginePageCache, slot: u64) {
 }
 
 priv fn page_cache_make_room(mut cache: EnginePageCache, size: u64) -> bool {
-    if cache.budget == 0 || size > cache.budget { return false }
+    if cache.budget == 0 || size > cache.budget - cache.pinned_bytes { return false }
+    if !local_admit(mut cache, size) { return false }
     while cache.resident_bytes > cache.budget - size {
         let .Some(victim) = page_cache_sieve_victim(mut cache) else { return false }
         page_cache_unlink_slot(mut cache, victim)
@@ -177,6 +189,7 @@ priv fn page_cache_insert_pinned(mut cache: EnginePageCache, move key: str, move
         cache.nodes[existing].visited = true
         if !cache.nodes[existing].pinned {
             cache.nodes[existing].pinned = true
+            cache.pinned_bytes += cache.nodes[existing].size
             cache.pinned_slots.push(existing)
         }
         return existing
@@ -201,6 +214,7 @@ priv fn page_cache_insert_pinned(mut cache: EnginePageCache, move key: str, move
     cache.head = .Some(slot)
     cache.index.insert(move key_copy, slot)
     cache.pinned_slots.push(slot)
+    cache.pinned_bytes += size
     cache.resident_bytes += size
     slot
 }
@@ -210,6 +224,7 @@ priv fn page_cache_unpin_all(mut cache: EnginePageCache) {
         if slot < cache.nodes.len() { cache.nodes[slot].pinned = false }
     }
     cache.pinned_slots.clear()
+    cache.pinned_bytes = 0
 }
 
 @derive(Copy)

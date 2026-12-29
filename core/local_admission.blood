@@ -1,0 +1,58 @@
+namespace microlytics.core
+
+// Keep only keys of bypassed pages. Two windows let a second touch cross a
+// boundary without making a scan twice the cache size look like reuse.
+priv struct LocalAdmission {
+    pending: str = ""
+    offset: u64 = 0
+    previous: Map<str, u64>
+    current: Map<str, u64>
+    probe: bool = true
+    miss_windows: u64 = 0
+}
+
+priv fn local_admission_new() -> LocalAdmission {
+    LocalAdmission { previous: Map.new(), current: Map.new() }
+}
+
+priv fn advance_history(mut history: LocalAdmission, size: u64, budget: u64) {
+    let remaining = budget - history.offset
+    if size < remaining {
+        history.offset += size
+        return
+    }
+    history.previous = std.mem.replace(mut history.current, Map.new())
+    history.offset = size - remaining
+    history.probe = true
+    if history.miss_windows <= 8 { history.miss_windows += 1 }
+}
+
+priv fn local_admit(mut cache: EnginePageCache, size: u64) -> bool {
+    // Lookup and decode are synchronous. Only decode knows the byte charge.
+    let key = std.mem.take(mut cache.admission.pending)
+    advance_history(mut cache.admission, size, cache.budget)
+    if cache.resident_bytes <= cache.budget - size { return true }
+    let offset = cache.admission.offset
+    if cache.admission.current.contains(key) { return true }
+    if cache.admission.previous.lookup(key) is .Some(last) && last >= offset { return true }
+
+    // A disjoint scan larger than the cache never shows short reuse. After
+    // eight budgets without a hit, let SIEVE age even a fully visited cache.
+    if cache.admission.miss_windows > 8 {
+        cache.admission.miss_windows = 0
+        cache.admission.probe = false
+        return true
+    }
+    // Give a new stream one trial per window if one cold page can pay for
+    // it. A single-page cache would cycle on every request.
+    if cache.admission.probe && cache.index.len() > 1 && cache.head is .Some(head) &&
+        !cache.nodes[head].visited && !cache.nodes[head].pinned && cache.nodes[head].size >= size {
+        cache.admission.probe = false
+        return true
+    }
+    // Bound metadata even for streams of single-row Boolean pages.
+    if cache.admission.current.len() < 65536 {
+        cache.admission.current.insert(move key, offset)
+    }
+    false
+}
