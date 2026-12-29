@@ -1,0 +1,18 @@
+{
+  "revision": "cb4612030073ce5afb3f2ca6ec1cc58d45230260",
+  "listing": "https://datasets.clickhouse.com/?prefix=hits_compatible/athena_partitioned/",
+  "listingHash": "1d6c189d39d5c7b9860cf077eb058816ca9873366afbbf3511270f1e9aead8c8",
+  "rows": 100000,
+  "chunkRows": 100000,
+  "sources": [
+    {
+      "url": "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_0.parquet",
+      "bytes": 122446530,
+      "etag": "843c108848a3929260d44588b39ec1b6-6",
+      "sha256": "fa134fe101e68324e0de851146fda69624f5cbb707d387141d1c2a88a219a16d",
+      "pinnedSha256": true,
+      "rows": 1000000,
+      "selected": 100000
+    }
+  ]
+}

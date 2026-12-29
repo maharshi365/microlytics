@@ -1,0 +1,99 @@
+{
+  "revision": "cb4612030073ce5afb3f2ca6ec1cc58d45230260",
+  "listing": "https://datasets.clickhouse.com/?prefix=hits_compatible/athena_partitioned/",
+  "listingHash": "1d6c189d39d5c7b9860cf077eb058816ca9873366afbbf3511270f1e9aead8c8",
+  "rows": 10000000,
+  "chunkRows": 100000,
+  "sources": [
+    {
+      "url": "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_0.parquet",
+      "bytes": 122446530,
+      "etag": "843c108848a3929260d44588b39ec1b6-6",
+      "sha256": "fa134fe101e68324e0de851146fda69624f5cbb707d387141d1c2a88a219a16d",
+      "pinnedSha256": true,
+      "rows": 1000000,
+      "selected": 1000000
+    },
+    {
+      "url": "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_1.parquet",
+      "bytes": 174965044,
+      "etag": "1f5da68e097309811a675c849491ac48-9",
+      "sha256": "04f5af123af25d9a6e65584b8fd166fb9b651da11c777ed51379a79bcd52bee3",
+      "pinnedSha256": true,
+      "rows": 1000000,
+      "selected": 1000000
+    },
+    {
+      "url": "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_2.parquet",
+      "bytes": 230595491,
+      "etag": "6fb3dd8baa68a0cacd5330fdb021bc95-12",
+      "sha256": "089abaab27e608d1c201cdad0ef7b9e1cb8e84e662745d3e3a4372a7780d0ae0",
+      "pinnedSha256": true,
+      "rows": 1000000,
+      "selected": 1000000
+    },
+    {
+      "url": "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_3.parquet",
+      "bytes": 192507052,
+      "etag": "26c4347854a6e0cab56b8ed1e46c933d-10",
+      "sha256": "c28da906c92ee840400c52e29da1d50a9fd622911c8515b9ae30823bc72f2200",
+      "pinnedSha256": true,
+      "rows": 1000000,
+      "selected": 1000000
+    },
+    {
+      "url": "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_4.parquet",
+      "bytes": 140929275,
+      "etag": "08710af5f9d2443a049457007355811b-7",
+      "sha256": "42d8d0190a98a7b63a89461d13eec0d7cded44c34969d65c73bdb3fc3a5fc7ac",
+      "pinnedSha256": true,
+      "rows": 1000000,
+      "selected": 1000000
+    },
+    {
+      "url": "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_5.parquet",
+      "bytes": 122286439,
+      "etag": "97914c49cf08628e86aa6cf3177ca552-6",
+      "sha256": "0e00d3cdf0a0f6ccb5cbc78a2b241bf226725eb9a971bf82cda20d1d6e676e2f",
+      "pinnedSha256": true,
+      "rows": 1000000,
+      "selected": 1000000
+    },
+    {
+      "url": "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_6.parquet",
+      "bytes": 122927935,
+      "etag": "717f408ca728b2df0eb9d122c95a9737-6",
+      "sha256": "c96da6182478ec20035f14d67f51f4891fb6a3eb6913d5d465053aa2bf266226",
+      "pinnedSha256": true,
+      "rows": 1000000,
+      "selected": 1000000
+    },
+    {
+      "url": "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_7.parquet",
+      "bytes": 123902333,
+      "etag": "a12b845970b16f05dfa43c6c1538d503-7",
+      "sha256": "174d3dc0374ec5b369b7346a0096b6dc6a41502d6704212463962af8e9458b46",
+      "pinnedSha256": true,
+      "rows": 1000000,
+      "selected": 1000000
+    },
+    {
+      "url": "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_8.parquet",
+      "bytes": 122735269,
+      "etag": "1f3ea81d076f564895541d10245549d1-6",
+      "sha256": "0132c8c1be5a7d982fda1a165ab279cec7634ef1bb23131cf727da8278f0ec98",
+      "pinnedSha256": true,
+      "rows": 1000000,
+      "selected": 1000000
+    },
+    {
+      "url": "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_9.parquet",
+      "bytes": 133629314,
+      "etag": "77eba1b3ed29be320d665f4c68ef32d4-7",
+      "sha256": "a22bc7656b744537f259fe018f25bc52c4b06ecebd3ac96268fa2cb63f745f3f",
+      "pinnedSha256": true,
+      "rows": 1000000,
+      "selected": 1000000
+    }
+  ]
+}

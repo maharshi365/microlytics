@@ -1,0 +1,72 @@
+{
+  "revision": "1a0ce2179bb2633ae52caf0669005c2668b3e672",
+  "source": "git archive",
+  "dirty": false,
+  "microlyticsPath": "Engine.sql",
+  "clickbench": "cb4612030073ce5afb3f2ca6ec1cc58d45230260",
+  "started": "2026-12-29T00:59:42.947Z",
+  "finished": "2026-12-29T01:02:39.482Z",
+  "verified": true,
+  "versions": {
+    "bun": "1.5.0"
+  },
+  "runtime": "native",
+  "cpuList": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
+  "timeoutSeconds": 5400,
+  "queryTimeoutSeconds": 5400,
+  "cpu": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+  "cpuQuota": 16,
+  "memoryGiB": 96,
+  "memoryMode": "hard limit and RSS watchdog",
+  "dataset": "ClickBench hits, first rows in file order",
+  "rows": 1000000,
+  "columns": 105,
+  "queries": 43,
+  "tries": 3,
+  "startupTries": 3,
+  "concurrent": false,
+  "timezone": "UTC",
+  "clickhouse": {
+    "max_threads": 16,
+    "use_query_cache": 0,
+    "format": "JSONCompactStringsEachRow",
+    "engine": "MergeTree"
+  },
+  "caveats": [
+    "Engine.sql on every request; typed 10,000-row imports. Try 1 after restart, tries 2 and 3 warm.",
+    "Native run, no ranking. Sequential processes in one systemd unit, ClickHouse first.",
+    "Restart before each query; OS cache retained. No cache drops or global sync.",
+    "Startup is the driver median of three readiness measurements after import.",
+    "HTTP seconds include fetch through response.text(), excluding parsing, result capture and verification.",
+    "ClickHouse Q4 uses AVG(toInt128(UserID)) to prevent Int64 overflow.",
+    "Load includes schema and import from different JSON layouts. Microlytics imports offline before server start.",
+    "Storage sums regular file lengths in the table or database directory, including WAL and inactive parts.",
+    "250 ms RSS samples can miss peaks and count shared pages twice. Total includes client processes."
+  ],
+  "engines": {
+    "clickhouse": {
+      "exitCode": 0,
+      "verified": true,
+      "inputBytes": 1109488459,
+      "bun": "1.5.0",
+      "clickhouseVersion": "25.8.33.6",
+      "loadSeconds": 7.659,
+      "startupSeconds": 0.338,
+      "storageBytes": 117505735,
+      "peakRssKiB": 1962460,
+      "peakServerRssKiB": 1377112
+    },
+    "microlytics": {
+      "exitCode": 0,
+      "verified": true,
+      "inputBytes": 1108513579,
+      "bun": "1.5.0",
+      "analyticsSha256": "c418744d7dd070a4233585e26c9756749958c460847c1e5d3fee583fc33f72dd",
+      "loadSeconds": 7.066,
+      "startupSeconds": 0.055,
+      "storageBytes": 81820386,
+      "peakRssKiB": 578100,
+      "peakServerRssKiB": 286320
+    }
+  }
+}
