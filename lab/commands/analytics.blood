@@ -222,11 +222,25 @@ priv fn close_engine(move store: std.sync.Mutex<microlytics.core.Engine>) needs 
 }
 
 priv fn serve(path: str, table: str, use_engine: bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Poll }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Poll, std.sys.Env }
     fails { std.sys.IoError, kv.Error, microlytics.core.Error, http.RouteConflict } {
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer std.sys.Signals.close(move signals)?
     if use_engine {
+        if std.sys.Env.var("BENCH_ENGINE_TRACE") is .Some(trace) {
+            if !std.path.OsPath.from_str(trace).is_absolute() {
+                fail std.sys.IoError { kind: .Invalid, path: "BENCH_ENGINE_TRACE" }
+            }
+            let store = std.sync.Mutex.new(TraceStore { engine: microlytics.core.Engine.open(path)? })
+            defer close_trace(move store)?
+            let _ = store.with { mut state => state.engine.snapshot(table)? }
+            let listener = http.listen(8080)?
+            defer std.sys.Net.close(move listener)?
+            provide { TraceApp(store, trace) } {
+                http.serve_on_signals(listener, signals, http.ServeOptions {}) { _now => .Continue }?
+            }
+            return
+        }
         let store = std.sync.Mutex.new(microlytics.core.Engine.open(path)?)
         defer close_engine(move store)?
         let _ = store.with { mut engine => engine.snapshot(table)? }

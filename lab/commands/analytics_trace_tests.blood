@@ -1,0 +1,69 @@
+namespace microlytics.lab.analytics
+
+test "engine trace refuses relative output paths at startup" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Signals.Test, PendingTerm, EphemeralListener } {
+            std.sys.Env.Test.set("BENCH_ENGINE_TRACE", "relative.jsonl")
+            assert try { serve("db", "hits", true)?; false } catch {
+                std.sys.IoError { kind, .. } => kind == .Invalid
+                _ => ?
+            }
+        }
+    }
+}
+
+test "engine trace appends successful SQL stats, links trials and omits payloads" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 37 })
+        std.sys.write_text("input.json", r#"{"names":["n"],"kinds":["int"],"columns":[["987654321"]]}"#)?
+        import_engine("db", "hits", "input.json")?
+        for run in 0..2 {
+            let store = std.sync.Mutex.new(TraceStore { engine: microlytics.core.Engine.open("db")? })
+            defer close_trace(move store)?
+            provide { TraceApp(store, "/trace.jsonl") } {
+                assert http.call(.Get, "/health").status == 200
+                assert http.call(.Post, "/sql", "", "SELECT n FROM hits").status == 400
+                assert http.call_req(http.TestReq.post("/sql").header("X-Bench-Query-Id", "44")
+                    .body_text("SELECT n FROM hits")).status == 400
+                assert http.call_req(http.TestReq.post("/sql").header("X-Bench-Query-Id", "1")
+                    .body_text("bad sql")).status == 400
+                for _ in 0..2 {
+                    let result = http.call_req(http.TestReq.post("/sql").header("X-Bench-Query-Id", "${run + 1}")
+                        .body_text("SELECT n FROM hits"))
+                    assert result.status == 200 && result.body_text()? == r#"[["987654321"]]"#
+                }
+                let empty = http.call_req(http.TestReq.post("/sql").header("X-Bench-Query-Id", "43")
+                    .body_text("SELECT n FROM hits WHERE n < 0"))
+                assert empty.status == 200 && empty.body_text()? == "[]"
+            }
+        }
+        let text = std.sys.Fs.read_text("/trace.jsonl")?
+        assert !text.contains("SELECT") && !text.contains("987654321") && !text.contains("/trace")
+        let lines = text.trim().lines()
+        assert lines.len() == 6
+        let cold = std.json.decode<EngineTrace>(lines[0])?
+        assert cold.query_id == 1 && cold.ordinal == 1 && cold.elapsed_ns == 37 && cold.rows_returned == 1
+        assert cold.page_cache_misses == 1 && cold.page_cache_hits == 0 && cold.bytes_read > 0
+        let warm = std.json.decode<EngineTrace>(lines[1])?
+        assert warm.ordinal == 2 && warm.page_cache_hits == 1 && warm.page_cache_misses == 0 && warm.bytes_read == 0
+        let skipped = std.json.decode<EngineTrace>(lines[2])?
+        assert skipped.ordinal == 3 && skipped.rows_returned == 0 && skipped.bounds_read == 1
+        assert skipped.batches_visited == 1 && skipped.batches_skipped == 1 && skipped.page_cache_hits == 0
+        let next = std.json.decode<EngineTrace>(lines[3])?
+        assert next.ordinal == 1 && next.query_id == 2
+    }
+}
+
+test "engine trace reports logging failure without returning query data" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("input.json", r#"{"names":["n"],"kinds":["int"],"columns":[["987654321"]]}"#)?
+        import_engine("db", "hits", "input.json")?
+        let store = std.sync.Mutex.new(TraceStore { engine: microlytics.core.Engine.open("db")? })
+        defer close_trace(move store)?
+        provide { TraceApp(store, "/missing/trace.jsonl") } {
+            let result = http.call_req(http.TestReq.post("/sql").header("X-Bench-Query-Id", "1")
+                .body_text("SELECT n FROM hits"))
+            assert result.status == 500 && result.body_text()? == "Engine trace write failed\n"
+        }
+    }
+}
