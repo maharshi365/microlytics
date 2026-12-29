@@ -1,0 +1,32 @@
+{
+  "format_version": 1,
+  "environment": "Local Docker on Windows, Linux x86-64 containers, rustfs/rustfs:1.0.0, Bun 1.5.0, Blood 0.0.25. Docker reported 20 CPUs and 16668856320 bytes of memory.",
+  "resources": "Docker CPU quotas: store 1, writer and ordinary reader 2 each, coordinator 0.5, worker pool 2 total divided equally (2, 1 or 0.5 per worker). The coordinator is additional to the pool. Docker supported CPU quotas but discarded the requested 512 MiB per-container memory limits.",
+  "repetitions": 3,
+  "workload": "32 batches of 32768 rows with Int64 shard and units columns. For zero-based global row i, units = (i*i*48271 + 12345) % 2147483647.",
+  "sql": "SELECT COUNT(*), SUM(units) FROM sales",
+  "expected_answer": [["1048576", "1125221731806375"]],
+  "snapshot_manifest": "8c55da1d295475af11438c82d7541156ae443c2b9b1ad4003c3ca523f705e3f0",
+  "scenarios": "One writer published the snapshot. Each repetition ran the ordinary reader, then 1, 2 and 4 workers in that order. Each distributed trial launched a new coordinator to pin and plan, then fresh worker containers with private caches. Workers opened the pinned manifest, waited for dispatch and scanned disjoint contiguous batches. The host relayed compact JSON partials to the coordinator for merging. Each cold query had one warm repeat on the same readers.",
+  "microlytics.jsonl": {
+    "command": "bun lab/parallel_scan.ts",
+    "source": "Detached 8f7c162 plus only lab/parallel_scan.ts and lab/commands/parallel_scan.blood, copied before they were committed in cb9739f. The tree below was reconstructed from the matching committed files. It excludes 719c337: the ordinary reader used sql_cached and workers used run_partition with individual range reads.",
+    "source_tree": "1d926064346e0bda1504c192541504c21e19e7ef",
+    "source_commands": [
+      "git worktree add --detach <temporary-worktree> 8f7c16218a4f5cd343a22e483cf064052e139993",
+      "cd <temporary-worktree>",
+      "git restore --source=cb9739f3b390e5c1e880b8595be539acded2c874 --staged --worktree -- lab/parallel_scan.ts lab/commands/parallel_scan.blood",
+      "git write-tree",
+      "bun lab/parallel_scan.ts > <temporary-output>.jsonl"
+    ],
+    "capture_mtime_utc": "2026-12-29T00:24:46.8297539Z",
+    "sha256": "2581a0e2593e5480f44cae869a582636e9fa39fcf90048ade39725cdd0f90f65",
+    "records": 12,
+    "samples": 24,
+    "layout": "One line per trial with cold and warm results. single contains the ordinary reader. Distributed lines contain count, plan, per-worker startup_ns and open_ns arrays, and both passes. partial_bytes counts serialized aggregate payloads before JSON transport framing.",
+    "timing": "All durations are nanoseconds. Cold wall time starts before the first docker run and ends on receipt of the answer. Warm wall starts at repeat dispatch. Both exclude teardown. single elapsed_ns measures SQL alone. coordinator_wall_ns includes launch, metadata open and planning. startup_ns runs from pool launch to each worker's first stdout signal before metadata open. launch_to_ready_ns includes all worker opens. dispatch_to_partials_ns includes transport and the slowest worker. Worker elapsed_ns measures partition execution including local planning. merge_ns measures finish alone; merge_roundtrip_ns includes transport.",
+    "overlap": "Worker start_ns is a decimal string from the shared Linux monotonic clock. common_overlap_ns measures the intersection of all task intervals, clamped to zero for disjoint intervals or one worker. skew_ns is the slowest minus fastest task duration. Overlap includes I/O waits.",
+    "validation": "Blood check, lint and six focused tests passed. All 24 answers matched the fixture and ordinary reader. Each cold pass read 4106429 encoded bytes in 32 data GETs with zero hits. Each warm pass had 32 hits and no data GETs. All 2- and 4-worker passes overlapped.",
+    "caveats": "Cold applies to reader caches. The image was built and RustFS was ready before timing. RustFS and OS caches persisted. Data counters exclude metadata requests. Local Docker CLI startup and host load affect wall time. Three fixed-order repetitions on one host cannot predict cloud latency or isolate CPU speedup."
+  }
+}
