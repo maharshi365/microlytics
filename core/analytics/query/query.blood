@@ -374,7 +374,7 @@ priv fn engine_prune_batch_filters(mut engine: Engine, plan: QueryPlan, q: Query
 }
 
 priv fn engine_visit_columns(mut engine: Engine, plan: QueryPlan, q: Query,
-    each: ([EnginePageEntry], [Column], [ColumnRef], u64, Option<[u64]>) -> bool fails E)
+    each: (u64, [EnginePageEntry], [Column], [ColumnRef], u64, Option<[u64]>) -> bool fails E)
     needs { std.sys.Fs } fails { kv.Error, Error, E } {
     page_cache_unpin_all(mut engine.page_cache)
     engine.last = QueryStats {}
@@ -441,7 +441,7 @@ priv fn engine_visit_columns(mut engine: Engine, plan: QueryPlan, q: Query,
         remaining -= n
         engine.last.rows_returned += n
         let sel_slice: Option<[u64]> = if rows.is_empty() { .None } else { .Some(rows[0..n]) }
-        let keep = each(engine.page_cache.nodes, local_cols, proj_refs, width, sel_slice)?
+        let keep = each(batch, engine.page_cache.nodes, local_cols, proj_refs, width, sel_slice)?
         page_cache_unpin_all(mut engine.page_cache)
         if !keep { break }
     }
@@ -513,7 +513,7 @@ priv fn engine_count_matching_rows(mut engine: Engine, q: Query) -> u64
 
 priv fn Engine.read_batches(mut engine: Engine, plan: QueryPlan, q: Query, each: (move RecordBatch) -> bool fails E)
     needs { std.sys.Fs } fails { kv.Error, Error, E } {
-    engine_visit_columns(mut engine, plan, q) { cache_nodes, local_cols, col_refs, _width, selected =>
+    engine_visit_columns(mut engine, plan, q) { _batch, cache_nodes, local_cols, col_refs, _width, selected =>
         let columns: Vec<Column> = Vec.with_capacity(col_refs.len())
         if selected is .Some(rows) {
             for source in col_refs {

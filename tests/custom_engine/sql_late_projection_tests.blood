@@ -1,0 +1,71 @@
+namespace microlytics.custom
+
+test "SQL late projection reads payload pages once per winning batch" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open_with("late-hits", microlytics.core.EngineOptions {
+            page_cache_bytes: 0
+        })?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("hits", microlytics.core.TableSpec.new()
+            .column("URL", .Text).column("EventTime", .DateTime).column("id", .Int64)
+            .column("label", .Text).column("ok", .Boolean))?
+        let ordered = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime"
+        let sql = "$ordered LIMIT 10"
+        assert db.sql(sql)?.is_empty()
+        for b in 0..8 {
+            let day = if b == 6 { "01" } else { "0${b + 2}" }
+            let times: Vec<str> = []
+            let urls: Vec<str> = []
+            let ids: Vec<i64> = []
+            for i in 0..6 {
+                times.push("2024-01-$day 10:00:0$i")
+                urls.push(if i == 0 || b == 7 { "other" } else { "google/$b/$i" })
+                ids.push((b * 10 + i).to_i64())
+            }
+            db.append("hits", microlytics.core.RecordBatch { columns: [
+                .Text(move urls), .DateTime(move times), .Signed(move ids),
+                .Text(Vec.filled<str>(6, "batch$b")), .Boolean(Vec.filled<bool>(6, b == 6))
+            ] })?
+        }
+        let all = db.sql(ordered)?
+        let full = db.stats()
+        assert full.pages_read == 8 + 7 * 4
+        assert db.sql(sql)? == all.slice(0, 10)
+        let stats = db.stats()
+        assert stats.rows_returned == 10 && stats.batches_visited == 8 && stats.batches_skipped == 1
+        // Eight URL scans, seven time pages, four remaining columns in two winning batches.
+        assert stats.pages_read == 8 + 7 + 4 * 2 && stats.bytes_read < full.bytes_read
+        assert db.sql("$ordered LIMIT 5 OFFSET 5")? == all.slice(5, 10)
+        assert db.stats().pages_read == 8 + 7 + 4
+        assert db.sql("SELECT * FROM hits WHERE URL LIKE '%absent%' ORDER BY EventTime LIMIT 10")?.is_empty()
+        assert db.stats().pages_read == 8
+        assert db.sql("SELECT * FROM hits ORDER BY EventTime LIMIT 1 OFFSET 48")?.is_empty()
+        assert db.stats().pages_read == 8
+    }
+}
+
+test "SQL late projection preserves stable ties, hidden sort keys and validation" {
+    provide { std.sys.MemFs } {
+        let db = microlytics.core.Engine.open("late-order")?
+        defer microlytics.core.Engine.close(move db)?
+        db.create("t", microlytics.core.TableSpec.new()
+            .column("id", .Text).column("score", .Int64).column("tag", .Text).column("u", .UInt64))?
+        for b in 0..3 {
+            db.append("t", microlytics.core.RecordBatch { columns: [
+                .Text(["a$b", "b$b", "c$b"]), .Signed([2, 10, 10]), .Text(["x", "y", "x"]),
+                .Unsigned([std.u64.MAX, 1, 2])
+            ] })?
+        }
+        assert db.sql("SELECT id, tag FROM t ORDER BY score DESC, tag LIMIT 4 OFFSET 1")? ==
+            [["c1", "x"], ["c2", "x"], ["b0", "y"], ["b1", "y"]]
+        assert db.sql("SELECT id, score FROM t ORDER BY score DESC LIMIT 2")? == [["b0", "10"], ["c0", "10"]]
+        assert db.sql("SELECT id, tag FROM t ORDER BY score LIMIT 0")?.is_empty()
+        assert try { db.sql("SELECT * FROM t WHERE score = 10 ORDER BY score LIMIT 1")?; false }
+            catch { microlytics.core.Error.Limit => true, _ => ? }
+        for sql in ["SELECT id, tag FROM t ORDER BY missing LIMIT 1",
+            "SELECT id, tag FROM t ORDER BY 1 / (score - 2) LIMIT 1",
+            "SELECT id, tag FROM t WHERE 1 / (score - 2) > 0 ORDER BY score LIMIT 1"] {
+            assert try { db.sql(sql)?; false } catch { microlytics.core.Error.Invalid => true, _ => ? }
+        }
+    }
+}

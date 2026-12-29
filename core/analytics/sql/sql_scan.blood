@@ -303,6 +303,129 @@ priv fn try_metadata_aggregate(mut engine: Engine, entry: CatalogEntry, stmt: St
     .Some([move row])
 }
 
+priv struct SqlRankedPosition {
+    batch: u64
+    width: u64
+    row: u64
+    ordinal: u64
+    keys: Vec<TypedCell>
+}
+
+priv fn sql_direct_column(arena: ExprArena, expr: TypedExprRef) -> Option<u64> {
+    match expr {
+        .Int(id) => if arena.ints[id] is .Col(col) { .Some(col) } else { .None }
+        .Str(id) => if arena.strs[id] is .Col(col) { .Some(col) } else { .None }
+    }
+}
+
+priv fn sql_position_compare(a: SqlRankedPosition, b: SqlRankedPosition, descending: [bool]) -> Ordering {
+    compare_typed_key_vecs(a.keys, a.ordinal, b.keys, b.ordinal, descending)
+}
+
+priv fn try_ordered_projection(mut engine: Engine, plan: QueryPlan, q: Query, typed: TypedSqlPlan)
+    -> Option<Vec<Vec<str>>> needs { std.sys.Fs } fails { kv.Error, Error } {
+    let bound = typed.offset.saturating_add(typed.limit)
+    if typed.grouped || !typed.filters.is_empty() || typed.ungrouped_ordering.is_empty() ||
+        typed.limit == 0 || bound > 65536 || plan.batches < 2 { return .None }
+
+    // Keep filter bindings in table coordinates. Only sort keys enter the first projection.
+    let scan = plan.clone()
+    scan.ids.clear()
+    scan.sources.fields.clear()
+    let key_slots = Vec.filled<Option<u64>>(plan.ids.len(), .None)
+    for expr in typed.ungrouped_ordering {
+        let .Some(col) = sql_direct_column(typed.arena, expr) else { return .None }
+        key_slots[col] = .Some(scan.ids.len())
+        scan.ids.push(plan.ids[col])
+        scan.sources.fields.push(plan.sources.fields[col].clone())
+    }
+    let outputs: Vec<u64> = []
+    let deferred = false
+    for expr in typed.ungrouped_fields {
+        let .Some(col) = sql_direct_column(typed.arena, expr) else { return .None }
+        outputs.push(col)
+        if key_slots[col].is_none() {
+            let filtered = for filter in plan.bound {
+                if filter.column == plan.ids[col] { break true }
+            } else { false }
+            if !filtered { deferred = true }
+        }
+    }
+    if !deferred { return .None }
+
+    let best: Vec<SqlRankedPosition> = []
+    let ordinal: u64 = 0
+    engine_visit_columns(mut engine, scan, q) { batch, nodes, local, refs, width, selected =>
+        let count = if selected is .Some(rows) { rows.len() } else { width }
+        for i in 0..count {
+            let row = if selected is .Some(rows) { rows[i] } else { i }
+            if row >= width { fail Error.Corrupt }
+            let keys: Vec<TypedCell> = Vec.with_capacity(refs.len())
+            for k in 0..refs.len() {
+                match typed.ungrouped_ordering[k] {
+                    .Int(_) => keys.push(.Int(col_int(nodes, local, refs, k, row)?))
+                    .Str(_) => keys.push(.Str(with_col_str(nodes, local, refs, k, row) { s => s.clone() }?))
+                }
+            }
+            retain_best(mut best, bound, SqlRankedPosition { batch, width, row, ordinal, keys: move keys }) { a, b =>
+                sql_position_compare(a, b, typed.descending)
+            }
+            ordinal += 1
+        }
+        true
+    }?
+    if best.len() <= typed.offset { return .Some([]) }
+    best.sort_by { a, b => sql_position_compare(a, b, typed.descending) }
+
+    // Gather by physical batch, writing each result back at its final rank.
+    let ranks: Vec<u64> = []
+    for rank in typed.offset..best.len() { ranks.push(rank) }
+    ranks.sort_by { a, b => best[a].batch.cmp(best[b].batch) }
+    let result = Vec.filled<Vec<str>>(ranks.len(), [])
+    let start: u64 = 0
+    while start < ranks.len() {
+        let batch = best[ranks[start]].batch
+        let width = best[ranks[start]].width
+        let loaded: Vec<LoadedCol> = []
+        let local: Vec<Column> = []
+        defer page_cache_unpin_all(mut engine.page_cache)
+        let refs: Vec<ColumnRef> = []
+        for col in outputs {
+            if key_slots[col].is_some() { continue }
+            let id = plan.ids[col]
+            let key = page_key(plan.generation, batch, id)
+            let source = engine_load_batch_col(mut engine, key, id, mut loaded, mut local)?
+            refs.push(source)
+            let column = col_at(engine.page_cache.nodes, local, refs, refs.len() - 1)
+            if column.len() != width || column.kind() != plan.sources.fields[col].kind { fail Error.Corrupt }
+        }
+        while start < ranks.len() && best[ranks[start]].batch == batch {
+            let rank = ranks[start]
+            let row = best[rank].row
+            let record = Vec.with_capacity<str>(outputs.len())
+            let j: u64 = 0
+            for i in 0..outputs.len() {
+                if key_slots[outputs[i]] is .Some(k) {
+                    match best[rank].keys[k] {
+                        .Int(value) => record.push("$value")
+                        .Str(value) => record.push(value.clone())
+                        _ => fail Error.Corrupt
+                    }
+                    continue
+                }
+                match typed.ungrouped_fields[i] {
+                    .Int(_) => record.push("${col_int(engine.page_cache.nodes, local, refs, j, row)?}")
+                    .Str(_) => record.push(with_col_str(engine.page_cache.nodes, local, refs, j, row) { s => s.clone() }?)
+                }
+                j += 1
+            }
+            result[rank - typed.offset] = move record
+            start += 1
+        }
+    }
+    .Some(move result)
+}
+
 priv fn sql_scan(mut engine: Engine, move stmt: Statement) -> Vec<Vec<str>>
     needs { std.sys.Fs } fails { kv.Error, Error } {
     let entry = catalog_entry(mut engine, stmt.table)?
@@ -334,8 +457,11 @@ priv fn sql_scan(mut engine: Engine, move stmt: Statement) -> Vec<Vec<str>>
     if !q.fields.is_empty() {
         let plan = engine.explain(q)?
         if typed_sql_compile(stmt, plan.sources)? is .Some(typed_plan) {
+            if inputs.safe && !stmt.distinct && stmt.predicates.is_empty() {
+                if try_ordered_projection(mut engine, plan, q, typed_plan)? is .Some(rows) { return move rows }
+            }
             let runner = typed_sql_runner(move typed_plan)
-            engine_visit_columns(mut engine, plan, q) { cache_nodes, local_cols, col_refs, row_count, selected_rows =>
+            engine_visit_columns(mut engine, plan, q) { _batch, cache_nodes, local_cols, col_refs, row_count, selected_rows =>
                 typed_sql_push_selected(mut runner, cache_nodes, local_cols, col_refs, row_count, selected_rows)?
                 !(inputs.safe && typed_sql_is_done(runner))
             }?

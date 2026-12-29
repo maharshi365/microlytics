@@ -1,0 +1,32 @@
+namespace microlytics.core
+
+test "typed regexp grouping reuses interleaved captures and nonmatches across batches" {
+    let data = DataSet {
+        schema: Schema { fields: [Field { name: "v", kind: .Text }] }
+        batch: RecordBatch { columns: [.Text(["", "a:猫", "plain", "b:dog", "a:猫", "", "plain", "c:猫"])] }
+    }
+    assert_sql_parity(data, "t", r"SELECT REGEXP_REPLACE(v, '^.:(.+)$', '\1') AS k, AVG(length(v)), MIN(v) FROM t GROUP BY k ORDER BY k")?
+    assert_sql_parity(data, "t", r"SELECT REGEXP_REPLACE(v, '(.):', '\1-'), REGEXP_REPLACE(v, '(.):', '+') FROM t")?
+}
+
+test "typed regexp cache checks keys after eviction and limits oversized entries" {
+    let slot = RegexpCacheSlot {}
+    let matcher = expr_pattern("^(.+)$")?
+    let parts = parse_repl_parts(r"\1\1")
+    for _ in 0..2 {
+        for i in 0..300 {
+            update_regexp_cache("item$i", matcher, parts, mut slot)?
+            assert slot.entries[slot.last].output == "item${i}item$i"
+        }
+    }
+    let long = ""
+    for _ in 0..300 { long.push("x") }
+    for value in [long.clone(), "$long$long", "", long.clone()] {
+        update_regexp_cache(value, matcher, parts, mut slot)?
+        assert slot.entries[slot.last].output == "$value$value"
+    }
+    assert slot.entries.len() == 257
+    for i in 0..256 {
+        assert slot.entries[i].input.len() <= 512 && slot.entries[i].output.len() <= 512
+    }
+}

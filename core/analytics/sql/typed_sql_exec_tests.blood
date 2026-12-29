@@ -1,5 +1,50 @@
 namespace microlytics.core
 
+test "compound keys retain signed integers and distinct boundaries between adjacent strings" {
+    let data = DataSet {
+        schema: Schema { fields: [
+            Field { name: "a", kind: .Text }, Field { name: "n", kind: .Int64 },
+            Field { name: "b", kind: .Text }, Field { name: "m", kind: .Int64 },
+        ] }
+        batch: RecordBatch { columns: [
+            .Text(["", "a", "a猫", "a", "a", "a"]),
+            .Signed([-1, -1, -1, -1, std.i64.MIN, -1]),
+            .Text(["a猫", "猫", "", "猫", "猫", "猫"]),
+            .Signed([3, 3, 3, 3, 3, -4]),
+        ] }
+    }
+    assert_sql_parity(data, "t", "SELECT b, m, a, n, COUNT(*) FROM t GROUP BY a, n, b, m ORDER BY a, b, n, m")?
+    assert_sql_parity(data, "t", "SELECT a, b, COUNT(*) FROM t GROUP BY a, b ORDER BY COUNT(*) DESC")?
+    assert_sql_parity(data, "t", "SELECT n, m, length(a), COUNT(*) FROM t GROUP BY n, m, length(a) ORDER BY n, m, length(a)")?
+}
+
+test "group sums keep repeated overflows and cancellation independent across batches" {
+    let data = DataSet {
+        schema: Schema { fields: [Field { name: "k", kind: .Int64 }, Field { name: "v", kind: .Int64 }] }
+        batch: RecordBatch { columns: [
+            .Signed([1, 2, 3, 1, 2, 1, 2, 1, 2, 3]),
+            .Signed([std.i64.MAX, std.i64.MIN, 4, std.i64.MAX, std.i64.MIN,
+                std.i64.MAX, std.i64.MIN, std.i64.MIN, std.i64.MAX, -7]),
+        ] }
+    }
+    assert_sql_parity(data, "t", "SELECT k, SUM(v), AVG(v) FROM t GROUP BY k ORDER BY AVG(v)")?
+}
+
+test "typed count ranking preserves first occurrence across ties and offsets" {
+    let data = DataSet {
+        schema: Schema { fields: [Field { name: "k", kind: .Int64 }] }
+        batch: RecordBatch { columns: [.Signed([8, 3, 5, 7, 2, 1, 6, 4, 3, 8, 5, 5])] }
+    }
+    for sql in [
+        "SELECT k, COUNT(*) AS n FROM t GROUP BY k ORDER BY n DESC LIMIT 1 OFFSET 1",
+        "SELECT k, COUNT(*) AS n FROM t GROUP BY k ORDER BY n ASC LIMIT 2",
+        "SELECT k, COUNT(*) AS n FROM t GROUP BY k ORDER BY n ASC LIMIT 2 OFFSET 9",
+        "SELECT k, COUNT(*) AS n FROM t GROUP BY k HAVING COUNT(*) > 1 ORDER BY n ASC LIMIT 2",
+    ] {
+        assert_sql_parity(data, "t", sql)?
+    }
+}
+
 test "typed affine aggregates share one accumulator per source across batches" {
     let data = hits_fixture()
     let sql = "SELECT SUM(Amount + 1), AVG(5 - Amount * 2), SUM(Amount), SUM(UserID + 2), AVG(UserID) FROM hits"

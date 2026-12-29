@@ -372,9 +372,14 @@ priv fn ExprArena.same_pred(arena: ExprArena, a: u64, b: u64) -> bool {
 // ---------- Typed expression evaluation ----------
 
 priv struct RegexpCacheSlot {
-    has_last: bool = false
-    last_in: str = ""
-    last_out: str = ""
+    entries: Vec<RegexpCacheEntry> = []
+    last: u64 = 0
+}
+
+priv struct RegexpCacheEntry {
+    valid: bool = false
+    input: str = ""
+    output: str = ""
 }
 
 priv fn col_at(cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef], col: u64)
@@ -469,11 +474,24 @@ priv fn eval_regexp_replace(value: str, matcher: regex.Matcher, parts: [ReplPart
 }
 
 priv fn update_regexp_cache(value: str, matcher: regex.Matcher, parts: [ReplPart], mut slot: RegexpCacheSlot) fails { Error } {
-    if slot.has_last && slot.last_in == value { return }
+    // Each matcher has one replacement. Reserve one extra entry for oversized pairs.
+    let size: u64 = 256
+    if slot.entries.is_empty() {
+        slot.entries = Vec.filled<RegexpCacheEntry>(size + 1, RegexpCacheEntry {})
+    } else if slot.entries[slot.last].valid && slot.entries[slot.last].input == value { return }
+    let idx = if value.len() <= 512 { std.hash.xxh64(value, 0) % size } else { size }
+    if slot.entries[idx].valid && slot.entries[idx].input == value {
+        slot.last = idx
+        return
+    }
+    if idx != size && slot.entries[size].valid && slot.entries[size].input == value {
+        slot.last = size
+        return
+    }
     let out = eval_regexp_replace(value, matcher, parts)?
-    slot.has_last = true
-    slot.last_in = value.clone()
-    slot.last_out = move out
+    if out.len() > 512 { idx = size }
+    slot.entries[idx] = RegexpCacheEntry { valid: true, input: value.clone(), output: move out }
+    slot.last = idx
 }
 
 priv fn with_col_str<T>(cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
@@ -502,7 +520,7 @@ priv fn eval_regexp_slot(arena: ExprArena, cache_nodes: [EnginePageEntry], local
 }
 
 priv fn with_slot_out<T>(rcache: [RegexpCacheSlot], matcher_idx: u64, f: (str) -> T fails E) -> T fails E {
-    f(rcache[matcher_idx].last_out)?
+    f(rcache[matcher_idx].entries[rcache[matcher_idx].last].output)?
 }
 
 priv fn eval_str_owned(arena: ExprArena, cache_nodes: [EnginePageEntry], local_cols: [Column], col_refs: [ColumnRef],
@@ -519,7 +537,7 @@ priv fn eval_str_owned(arena: ExprArena, cache_nodes: [EnginePageEntry], local_c
         }?
         .RegexpReplace { arg, matcher_idx, parts } => {
             eval_regexp_slot(arena, cache_nodes, local_cols, col_refs, mut rcache, arg, matcher_idx, parts, row)?
-            rcache[matcher_idx].last_out.clone()
+            rcache[matcher_idx].entries[rcache[matcher_idx].last].output.clone()
         }
         .Case { cond, yes, no } => {
             if eval_pred(arena, cache_nodes, local_cols, col_refs, mut rcache, cond, row)? {
@@ -823,7 +841,16 @@ priv fn apply_affine(value: i64, steps: [AffineStepOp]) -> i64 fails { Error } {
 
 priv struct IntSumState {
     partial: i64 = 0
-    wide: Option<std.bigint.BigInt> = .None
+    // Keep the common per-group accumulator small. Only overflow needs a BigInt.
+    wide: Option<Box<std.bigint.BigInt>> = .None
+}
+
+priv fn add_wide_sum(mut state: IntSumState, move value: std.bigint.BigInt) {
+    if state.wide is .Some(w) {
+        state.wide = .Some(Box.new(w.view().add(value)))
+    } else {
+        state.wide = .Some(Box.new(move value))
+    }
 }
 
 priv fn IntSumState.add(mut state: IntSumState, value: i64) {
@@ -831,18 +858,23 @@ priv fn IntSumState.add(mut state: IntSumState, value: i64) {
     if next is .Some(n) {
         state.partial = n
     } else {
-        let cur = std.mem.replace(mut state.wide, .None) ?? std.bigint.BigInt.zero()
-        state.wide = .Some(cur.add(std.bigint.BigInt.from_i64(state.partial)))
+        let partial = std.bigint.BigInt.from_i64(state.partial)
+        add_wide_sum(mut state, move partial)
         state.partial = value
     }
 }
 
-priv fn IntSumState.to_bigint(state: IntSumState) -> std.bigint.BigInt {
+priv fn sum_bigint(state: IntSumState) -> std.bigint.BigInt {
     if state.wide is .Some(w) {
-        w.add(std.bigint.BigInt.from_i64(state.partial))
+        w.view().add(std.bigint.BigInt.from_i64(state.partial))
     } else {
         std.bigint.BigInt.from_i64(state.partial)
     }
+}
+
+priv fn IntSumState.ratio(state: IntSumState, divisor: u64) -> TypedCell {
+    let wide: Option<std.bigint.BigInt> = if state.wide is .Some(w) { .Some(w.get()) } else { .None }
+    .Ratio { sum: state.partial, wide: move wide, divisor }
 }
 
 priv fn ratio_bigint(sum: i64, wide: Option<std.bigint.BigInt>) -> std.bigint.BigInt {
@@ -1021,7 +1053,7 @@ priv struct AffineSum {
 }
 
 priv fn AffineSum.total(term: AffineSum, source: IntSumState, count: u64) -> std.bigint.BigInt {
-    let total = source.to_bigint()
+    let total = sum_bigint(source)
     let n = std.bigint.BigInt.from_u64(count)
     for step in term.steps {
         total = match step {
@@ -1486,10 +1518,8 @@ priv struct RunnerState {
     str_map: Map<str, u64> = Map.new()
     pair_map: Map<IntPairKey, u64> = Map.new()
     compound_map: Map<Vec<u8>, u64> = Map.new()
-    compound_int_keys: Vec<Vec<i64>> = []
-    compound_str_keys: Vec<Vec<str>> = []
     scratch: std.bytes.Bytes = std.bytes.Bytes.new()
-    tmp_ints: Vec<i64> = []
+    compound_slots: Vec<u64> = []
     // Ungrouped streaming state
     ungrouped_seen: u64 = 0
     ungrouped_rows: Vec<Vec<str>> = []
@@ -1529,11 +1559,9 @@ priv fn TypedSqlRunner.new(move plan: TypedSqlPlan) -> TypedSqlRunner {
     let distinct_str_slots: Vec<Vec<Set<str>>> = []
     for _ in 0..plan.aggs.distinct_str.len() { distinct_str_slots.push([]) }
 
-    let compound_int_keys: Vec<Vec<i64>> = []
-    let compound_str_keys: Vec<Vec<str>> = []
+    let compound_slots: Vec<u64> = []
     if plan.group_mode is .Compound { int_count, str_count, .. } {
-        for _ in 0..int_count { compound_int_keys.push([]) }
-        for _ in 0..str_count { compound_str_keys.push([]) }
+        compound_slots = Vec.filled<u64>(int_count + str_count, 0)
     }
 
     let regexp_cache: Vec<RegexpCacheSlot> = []
@@ -1547,8 +1575,7 @@ priv fn TypedSqlRunner.new(move plan: TypedSqlPlan) -> TypedSqlRunner {
         max_str_slots: move max_str_slots,
         distinct_int_slots: move distinct_int_slots,
         distinct_str_slots: move distinct_str_slots,
-        compound_int_keys: move compound_int_keys,
-        compound_str_keys: move compound_str_keys,
+        compound_slots: move compound_slots,
     }
     if plan.emit_empty_global {
         push_empty_group_slots(mut state)
@@ -1922,48 +1949,35 @@ priv fn push_batch_grouped(plan: TypedSqlPlan, mut state: RunnerState, mut rcach
                 update_accumulators(plan, mut state, mut rcache, cache_nodes, local_cols, col_refs, id, row)?
             }
         }
-        .Compound { keys, .. } => {
+        .Compound { keys, int_count, .. } => {
             for idx in 0..eff_rows {
                 let row = if selected_rows is .Some(rs) { rs[idx] } else { idx }
                 if has_filters && !passes_filters(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, plan.filters, row)? {
                     continue
                 }
+                // Keep one copy of each group key in the map. The fixed-width
+                // trailer holds signed values followed by string end offsets.
                 state.scratch.clear()
-                state.tmp_ints.clear()
                 for spec in keys {
                     match spec {
-                        .Int { expr, .. } => {
+                        .Int { expr, slot } => {
                             let v = eval_int(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, expr, row)?
-                            state.tmp_ints.push(v)
-                            state.scratch.push_u64_le(v.to_u64())
+                            state.compound_slots[slot] = v.to_u64()
                         }
-                        .Str { expr, .. } => {
+                        .Str { expr, slot } => {
                             with_str(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, expr, row) { s =>
-                                state.scratch.push_u64_le(s.len())
                                 state.scratch.push_str(s)
                             }?
+                            state.compound_slots[int_count + slot] = state.scratch.len()
                         }
                     }
                 }
+                for v in state.compound_slots { state.scratch.push_u64_le(v) }
                 let id: u64 = if state.compound_map.index_of_slice_opt(state.scratch.view_of()) is .Some(found) {
                     found
                 } else {
                     let next_id = state.group_counts.len()
                     state.compound_map.insert(state.scratch.view_of().to_vec(), next_id)
-                    let int_i: u64 = 0
-                    for spec in keys {
-                        match spec {
-                            .Int { slot, .. } => {
-                                state.compound_int_keys[slot].push(state.tmp_ints[int_i])
-                                int_i += 1
-                            }
-                            .Str { expr, slot } => {
-                                state.compound_str_keys[slot].push(
-                                    eval_str_owned(plan.arena, cache_nodes, local_cols, col_refs, mut rcache, expr, row)?
-                                )
-                            }
-                        }
-                    }
                     push_empty_group_slots(mut state)
                     next_id
                 }
@@ -2087,8 +2101,20 @@ priv fn eval_group_key_cell(plan: TypedSqlPlan, state: RunnerState, group_idx: u
         .SingleStr => .Str(state.str_map.keys_view()[id].clone())
         .IntPairA => .Int(state.pair_map.keys_view()[id].a)
         .IntPairB => .Int(state.pair_map.keys_view()[id].b)
-        .CompoundInt(slot) => .Int(state.compound_int_keys[slot][id])
-        .CompoundStr(slot) => .Str(state.compound_str_keys[slot][id].clone())
+        .CompoundInt(slot) => {
+            let key = state.compound_map.keys_view()[id].view_of()
+            let pos = key.len() - 8 * (state.compound_slots.len() - slot)
+            .Int(std.bytes.load_u64_le(key, pos).to_i64())
+        }
+        .CompoundStr(slot) => {
+            let .Compound { str_count, .. } = plan.group_mode else { fail .Invalid }
+            let key = state.compound_map.keys_view()[id].view_of()
+            let pos = key.len() - 8 * (str_count - slot)
+            let start = if slot == 0 { 0 } else { std.bytes.load_u64_le(key, pos - 8) }
+            let end = std.bytes.load_u64_le(key, pos)
+            let .Ok(text) = try std.text.from_utf8_slice(key[start..end]) else { fail .Corrupt }
+            .Str(move text)
+        }
     }
 }
 
@@ -2114,7 +2140,7 @@ priv fn eval_group_proj(plan: TypedSqlPlan, state: RunnerState, proj: GroupProj,
             }
             let sum = state.sum_int_slots[slot][id]
             if sum.wide.is_none() { return .Int(sum.partial) }
-            .BigInt(sum.to_bigint())
+            .BigInt(sum_bigint(sum))
         }
         .AvgInt(slot) => {
             if count == 0 { return .Str("nan") }
@@ -2124,7 +2150,7 @@ priv fn eval_group_proj(plan: TypedSqlPlan, state: RunnerState, proj: GroupProj,
                 return .Ratio { sum: 0, wide: .Some(move total), divisor: count }
             }
             let sum = state.sum_int_slots[slot][id]
-            .Ratio { sum: sum.partial, wide: sum.wide.clone(), divisor: count }
+            sum.ratio(count)
         }
         .MinInt(slot) => {
             if count == 0 { return .Str("0") }
@@ -2156,15 +2182,23 @@ priv fn eval_group_proj(plan: TypedSqlPlan, state: RunnerState, proj: GroupProj,
             if count == 0 { return .Int(0) }
             let sum = sum_distinct_set(state.distinct_int_slots[slot][id])
             if sum.wide.is_none() { return .Int(sum.partial) }
-            .BigInt(sum.to_bigint())
+            .BigInt(sum_bigint(sum))
         }
         .AvgDistinctInt(slot) => {
             let distinct_count = state.distinct_int_slots[slot][id].len()
             if distinct_count == 0 { return .Str("nan") }
             let sum = sum_distinct_set(state.distinct_int_slots[slot][id])
-            .Ratio { sum: sum.partial, wide: move sum.wide, divisor: distinct_count }
+            sum.ratio(distinct_count)
         }
     }
+}
+
+priv fn render_group(plan: TypedSqlPlan, state: RunnerState, id: u64) -> Vec<str> fails { Error } {
+    let record = Vec.with_capacity<str>(plan.group_fields.len())
+    for proj in plan.group_fields {
+        record.push(eval_group_proj(plan, state, proj, id)?.render()?)
+    }
+    move record
 }
 
 priv fn TypedSqlRunner.finish(move runner: TypedSqlRunner) -> Vec<Vec<str>> fails { Error } {
@@ -2190,6 +2224,20 @@ priv fn TypedSqlRunner.finish(move runner: TypedSqlRunner) -> Vec<Vec<str>> fail
     let bound = if !has_order { std.u64.MAX } else { heap_bound(num_groups, plan.limit, plan.offset) }
     let ranked: Vec<RankedGroupId> = []
     let needed: u64 = if plan.limit == 0 { 0 } else { plan.offset.saturating_add(plan.limit) }
+
+    // Rank group IDs directly so discarded groups need no temporary sort keys.
+    if plan.having.is_none() && plan.group_ordering.len() == 1 && plan.group_ordering[0] is .Count {
+        if plan.offset >= num_groups || plan.limit == 0 { return [] }
+        let ids = top_k_rows(num_groups, needed) { a, b =>
+            let order = state.group_counts[a].cmp(state.group_counts[b])
+            if plan.descending[0] { order.reverse() } else { order }
+        }
+        let result = Vec.with_capacity<Vec<str>>(ids.len() - plan.offset)
+        for i in plan.offset..ids.len() {
+            result.push(render_group(plan, state, ids[i])?)
+        }
+        return move result
+    }
 
     for id in 0..num_groups {
         if plan.having is .Some(h) {
@@ -2219,12 +2267,7 @@ priv fn TypedSqlRunner.finish(move runner: TypedSqlRunner) -> Vec<Vec<str>> fail
     let end = start + std.num.min(plan.limit, ranked.len() - start)
     let result: Vec<Vec<str>> = Vec.with_capacity(end - start)
     for i in start..end {
-        let id = ranked[i].id
-        let record: Vec<str> = Vec.with_capacity(plan.group_fields.len())
-        for proj in plan.group_fields {
-            record.push(eval_group_proj(plan, state, proj, id)?.render()?)
-        }
-        result.push(move record)
+        result.push(render_group(plan, state, ranked[i].id)?)
     }
     move result
 }

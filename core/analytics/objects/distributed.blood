@@ -115,7 +115,7 @@ pub fn ObjectTable.run_partition(table: ObjectTable, plan: ParallelPlan, id: u64
         let sum = if runner.state.sum_int_slots.is_empty() { "0" }
             else {
                 let value = runner.state.sum_int_slots[0][i]
-                ratio_bigint(value.partial, value.wide).to_str()
+                sum_bigint(value).to_str()
             }
         groups.push(PartialGroup { key, count: runner.state.group_counts[i], sum })
     }
@@ -154,8 +154,7 @@ priv fn ParallelPlan.merge(plan: ParallelPlan, part: PartitionResult, mut state:
         if sum.cmp(low) == .Less || sum.cmp(std.bigint.BigInt.from_i64(std.i64.MAX).mul(count)) == .Greater {
             fail .Corrupt
         }
-        let total = ratio_bigint(0, state.sum_int_slots[0][slot].wide).add(sum)
-        state.sum_int_slots[0][slot].wide = .Some(move total)
+        add_wide_sum(mut state.sum_int_slots[0][slot], move sum)
     }
     if remaining != 0 { fail .Corrupt }
 }
