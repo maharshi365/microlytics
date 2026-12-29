@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { checkRuntime, pinned, queries, queryHash, reference, relation, schemaHash, verifier } from "./capability";
+import { prepareLarge, totalRows } from "./prepare-large";
 
 const [, , mode, directory, arg] = Bun.argv;
 assert(directory && arg && Bun.argv.length === 5 && (mode === "prepare" || mode === "verify"),
@@ -61,8 +62,10 @@ async function transpose({ names, kinds, validate }: ReturnType<typeof relation>
 }
 
 async function prepare(count: number) {
-    assert(Number.isSafeInteger(count) && count > 0 && count <= 1_000_000, "ROWS must be an integer from 1 to 1000000");
-    const watch = await checkRuntime(count, true);
+    assert(Number.isSafeInteger(count) && count > 0 && count <= totalRows, `ROWS must be an integer from 1 to ${totalRows}`);
+    const native = process.env.MICROLYTICS_NATIVE === "1";
+    const large = native || count > 100_000;
+    const watch = large ? false : await checkRuntime(count, true);
     const [schema, sql, driver] = await Promise.all([
         pinned("create.sql", schemaHash),
         pinned("queries.sql", queryHash),
@@ -77,6 +80,7 @@ async function prepare(count: number) {
         Bun.write(join(dir, "queries.sql"), sql),
         Bun.write(join(dir, "benchmark-common.sh"), driver),
     ]);
+    if (large) return prepareLarge(dir, count, input, tests, native);
     await reference(dir, [
         ...input.statements,
         "SELECT * FROM hits INTO OUTFILE '/data/rows.jsonl' FORMAT JSONCompactStringsEachRow",

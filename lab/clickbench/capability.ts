@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
-const revision = "cb4612030073ce5afb3f2ca6ec1cc58d45230260";
-const cache = join(tmpdir(), "microlytics-clickbench");
+export const revision = "cb4612030073ce5afb3f2ca6ec1cc58d45230260";
+export const cache = join(tmpdir(), "microlytics-clickbench");
 const shard = join(cache, "hits_0.parquet");
 const run = `capability-${crypto.randomUUID()}`;
 const size = 8192;
@@ -27,12 +27,23 @@ export async function checkRuntime(count: number, allowWatch: boolean) {
     return watch;
 }
 
+export async function fetchMetadata(url: string) {
+    const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(30000) });
+    assert(response.ok && response.body, `${url}: ${response.status}`);
+    const bytes = new Uint8Array(1_000_000);
+    let length = 0;
+    for await (const chunk of response.body) {
+        assert(length + chunk.length <= bytes.length, `Oversized response: ${url}`);
+        bytes.set(chunk, length);
+        length += chunk.length;
+    }
+    return bytes.subarray(0, length);
+}
+
 export async function pinned(name: string, digest: string, folder = "clickhouse") {
     const file = Bun.file(join(cache, `${revision}-${name}`));
     if (!(await file.exists())) {
-        const response = await fetch(`https://raw.githubusercontent.com/ClickHouse/ClickBench/${revision}/${folder}/${name}`);
-        assert(response.ok, `${name}: ${response.status}`);
-        const bytes = await response.arrayBuffer();
+        const bytes = await fetchMetadata(`https://raw.githubusercontent.com/ClickHouse/ClickBench/${revision}/${folder}/${name}`);
         assert.equal(Bun.SHA256.hash(bytes, "hex"), digest, name);
         await Bun.write(file, bytes);
     }
@@ -246,7 +257,9 @@ async function capability(dir: string, watch: boolean, image?: string, engine = 
     if (image) assert.equal(lines.length, tests.length, "analytics output line count");
 }
 
-if (import.meta.main) {
+if (import.meta.main && Bun.argv[2] === "prepare") {
+    await import("./full-data");
+} else if (import.meta.main) {
     const { values } = parseArgs({
         args: Bun.argv.slice(2),
         options: {
