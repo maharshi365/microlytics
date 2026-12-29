@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { validateMetrics } from "./full/metrics";
 
 const engines = ["clickhouse", "microlytics"] as const;
 type Engine = typeof engines[number];
@@ -14,7 +15,28 @@ type Sample = {
     cpu: Counters; mem: Counters; events: Counters; nvme: string;
 };
 type Interval = { a: Sample; b: Sample; dt: number };
-type Window = { engine: Engine; query: string; trial: number; elapsed: number; start: number; end: number };
+type Window = {
+    engine: Engine; query: string; trial: number; elapsed: number; start: number; end: number;
+    server?: { pid: number; startTicks: number };
+};
+
+function metricsWindows(dir: string, timings: Timings): Window[] {
+    return engines.flatMap(engine => {
+        const csv = Array.from({ length: 129 }, (_, i) => {
+            const query = `Q${Math.floor(i / 3) + 1}`;
+            return `${query},${i % 3 + 1},${timings[engine][query][i % 3]}`;
+        });
+        const output = join(dir, engine);
+        validateMetrics(output, engine, csv);
+        return readFileSync(join(output, "metrics.jsonl"), "utf8").trimEnd().split("\n").map(line => {
+            const { query, attempt, seconds, startEpochMs, endEpochMs, server } = JSON.parse(line);
+            return {
+                engine, query, trial: attempt, elapsed: seconds, start: startEpochMs / 1000, end: endEpochMs / 1000,
+                server: { pid: Number(server.pid), startTicks: Number(server.startTicks) },
+            };
+        });
+    });
+}
 
 function processAt(s: Sample) {
     const matches = s.ps.filter(p => s.phase === "clickhouse"
@@ -69,15 +91,16 @@ function totals(intervals: Interval[], hz: number, spanSeconds: number) {
     };
 }
 
-export function sampledSummary(text: string, timings: Timings) {
+export function sampledSummary(text: string, timings: Timings, metrics?: Window[]) {
     const lines = text.trim().split(/\r?\n/);
     const { hz, period } = JSON.parse(lines[0]);
     assert(Number.isFinite(hz) && hz > 0 && Number.isFinite(period) && period > 0);
     const samples: Sample[] = [];
-    const windows: Window[] = [];
+    const windows: Window[] = metrics ?? [];
     for (const line of lines.slice(1)) {
         const row = JSON.parse(line);
         if (["prepare", ...engines].includes(row.phase)) samples.push(row);
+        if (metrics) continue;
         const match = /^result-([1-9]\d*)\.jsonl$/.exec(row.file);
         if (!match || !engines.includes(row.engine) || ![1, 2, 3].includes(row.trials)) continue;
         const engine: Engine = row.engine, query = `Q${match[1]}`, trial = row.trials;
@@ -100,16 +123,21 @@ export function sampledSummary(text: string, timings: Timings) {
     const trials = windows.flatMap(w => {
         if (windows.some(v => v !== w && ((v.start < w.end && w.start < v.end) ||
             (v.engine === w.engine && v.query === w.query && v.trial === w.trial)))) return [];
-        // Allow for result serialization and sampler jitter on both edges.
+        // Date.now() has millisecond resolution. Estimated edges also include serialization delay.
+        const margin = w.server ? 0.001 : period / 2;
         const inside = intervals.filter(({ a, b }) => a.phase === w.engine &&
-            a.epoch > w.start + period / 2 && b.epoch < w.end - period / 2);
+            a.epoch > w.start + margin && b.epoch < w.end - margin);
         if (inside.length < 2 || inside.some((x, i) => !paired(x) || (i && inside[i - 1].b !== x.a))) return [];
+        const first = processAt(inside[0].a)!;
+        if (w.server && (first.pid !== w.server.pid || first.start !== w.server.startTicks)) return [];
         return [{ engine: w.engine, query: w.query, trial: w.trial, ...totals(inside, hz, w.elapsed) }];
     });
     return {
+        windowSource: metrics ? "metrics" : "result-mtime",
         notes: [
             "Phase spans run from first to last sample and can include setup and verification.",
-            "Trial windows estimate HTTP time from result mtime minus elapsed. Serialization can shift both edges.",
+            metrics ? "HTTP windows use validated startEpochMs and endEpochMs with matching server identity."
+                : "Trial windows estimate HTTP time from result mtime minus elapsed. Serialization can shift both edges.",
             "Only contiguous interior intervals with three or more matching process samples qualify. No extrapolation.",
             "Process counters include background work. RSS HWM covers process lifetime. Cgroup and host device activity are shared.",
             "Null means unavailable. Supply telemetry from the same run; the sampler has no run ID.",
@@ -142,9 +170,15 @@ if (import.meta.main) {
                 assert(Array.isArray(times) && times.length === 3 && times.every(t => Number.isFinite(t) && t > 0));
             }
         }
-        console.log(JSON.stringify(sampledSummary(readFileSync(path, "utf8"), seconds), null, 2));
+        const metrics = manifest.metrics;
+        if (metrics !== undefined) {
+            assert(metrics.file === "metrics.jsonl" && metrics.trialsPerEngine === 129 &&
+                metrics.microlyticsTrace === "microlytics/engine-trace.jsonl");
+        }
+        const windows = metrics ? metricsWindows(dir, seconds) : undefined;
+        console.log(JSON.stringify(sampledSummary(readFileSync(path, "utf8"), seconds, windows), null, 2));
     } catch {
-        console.error("FAIL: check sampler JSONL, native manifest, VERIFIED marker and timings.json");
+        console.error("FAIL: check sampler JSONL, native manifest, VERIFIED marker, timings.json and declared metrics");
         process.exitCode = 1;
     }
 }
