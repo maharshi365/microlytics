@@ -3,6 +3,7 @@ set -euo pipefail
 export ENGINE=$1
 export BENCH_DATA=${BENCH_DATA:-/data} BENCH_INPUT=${BENCH_INPUT:-/input}
 src=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$BENCH_DATA"
 mkdir "$BENCH_DATA/adapter"
 cd "$BENCH_DATA/adapter"
 cp "$src"/full/{install,start,check,load,query} "$src"/common/{stop,data-size} .
