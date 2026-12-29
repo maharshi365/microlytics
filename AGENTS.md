@@ -2,6 +2,10 @@ This is a Blood package (`package.blood` + `.blood` files).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
 
+## Knowledge base
+
+Finish the task first. If you need help solving a problem, consult `knowledge-base/INDEX.md` and look up new information only as needed. Add useful, reusable findings from that work to `knowledge-base/` when practical. Do not research just to expand the knowledge base.
+
 ## Architecture
 
 `core/` is the public API and shared primitives for building custom analytics engines. Keep the common path simple. Let callers compose the same primitives for specialized queries without importing a built-in engine.
