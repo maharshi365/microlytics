@@ -4,11 +4,12 @@ import { cpus, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { verificationRecord } from "./full-verification";
+import { validateMetrics } from "./full/metrics";
 
 const { values } = parseArgs({
     args: Bun.argv.slice(2),
     options: {
-        "watch-memory": { type: "boolean" }, engine: { type: "boolean" }, native: { type: "boolean" },
+        "watch-memory": { type: "boolean" }, engine: { type: "boolean" }, native: { type: "boolean" }, metrics: { type: "boolean" },
         rows: { type: "string", default: "100000" }, cpus: { type: "string", default: "2" },
         "memory-gib": { type: "string", default: "3" }, "timeout-seconds": { type: "string", default: "1200" },
     },
@@ -23,6 +24,8 @@ const cpuQuota = positive("cpus", 65536);
 const memoryGiB = positive("memory-gib", 1_048_576);
 const timeoutSeconds = positive("timeout-seconds", 2_147_483_647);
 const native = Boolean(values.native);
+const collect = Boolean(values.metrics);
+assert(native || !collect, "--metrics requires --native");
 const archive = native ? process.env.MICROLYTICS_REVISION : undefined;
 assert(archive === undefined || /^[a-f0-9]{40}$/.test(archive), "MICROLYTICS_REVISION must be a 40-character lowercase Git SHA");
 const sql = native || values.engine;
@@ -37,7 +40,8 @@ const helper = join(import.meta.dir, "full-data.ts");
 
 const settings = { BENCH_CPUS: String(cpuQuota), BENCH_MEMORY_GIB: String(memoryGiB), BENCH_TIMEOUT: String(timeoutSeconds),
     BENCH_QUERY_TIMEOUT: String(queryTimeoutSeconds), BENCH_CHECK_TIMEOUT: rows > 100000 ? "300" : "60" };
-const env = { ...process.env, ...settings, MICROLYTICS_NATIVE: native ? "1" : "0", TZ: "UTC" };
+const env = { ...process.env, ...settings, MICROLYTICS_NATIVE: native ? "1" : "0", TZ: "UTC",
+    BENCH_METRICS: collect ? "1" : "0", BENCH_ENGINE_TRACE: undefined };
 function command(args: string[]) {
     const result = Bun.spawnSync(args, { cwd: root, env, stdout: "pipe", stderr: "inherit" });
     assert.equal(result.exitCode, 0, `${args[0]} ${args[1]} failed`);
@@ -72,6 +76,8 @@ const docker = native ? undefined : command(["docker", "info", "--format", "{{.O
 const watch = docker === "linux false" && values["watch-memory"];
 assert(native || watch || docker === "linux true", "Requires Linux Docker with hard memory limits or explicit --watch-memory");
 const revision = archive ?? command(["git", "rev-parse", "HEAD"]);
+const ticks = collect ? Number(command(["getconf", "CLK_TCK"])) : undefined;
+if (ticks !== undefined) assert(Number.isSafeInteger(ticks) && ticks > 0, "Invalid CLK_TCK");
 const manifest = {
     revision, source: archive ? "git archive" : "git checkout",
     dirty: archive ? false : Boolean(command(["git", "status", "--porcelain"])),
@@ -80,6 +86,8 @@ const manifest = {
     started: new Date().toISOString(), finished: "", verified: false,
     versions: { bun: Bun.version, docker: native ? undefined : command(["docker", "version", "--format", "{{.Server.Version}}"]) },
     runtime: native ? "native" : "docker", cpuList: limits?.cpuList, timeoutSeconds, queryTimeoutSeconds,
+    metrics: collect ? { clockTicksPerSecond: ticks, trialsPerEngine: 129, file: "metrics.jsonl",
+        microlyticsTrace: "microlytics/engine-trace.jsonl" } : undefined,
     cpu: cpus()[0].model, cpuQuota, memoryGiB, memoryMode: watch ? "sampled RSS watchdog only" : "hard limit and RSS watchdog",
     dataset: rows > 100000 ? "ClickBench hits, first rows in file order" : "hits_0.parquet, first rows in file order", rows, columns: 105,
     queries: 43, tries: 3, startupTries: 3, concurrent: false, timezone: "UTC",
@@ -95,6 +103,13 @@ const manifest = {
         "Load includes schema and import from different JSON layouts. Microlytics imports offline before server start.",
         "Storage sums regular file lengths in the table or database directory, including WAL and inactive parts.",
         "250 ms RSS samples can miss peaks and count shared pages twice. Total includes client processes.",
+        ...(collect ? [
+            "Instrumented run. Server tracing and summary generation can affect elapsed time. Client sampling is outside the timer.",
+            "Epoch boundaries use millisecond wall time; seconds use a monotonic clock. Short trials can fall between sampler observations.",
+            "Process counters include background work. CPU ticks are coarse. rchar/wchar include cached I/O; storage bytes can lag writes.",
+            "RSS and threads are endpoint samples. VmHWM is the process lifetime high water mark across attempts.",
+            "Result bytes count UTF-8 response text. ClickHouse summary counters are server estimates. Engine trace ordinals reset on restart.",
+        ] : []),
     ],
     engines: {} as Record<string, Record<string, unknown>>,
 };
@@ -124,7 +139,7 @@ function inputBytes(engine: string) {
     return files.reduce((sum, file) => sum + statSync(join(shards, file)).size, 0);
 }
 
-function drive(engine: string, output: string, image?: string) {
+function drive(engine: string, output: string, verificationDir: string, image?: string) {
     const args = (src: string) => ["-k", "5", String(timeoutSeconds), "bash", `${src}/watch-memory.sh`,
         "bash", `${src}/full/benchmark.sh`, engine];
     const analytics = engine === "microlytics" && sql ? "1" : "0";
@@ -134,7 +149,8 @@ function drive(engine: string, output: string, image?: string) {
             return Bun.spawnSync(["taskset", "-c", limits.cpuList, "timeout", ...args(import.meta.dir)], {
                 cwd: data, stdout: "pipe", stderr: "pipe",
                 env: { ...env, ANALYTICS_ENGINE: analytics, BENCH_CGROUP: limits.cgroup, BENCH_DATA: data,
-                    BENCH_INPUT: input, BENCH_RESULTS: output, HOME: data, TMPDIR: data, NO_PROXY: "127.0.0.1" },
+                    BENCH_INPUT: input, BENCH_RESULTS: output, BENCH_VERIFY_DIR: verificationDir,
+                    HOME: data, TMPDIR: data, NO_PROXY: "127.0.0.1" },
             });
         } finally {
             rmSync(data, { recursive: true, force: true });
@@ -155,9 +171,11 @@ function execute(engine: string, image?: string) {
     console.log(`Running ${engine}: ${rows} rows, 43 queries, 3 tries`);
     const output = join(results, engine);
     mkdirSync(output);
+    const verificationDir = collect ? join(input, engine) : output;
+    if (collect) mkdirSync(verificationDir);
     const bytes = inputBytes(engine);
     assert(bytes > 0, "Empty input");
-    const result = drive(engine, output, image);
+    const result = drive(engine, output, verificationDir, image);
     const stdout = result.stdout.toString();
     const log = stdout + "\n" + result.stderr.toString();
     writeFileSync(join(results, `${engine}.driver.log`), log);
@@ -181,9 +199,11 @@ function execute(engine: string, image?: string) {
     assert.equal(csv.length, 129, `${engine}: incomplete trial timings`);
     assert(metrics.storageBytes > 0 && metrics.loadSeconds >= 0 && metrics.startupSeconds >= 0, "Missing driver metrics");
     assert(metrics.peakRssKiB > 0 && metrics.peakRssKiB < memoryGiB * 1024 ** 2, "Invalid watchdog metrics");
-    const verification = Bun.spawnSync([process.execPath, helper, "verify", input, output],
+    if (collect) validateMetrics(output, engine, csv);
+    const verification = Bun.spawnSync([process.execPath, helper, "verify", input, verificationDir],
         { cwd: root, env, stdout: "pipe", stderr: "pipe" });
-    const report = verification.stdout.toString() + verification.stderr.toString();
+    const report = collect && verification.exitCode !== 0 ? `${engine}: result verification failed\n`
+        : verification.stdout.toString() + verification.stderr.toString();
     writeFileSync(join(results, `${engine}.verify.log`), report);
     console.log(report.trim());
     assert.equal(verification.exitCode, 0, `${engine} verification failed`);

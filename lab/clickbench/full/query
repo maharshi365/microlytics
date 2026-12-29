@@ -17,19 +17,28 @@ if (clickhouse) {
     body = body.replace(/;$/, "") + " FORMAT JSONCompactStringsEachRow";
 }
 // The driver bounds the whole client process. Disable Bun's shorter idle timeout.
-const options = { method: "POST", body, timeout: false };
+const metrics = process.env.BENCH_METRICS === "1";
+const headers = metrics && !clickhouse ? { "X-Bench-Query-Id": String(id) } : undefined;
+const options = { method: "POST", body, timeout: false, headers };
+const finish = metrics ? (await import("./metrics.ts")).prepareTrial(id, clickhouse) : undefined;
+const startEpochMs = metrics ? Date.now() : 0;
 const start = performance.now();
 const response = await fetch(url, options);
 const text = await response.text();
 const seconds = (performance.now() - start) / 1000;
+const endEpochMs = metrics ? Date.now() : 0;
 assert(response.status === 200 && !response.headers.has("x-clickhouse-exception-code"),
-    `Q${id}: HTTP ${response.status}: ${text.slice(0, 300)}`);
-const rows = clickhouse
-    ? (text.trim() ? text.trimEnd().split("\n").map(line => JSON.parse(line)) : [])
-    : JSON.parse(text);
+    `Q${id}: HTTP ${response.status}${metrics ? "" : ": " + text.slice(0, 300)}`);
+const save = finish?.(startEpochMs, endEpochMs, seconds, response, text);
+function parse(value) {
+    try { return JSON.parse(value); }
+    catch { throw new Error(`Q${id}: invalid JSON response`); }
+}
+const rows = clickhouse ? (text.trim() ? text.trimEnd().split("\n").map(parse) : []) : parse(text);
 assert(Array.isArray(rows) && rows.every(row => Array.isArray(row) && row.every(value => typeof value === "string")),
     `Q${id}: expected arrays of strings`);
 const json = JSON.stringify(rows);
-appendFileSync(join(process.env.BENCH_RESULTS ?? "/results", `result-${id}.jsonl`), json + "\n");
-console.log(json);
+appendFileSync(join(process.env.BENCH_VERIFY_DIR ?? process.env.BENCH_RESULTS ?? "/results", `result-${id}.jsonl`), json + "\n");
+save?.(rows.length);
+if (!metrics) console.log(json);
 console.error(seconds.toFixed(9));
