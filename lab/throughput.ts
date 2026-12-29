@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { encodeNative } from "../client/native";
+import { encodeNative } from "../clients/typescript/native";
 
 const args = Bun.argv.slice(2);
 const writers = Number(args[0]);

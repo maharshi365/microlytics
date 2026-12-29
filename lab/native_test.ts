@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
-import { encodeNative } from "../client/native";
+import { encodeNative } from "../clients/typescript/native";
 
 const max = (1n << 64n) - 1n;
 const one = { ids: [1], sessions: [2], actors: [3], occurred_ms: [0], name: "click" };

@@ -6,23 +6,20 @@ RUN curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0
     && tar xzf blood.tar.gz && rm blood.tar.gz
 WORKDIR /work
 COPY workspace.blood package.blood package.lock ./
-COPY storage/package.blood ./storage/
-COPY core/package.blood ./core/
-COPY custom/package.blood ./custom/
-COPY product/package.blood ./product/
-COPY logs/package.blood ./logs/
-COPY otlp/package.blood ./otlp/
-COPY remote/package.blood ./remote/
+COPY core/storage/package.blood ./core/storage/
+COPY core/analytics/package.blood ./core/analytics/
+COPY core/remote/package.blood ./core/remote/
+COPY engines/product/package.blood ./engines/product/
+COPY engines/logs/package.blood ./engines/logs/
+COPY protocols/otlp/package.blood ./protocols/otlp/
+COPY tests/custom_engine/package.blood ./tests/custom_engine/
 COPY lab/package.blood ./lab/
 RUN blood pkg fetch
 COPY lab/ ./lab/
-COPY storage/*.blood ./storage/
-COPY core/*.blood ./core/
-COPY custom/*.blood ./custom/
-COPY product/ ./product/
-COPY logs/ ./logs/
-COPY otlp/*.blood ./otlp/
-COPY remote/ ./remote/
+COPY core/ ./core/
+COPY engines/ ./engines/
+COPY protocols/ ./protocols/
+COPY tests/ ./tests/
 COPY server/ ./server/
 RUN blood --frozen check && blood --frozen test && blood --frozen build microlytics.lab.main -o /usr/local/bin/lab \
     && blood --frozen build microlytics.lab.archive.main -o /usr/local/bin/archive \
@@ -63,7 +60,7 @@ COPY --from=compiler /usr/local/bin/actors /usr/local/bin/actors
 COPY lab/mixed.sh /usr/local/bin/mixed.sh
 COPY lab/load.ts lab/recovery.ts lab/instances.ts lab/resources.ts lab/update.sh lab/update_test.ts lab/sql_parity.ts /tmp/
 COPY lab/parts_test.ts lab/bulk_test.ts lab/clickhouse.ts lab/throughput.ts /tmp/
-COPY client/native.ts /client/native.ts
+COPY clients/typescript/native.ts /clients/typescript/native.ts
 COPY lab/native_test.ts /tmp/
 RUN sed -i 's/\r$//' /usr/local/bin/mixed.sh /tmp/update.sh
 ENTRYPOINT ["/usr/local/bin/lab"]

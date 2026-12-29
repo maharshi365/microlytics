@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import assert from "node:assert/strict";
 import { randomInt, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
-import { encodeNative } from "../client/native";
+import { encodeNative } from "../clients/typescript/native";
 
 const lab = {
     MICROLYTICS_RUSTFS_LAB: "1",
