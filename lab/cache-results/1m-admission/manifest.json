@@ -1,0 +1,33 @@
+{
+  "format_version": 1,
+  "environment": "Local Docker, rustfs/rustfs:1.0.0, two CPUs each for store and compute. Bun 1.5.0, Blood 0.0.25 on Linux x86-64. Cold refers to worker caches. RustFS and OS caches persist across scans.",
+  "repetitions": 3,
+  "workload": "SUM(units) over 32 shards of 32768 rows. For zero-based global row i, units = (i*i*48271 + 12345) % 2147483647.",
+  "sum_by_prefix_shards": { "8": 281644645409197, "16": 563059760182110, "24": 843601350883256, "32": 1125221731806375 },
+  "scenarios": "Cache off; 256 MiB disk and 64 MiB decoded memory cold then three memory repeats; 16 MiB disk with 0/25/50/75/100% of shards primed; 1 MiB disk with either zero or 1 MiB decoded memory, each with a fill and three pressure repeats. Admission may skip writes on misses.",
+  "baseline": {
+    "manifest": "../1m-rustfs/manifest.json",
+    "data": "../1m-rustfs/microlytics.jsonl",
+    "sha256": "d996c72d316995612c208a3d8f6b12f43393f8d56e813268f6489ca6a616aa25",
+    "comparison": "Historical admit-all run with the same snapshot version. Runs were not interleaved. Compare traffic and cache counters directly; host load and cache state can affect latency. These timings cannot isolate a causal speedup or predict cloud costs."
+  },
+  "microlytics.jsonl": {
+    "command": "bun lab/object_cache.ts",
+    "source": "Detached worktree at 34f6884 with only remote cache admission (63089b1) and the lab validator and tests (517ec9d) applied without committing. The remote reader uses the original I/O path. No pending scheduled reads or local admission changes were included.",
+    "source_tree": "6e11689a55b893224a48631dc943408cb2a46ae4",
+    "source_commands": [
+      "git worktree add --detach <temporary-worktree> 34f6884f8c1a80d687a881d63613472180eae937",
+      "cd <temporary-worktree>",
+      "git cherry-pick --no-commit 63089b1c25b76876fed1872a52ea2f00d8cfeed4 517ec9de0d31945b239f2ec0202ec0c4cfa07a23",
+      "git write-tree",
+      "git status --short --untracked-files=all",
+      "bun lab/object_cache.ts > <temporary-output>.jsonl"
+    ],
+    "capture_mtime_utc": "2026-12-29T00:21:57.9018193Z",
+    "sha256": "1ac73f0b5e92ee08be65bf0192a205a0664ef381776116ab49d37cbc9b6c2cc0",
+    "samples": 63,
+    "layout": "One JSON line per fresh reader with 21 nested samples, including three prefix primes. A single writer published the snapshot for all three readers. Encoded units pages total 4106429 bytes, decoded 8388608.",
+    "timing": "elapsed_ns measures in-process SQL after a metadata-only count. open_ns measures manifest open separately and is zero on reuse. Neither includes container startup. data_gets and data_bytes cover page reads only. disk_written counts encoded cache bytes, not physical device writes.",
+    "validation": "The build passed blood --frozen check and all 409 tests. The lab checked exact sums, snapshot identity, request counts and cache accounting for all 63 samples. Encoded sizes hidden by memory hits use a tolerance of one percentage point of the projected bytes."
+  }
+}
